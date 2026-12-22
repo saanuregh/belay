@@ -29,10 +29,13 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
-          # The VM that builds a test's disk image sometimes hangs without output when several
-          # run at once; max-silent-time fails that build instead of waiting for the job limit.
+          # Each test VM takes 2 GB and 2 CPUs; with one build per CPU the hosted runner was
+          # starved and lost contact. The VM that builds a test's disk image also sometimes hangs
+          # without output when several run at once; max-silent-time fails that build instead of
+          # waiting for the job limit.
           extra_nix_config: |
             system-features = nixos-test benchmark big-parallel kvm
+            max-jobs = 2
             max-silent-time = 900
       - run: nix flake check -L ${{ matrix.override }}
 
