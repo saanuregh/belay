@@ -351,7 +351,12 @@ with subtest(
     before = current()
     machine.succeed("echo 1000 >/run/recheck-failures")
     start(base, "--confirm", "remote", "--timeout", "60")
-    wait_for_running(base, timeout=60)
+    # The running system changes early in an activation that goes on after it.
+    machine.wait_until_succeeds(
+        # `status` exits 75 while the trial runs, and the driver's shell sets pipefail.
+        f'({base}/bin/belay-host status --json || true) | grep -q \'"phase":"checking"\'',
+        timeout=60,
+    )
     for _ in range(3):
         machine.sleep(2)
         status, report = call(base, "status")
