@@ -162,6 +162,14 @@ class Command(unittest.TestCase):
         self.assertEqual(run.code, 0, run.out + run.err)
         self.assertIn("restart done", run.out)
 
+    def test_several_hosts_read_the_settings_once(self):
+        fixture = deploying()
+        for host in ["web-1", "web-2"]:
+            fixture[host]["engine"] = answer(0)
+        run = belay("restart", "web-1", "web-2", fixture=fixture)
+        self.assertEqual(run.code, 0, run.err)
+        self.assertEqual(len([a for a in run.settings_reads() if "eval" in a]), 1)
+
     def test_nothing_owed_restarts_nothing(self):
         fixture = deploying()
         fixture["web-1"]["engine"] = answer(0)

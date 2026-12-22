@@ -24,7 +24,7 @@ fn fixture() -> String {
 }
 
 fn inventory() -> Inventory {
-    parse(&fixture()).unwrap()
+    parse(&fixture(), &Source::default()).unwrap()
 }
 
 fn names(hosts: &[Host]) -> Vec<&str> {
@@ -59,9 +59,9 @@ fn empty_addresses_default_to_the_attribute_name() {
 
 #[test]
 fn parse_rejects_an_enabled_host_without_deploy_facts() {
-    let error = parse(r#"{"a":{"enable":true}}"#).unwrap_err();
+    let error = parse(r#"{"a":{"enable":true}}"#, &Source::default()).unwrap_err();
     assert!(error.to_string().contains("`a`"), "{error}");
-    assert!(parse("[").unwrap_err().source.is_some());
+    assert!(parse("[", &Source::default()).unwrap_err().source.is_some());
 }
 
 #[test]
@@ -140,7 +140,7 @@ fn a_host_without_belay_enable_is_never_selected() {
 
 #[test]
 fn no_enabled_host_at_all() {
-    let empty = parse(r#"{"laptop":{"enable":false}}"#).unwrap();
+    let empty = parse(r#"{"laptop":{"enable":false}}"#, &Source::default()).unwrap();
     let error = select(&empty, &selection(&[])).unwrap_err();
     assert_eq!(error.exit, exit::USAGE);
     assert!(error.to_string().contains("belay.enable"), "{error}");
@@ -183,9 +183,9 @@ fn waves_ascend_and_ties_keep_name_order() {
 #[test]
 fn protocol_mismatch_names_both_sides() {
     let mut hosts = inventory().hosts;
-    assert!(check_protocols(&hosts).is_ok());
+    assert!(check_protocols(&Source::default(), &hosts).is_ok());
     hosts[1].protocols = vec![PROTOCOL + 1, PROTOCOL + 2];
-    let error = check_protocols(&hosts).unwrap_err();
+    let error = check_protocols(&Source::default(), &hosts).unwrap_err();
     assert_eq!(error.exit, exit::REFUSED);
     let text = error.to_string();
     assert!(text.contains("gw"), "{text}");

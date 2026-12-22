@@ -10,12 +10,16 @@ mod exec;
 mod hooks;
 mod interrupt;
 mod inventory;
+mod programs;
 mod reach;
 mod report;
 mod restart;
 mod run;
 mod session;
 mod settings;
+mod setup;
+mod snapshot;
+mod source;
 mod ssh;
 mod sudo;
 
@@ -28,7 +32,7 @@ use crate::error::{Error, Result};
 use crate::inventory::Selection;
 use crate::reach::Reached;
 use crate::report::BuildRow;
-use crate::settings::Settings;
+use crate::setup::OnDemand;
 
 fn main() {
     let code = match sudo::protect_process()
@@ -60,51 +64,63 @@ fn run() -> Result<i32> {
                 .map_err(|arg| Error::usage(format!("argument {arg:?} is not valid UTF-8")))
         })
         .collect::<Result<Vec<String>>>()?;
-    let Cli { global, command } = cli::parse(&args)?;
+    let Cli {
+        source_given,
+        mut global,
+        command,
+    } = cli::parse(&args)?;
     if command == Command::Help {
         print!("{}", cli::USAGE);
         return Ok(exit::OK);
     }
-    let settings = settings::load()?;
+    // `belay exec` inside a hook goes through the running deploy and reads no flake.
+    let in_session =
+        matches!(command, Command::Exec { .. }) && std::env::var_os(exec::ENV).is_some();
+    if !source_given && !in_session {
+        let here = std::env::current_dir().ok();
+        let (source, note) = source::default_source(
+            std::env::var_os(source::FLAKE_ENV).as_deref(),
+            here.as_deref().and_then(source::flake_above),
+        )?;
+        if let Some(note) = note {
+            eprintln!("belay: {note}");
+        }
+        global.source = source;
+    }
     match command {
         Command::Help => Ok(exit::OK),
-        Command::Plan(selection) => plan(&global, &settings, &selection),
-        Command::Build(selection) => build(&global, &settings, &selection),
-        Command::Deploy(selection, options) => {
-            run::deploy(&global, &settings, &selection, &options)
-        }
+        Command::Plan(selection) => plan(&global, &selection),
+        Command::Build(selection) => build(&global, &selection),
+        Command::Deploy(selection, options) => run::deploy(&global, &selection, &options),
         Command::Status(selection) => commands::status(&global, &selection),
-        Command::Restart(selection) => commands::restart(&global, &settings, &selection),
-        Command::Confirm { host, address } => {
-            commands::confirm(&global, &settings, &host, address.as_deref())
-        }
-        Command::Rollback { host } => commands::rollback(&global, &settings, &host),
+        Command::Restart(selection) => commands::restart(&global, &selection),
+        Command::Confirm { host, address } => commands::confirm(&global, &host, address.as_deref()),
+        Command::Rollback { host } => commands::rollback(&global, &host),
         Command::Exec {
             selection,
             sudo,
             argv,
-        } => exec::exec(&global, &settings, &selection, sudo, &argv),
+        } => exec::exec(&global, &selection, sudo, &argv),
     }
 }
 
 /// Evaluates, selects and orders the hosts, then reaches each one (fresh SSH, its engine's
 /// status, the trust probe). Changes nothing.
-fn reach_selected(
-    global: &Global,
-    settings: &Settings,
-    selection: &Selection,
-) -> Result<Vec<Reached>> {
+fn reach_selected(global: &Global, selection: &Selection) -> Result<Vec<Reached>> {
     let hosts = inventory::selected(&global.source, selection)?;
-    inventory::check_protocols(&hosts)?;
+    inventory::check_protocols(&global.source, &hosts)?;
+    // The setup, not only the settings: Nix may have to build the signing key's file.
+    let on_demand = OnDemand::new(&global.source);
+    let setup = on_demand.get(true)?;
     let ordered = inventory::in_wave_order(hosts);
-    let operator = reach::operator(settings)?;
+    let operator = reach::operator(&setup.settings)?;
     reach::reach_all(&ordered, &operator, None, &BTreeMap::new())
 }
 
 /// Prints what a deploy would do: per host its wave, address, build side and reason, restart
 /// policy and current boot protection.
-fn plan(global: &Global, settings: &Settings, selection: &Selection) -> Result<i32> {
-    let reached = reach_selected(global, settings, selection)?;
+fn plan(global: &Global, selection: &Selection) -> Result<i32> {
+    let reached = reach_selected(global, selection)?;
     let rows = report::plan_rows(&reached);
     if global.json {
         println!("{}", report::plan_json(&rows));
@@ -116,8 +132,8 @@ fn plan(global: &Global, settings: &Settings, selection: &Selection) -> Result<i
 
 /// Builds every selected host's system and puts it in the host's store. Activates nothing and
 /// needs no sudo: copies and target builds run as the login user.
-fn build(global: &Global, settings: &Settings, selection: &Selection) -> Result<i32> {
-    let reached = reach_selected(global, settings, selection)?;
+fn build(global: &Global, selection: &Selection) -> Result<i32> {
+    let reached = reach_selected(global, selection)?;
     let names: Vec<String> = reached
         .iter()
         .map(|reached| reached.host.name.clone())

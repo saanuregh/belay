@@ -66,7 +66,7 @@ in
             description = ''
               Command run on the operator's machine before confirming; exit 0 passes. `{host}` and
               `{address}` are replaced. Programs come from the operator's PATH, including the
-              `runtimeInputs` of `belay.lib.mkDeploy`.
+              `runtimeInputs` of `belaySettings`.
             '';
           };
         }

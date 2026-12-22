@@ -40,7 +40,10 @@
         };
       };
 
-      lib.mkDeploy = import ./nix/mk-deploy.nix;
+      lib = {
+        mkSettings = import ./nix/mk-settings.nix;
+        fakeHosts = import ./nix/fake-hosts.nix;
+      };
 
       packages = forAllSystems (
         system:
@@ -116,6 +119,7 @@
               system
               ;
           };
+          settings = import ./tests/eval/settings.nix { inherit self pkgs; };
           doc-snippets = import ./tests/eval/doc-snippets.nix {
             inherit
               nixpkgs
@@ -141,6 +145,7 @@
         # returning an attribute set of checks.
         // import ./tests/vm { inherit nixpkgs self pkgs; }
         // import ./tests/e2e { inherit nixpkgs self pkgs; }
+        // import ./tests/kit { inherit nixpkgs self pkgs; }
       );
     };
 }

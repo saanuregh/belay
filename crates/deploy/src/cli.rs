@@ -19,11 +19,16 @@ usage:
   belay exec    SEL… [--sudo] -- CMD…
 
 SEL is a host name, a glob with `*`, or `@tag`.
-global options: --flake REF (default .) | --file PATH --attr A, --json, --non-interactive, -v
+global options: --flake REF | --file PATH --attr A, --json, --non-interactive, -v
+
+Without --flake, belay uses the flake BELAY_FLAKE names (an absolute path or a flake URL), else
+the one in this folder or above.
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cli {
+    /// Whether the command line names the source; otherwise `source::default_source` does.
+    pub source_given: bool,
     pub global: Global,
     pub command: Command,
 }
@@ -153,10 +158,12 @@ pub fn parse(args: &[String]) -> Result<Cli> {
     }
     if help {
         return Ok(Cli {
+            source_given: false,
             global,
             command: Command::Help,
         });
     }
+    let source_given = flake.is_some() || file.is_some();
     global.source = match (flake, file, attr) {
         (None, None, None) => Source::default(),
         (Some(reference), None, None) => Source::Flake(reference),
@@ -234,7 +241,11 @@ pub fn parse(args: &[String]) -> Result<Cli> {
             }
         }
     };
-    Ok(Cli { global, command })
+    Ok(Cli {
+        source_given,
+        global,
+        command,
+    })
 }
 
 fn one_host(command: &str, words: Vec<String>) -> Result<String> {

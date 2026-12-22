@@ -15,7 +15,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
 
 use serde::Serialize;
@@ -24,11 +24,15 @@ use serde_json::json;
 use crate::error::{Error, Result};
 use crate::exec;
 use crate::inventory::Host;
+use crate::programs::Programs;
 use crate::session::Session;
-use crate::settings::Hooks;
+use crate::settings::{Hook, Hooks};
+use crate::snapshot::Snapshot;
 
 /// The environment variable that names the run's private directory.
 pub const RUN_DIR_ENV: &str = "BELAY_RUN_DIR";
+/// The name in it that belay keeps for itself.
+pub const OWN: &str = ".belay";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Point {
@@ -50,7 +54,7 @@ impl Point {
         }
     }
 
-    fn hooks(self, hooks: &Hooks) -> &BTreeMap<String, Vec<String>> {
+    fn hooks(self, hooks: &Hooks) -> &BTreeMap<String, Hook> {
         match self {
             Point::BeforeRun => &hooks.before_run,
             Point::BeforeBuild => &hooks.before_build,
@@ -96,6 +100,9 @@ impl HookHost {
 /// What every hook of one run shares.
 pub struct Runner<'a> {
     pub hooks: &'a Hooks,
+    pub programs: &'a Programs,
+    /// The commit being deployed, when `beforeBuild` hooks may change only what they declare.
+    pub snapshot: Option<&'a Snapshot>,
     pub session: &'a Session,
     pub run_dir: &'a RunDir,
     pub run_id: &'a str,
@@ -135,8 +142,15 @@ impl Runner<'_> {
     ) -> Result<()> {
         let input = self.input(point, host, new, outcome).to_string();
         let on = host.map_or_else(String::new, |host| format!(" for {}", host.name));
-        for (name, argv) in point.hooks(self.hooks) {
-            let Err(error) = self.run_one(name, argv, &input) else {
+        for (name, hook) in point.hooks(self.hooks) {
+            let run = || self.run_one(name, &hook.command, &input);
+            let ran = match self.snapshot {
+                Some(snapshot) if point == Point::BeforeBuild => {
+                    snapshot.around(&hook.may_change, run)
+                }
+                _ => run(),
+            };
+            let Err(error) = ran else {
                 continue;
             };
             let error = Error::refused(format!("the {} hook `{name}`{on} failed", point.name()))
@@ -160,7 +174,7 @@ impl Runner<'_> {
         let (ours, theirs) = UnixStream::pair()
             .map_err(|source| Error::failed("cannot open its session").with_source(source))?;
         let theirs_fd = theirs.as_raw_fd();
-        let mut command = Command::new(program);
+        let mut command = self.programs.command(program);
         command
             .args(arguments)
             .env(exec::ENV, theirs_fd.to_string())
@@ -228,7 +242,8 @@ fn prefix_lines(name: &str, pipe: Option<impl Read>) {
     }
 }
 
-/// The run's private directory (mode 0700), removed with everything in it when dropped.
+/// The run's private directory (mode 0700), removed with everything in it when dropped. Hooks may use
+/// any name in it but [`OWN`], which holds belay's own files.
 #[derive(Debug)]
 pub struct RunDir {
     pub path: PathBuf,
@@ -247,7 +262,17 @@ impl RunDir {
                 ))
                 .with_source(source)
             })?;
-        Ok(RunDir { path })
+        let run_dir = RunDir { path };
+        let own = run_dir.own();
+        std::fs::create_dir(&own).map_err(|source| {
+            Error::failed(format!("cannot create {}", own.display())).with_source(source)
+        })?;
+        Ok(run_dir)
+    }
+
+    /// The folder of belay's own files.
+    pub fn own(&self) -> PathBuf {
+        self.path.join(OWN)
     }
 }
 

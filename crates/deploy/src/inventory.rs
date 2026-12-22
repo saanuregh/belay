@@ -6,12 +6,14 @@
 //! builds nothing.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::process::{Command, Stdio};
 
 use belay_protocol::PROTOCOL;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::settings::{locked_belay, own_arguments, unreadable};
 
 /// `belay.bootCheck.timeout`'s default, for an engine module that does not declare it.
 const DEFAULT_BOOT_CHECK_TIMEOUT: u64 = 300;
@@ -21,8 +23,20 @@ const DEFAULT_BOOT_CHECK_TIMEOUT: u64 = 300;
 pub enum Source {
     /// `--flake REF`: `REF#nixosConfigurations`.
     Flake(String),
+    /// A flake at one commit, for a committed-only deploy. Its lock file is part of the commit, so
+    /// one that is out of date is an error.
+    Commit(String),
     /// `--file PATH --attr A`: an attribute set of NixOS systems.
     File { path: String, attr: String },
+}
+
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Source::Flake(reference) | Source::Commit(reference) => reference,
+            Source::File { path, .. } => path,
+        })
+    }
 }
 
 impl Default for Source {
@@ -31,9 +45,10 @@ impl Default for Source {
     }
 }
 
-/// `belay.deploy` as the module defines it (`nix/deploy-options.nix`).
+/// `belay.deploy` as the module defines it (`nix/deploy-options.nix`). An option this build does not
+/// know is an error, as in the settings: the installed belay may be older than the hosts' module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Deploy {
     /// Never empty after [`parse`]: an empty list becomes the host's attribute name.
     pub addresses: Vec<String>,
@@ -46,6 +61,7 @@ pub struct Deploy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutsideCheck {
     pub command: Vec<String>,
 }
@@ -59,6 +75,7 @@ pub enum BuildOn {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Restart {
     pub when: RestartWhen,
     pub message: Option<String>,
@@ -150,11 +167,20 @@ pub struct Wave {
 
 /// The `nix eval` argv for `source`, restricted to `names` when given.
 pub fn eval_command(source: &Source, names: Option<&[String]>) -> Vec<String> {
-    eval_with(source, apply_expression(names))
+    eval_with(source, Outputs::Configurations, apply_expression(names))
 }
 
-/// `nix eval --json` over the configurations of `source`, applying `apply` to them.
-pub fn eval_with(source: &Source, apply: String) -> Vec<String> {
+/// What a `nix eval` reads of a source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outputs {
+    /// `nixosConfigurations`, or the attribute `--attr` names.
+    Configurations,
+    /// Every output of the flake, or the whole file.
+    All,
+}
+
+/// `nix eval --json` of `source`, applying `apply`. Never writes the flake's lock file.
+pub fn eval_with(source: &Source, outputs: Outputs, apply: String) -> Vec<String> {
     let mut argv: Vec<String> = [
         "nix",
         "--extra-experimental-features",
@@ -164,10 +190,25 @@ pub fn eval_with(source: &Source, apply: String) -> Vec<String> {
     ]
     .map(str::to_string)
     .to_vec();
+    let attribute = match outputs {
+        Outputs::Configurations => "nixosConfigurations",
+        Outputs::All => ".",
+    };
     match source {
-        Source::Flake(reference) => argv.push(format!("{reference}#nixosConfigurations")),
+        Source::Flake(reference) => {
+            argv.push("--no-write-lock-file".to_string());
+            argv.push(format!("{reference}#{attribute}"));
+        }
+        Source::Commit(reference) => {
+            argv.push("--no-update-lock-file".to_string());
+            argv.push(format!("{reference}#{attribute}"));
+        }
         Source::File { path, attr } => {
-            argv.extend(["--file".to_string(), path.clone(), attr.clone()]);
+            let attribute = match outputs {
+                Outputs::Configurations => attr.clone(),
+                Outputs::All => String::new(),
+            };
+            argv.extend(["--file".to_string(), path.clone(), attribute]);
         }
     }
     argv.extend(["--apply".to_string(), apply]);
@@ -193,21 +234,15 @@ pub fn chosen(names: Option<&[String]>) -> String {
 /// The `--apply` function: per host `{ enable; deploy; protocols; system; bootCheckTimeout; }`,
 /// or only `{ enable = false; }` for a host without `belay.enable`.
 pub fn apply_expression(names: Option<&[String]>) -> String {
-    let chosen = chosen(names);
     format!(
-        "configurations: builtins.mapAttrs (name: host: \
-         if host.config.belay.enable or false then {{ \
-         enable = true; \
-         deploy = host.config.belay.deploy; \
-         protocols = host.config.belay.protocols; \
-         system = host.pkgs.stdenv.hostPlatform.system; \
-         bootCheckTimeout = host.config.belay.bootCheck.timeout or {DEFAULT_BOOT_CHECK_TIMEOUT}; \
-         }} else {{ enable = false; }}) ({chosen})"
+        "configurations: ({}) ({})",
+        include_str!("inventory.nix"),
+        chosen(names)
     )
 }
 
 /// A Nix string literal holding `text`.
-fn nix_string(text: &str) -> String {
+pub fn nix_string(text: &str) -> String {
     let mut quoted = String::from("\"");
     for character in text.chars() {
         match character {
@@ -242,15 +277,15 @@ pub fn evaluate(source: &Source, names: Option<&[String]>) -> Result<Inventory> 
     }
     let text = String::from_utf8(output.stdout)
         .map_err(|source| Error::failed("`nix eval` printed invalid UTF-8").with_source(source))?;
-    parse(&text)
+    parse(&text, source)
 }
 
-/// Reads the evaluation's JSON.
-pub fn parse(json: &str) -> Result<Inventory> {
+/// Reads the evaluation's JSON; `source` is where it came from.
+pub fn parse(json: &str, source: &Source) -> Result<Inventory> {
     #[derive(Deserialize)]
     struct Entry {
         enable: bool,
-        deploy: Option<Deploy>,
+        deploy: Option<serde_json::Value>,
         protocols: Option<Vec<u32>>,
         system: Option<String>,
         #[serde(rename = "bootCheckTimeout")]
@@ -265,13 +300,17 @@ pub fn parse(json: &str) -> Result<Inventory> {
             inventory.disabled.push(name);
             continue;
         }
-        let (Some(mut deploy), Some(protocols), Some(system)) =
+        let (Some(deploy), Some(protocols), Some(system)) =
             (entry.deploy, entry.protocols, entry.system)
         else {
             return Err(Error::failed(format!(
                 "the evaluation of `{name}` lacks `deploy`, `protocols` or `system`"
             )));
         };
+        let mut deploy: Deploy = serde_json::from_value(deploy).map_err(|error| {
+            let what = format!("`belay.deploy` of {name}");
+            unreadable(&what, &error, source, &own_arguments())
+        })?;
         if deploy.addresses.is_empty() {
             deploy.addresses.push(name.clone());
         }
@@ -367,7 +406,7 @@ pub fn glob_matches(pattern: &str, name: &str) -> bool {
 }
 
 /// Refuses hosts whose engine does not speak this build's protocol.
-pub fn check_protocols(hosts: &[Host]) -> Result<()> {
+pub fn check_protocols(source: &Source, hosts: &[Host]) -> Result<()> {
     let mismatched: Vec<String> = hosts
         .iter()
         .filter(|host| !host.protocols.contains(&PROTOCOL))
@@ -380,9 +419,9 @@ pub fn check_protocols(hosts: &[Host]) -> Result<()> {
         return Ok(());
     }
     Err(Error::refused(format!(
-        "belay protocol mismatch: this belay speaks {PROTOCOL}, but {}; use a belay and engine \
-         from the same release",
-        mismatched.join("; ")
+        "belay protocol mismatch: this belay speaks {PROTOCOL}, but {}{}",
+        mismatched.join("; "),
+        locked_belay(source, &own_arguments())
     )))
 }
 

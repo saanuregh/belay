@@ -11,7 +11,7 @@ use std::process::Command;
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
-use crate::inventory::{self, Source};
+use crate::inventory::{self, Outputs, Source};
 use crate::reach::{Reached, Side};
 use crate::ssh::{self, Connection, Stderr, Target};
 
@@ -42,7 +42,8 @@ pub fn is_signature_error(text: &str) -> bool {
     SIGNATURE_ERRORS.iter().any(|marker| text.contains(marker))
 }
 
-fn nix(words: &[&str]) -> Vec<String> {
+/// A `nix` argv for the commands that need no flakes.
+pub fn nix(words: &[&str]) -> Vec<String> {
     ["nix", "--extra-experimental-features", "nix-command"]
         .iter()
         .chain(words)
@@ -55,6 +56,7 @@ fn nix(words: &[&str]) -> Vec<String> {
 pub fn toplevels_command(source: &Source, names: &[String]) -> Vec<String> {
     inventory::eval_with(
         source,
+        Outputs::Configurations,
         format!(
             "configurations: builtins.mapAttrs (name: host: {{ \
              drv = host.config.system.build.toplevel.drvPath; \

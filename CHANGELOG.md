@@ -13,12 +13,18 @@ First version.
   GRUB, opt-in kexec. A system with new boot inputs, or kept for the next boot, is staged and
   committed only after a boot check passes; if the one-time entry cannot be armed, the old default
   stays and the restart is refused as unprotected.
-- Deploy command (`belay`, `belay.deploy.*` options, `belay.lib.mkDeploy`): `plan`, `build`,
+- Deploy command (`belay`, `belay.deploy.*` options, `belaySettings` flake output): `plan`, `build`,
   `deploy`, `status`, `restart`, `confirm`, `rollback`, `exec`; waves, outside-in checks over a
   fresh login, sudo passwords on stdin only, operator hooks with `belay exec` through
   `BELAY_SESSION`, NDJSON output. A host's addresses are tried in order until SSH connects. What
   the health checks say, a passing check's warning included, is shown during the trial, and a
   rollback names the checks that had not passed.
+- Operator settings are the flake output `belaySettings.<system>`, made by `belay.lib.mkSettings` and
+  read on every run, so the command can be installed. `BELAY_FLAKE` names the flake to use from any
+  folder. Hooks, the password command and outside-in checks start in the flake's folder.
+- `requireCommitted` deploys exactly one commit, plus what `beforeBuild` hooks change under their
+  `mayChange`.
+- `belay.lib.fakeHosts` tests hooks with the real belay against fake hosts.
 - Shim (`belay.shim.enable`): `switch` and `test` from nixos-rebuild, nh, colmena, clan, comin,
   wire, deploy-rs (`activate.custom`, `autoRollback = false`) and `system.autoUpgrade` become
   trials. A system profile entry that wraps the system, as deploy-rs makes, counts as that

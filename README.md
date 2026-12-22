@@ -22,7 +22,7 @@ belay tries a new system before keeping it:
 | Layer | What you use | For |
 |---|---|---|
 | Engine | `belay.*` options (`nixosModules.engine`) | any host; works with any deploy tool |
-| Deploy command | `belay` (`belay.deploy.*` options, `belay.lib.mkDeploy`) | pushing from your machine or CI |
+| Deploy command | `belay` (`belay.deploy.*` options, a `belaySettings` flake output) | pushing from your machine or CI |
 | Shim | `belay.shim.enable` | nixos-rebuild, nh, colmena, clan, comin, wire, `system.autoUpgrade` unchanged; deploy-rs with [one profile change](docs/integrations.md#deploy-rs) |
 
 ## Smallest setup
@@ -74,18 +74,65 @@ nix run github:saanuregh/belay -- deploy box
   command as `sudo -k --stdin -- env -- …`, so a sudoers rule for other commands only does not
   count.
 
-Operator settings (sudo passwords, signing key, hooks) live in your own wrapper:
+## Operator settings
+
+Sudo passwords, your signing key and hooks are settings of the machine you deploy from. They are
+an optional output of the same flake, one per system you deploy from:
 
 ```nix
-belay.lib.mkDeploy {
-  inherit pkgs;
+belaySettings.x86_64-linux = belay.lib.mkSettings {
+  pkgs = nixpkgs.legacyPackages.x86_64-linux;
   settings = {
+    requireCommitted = true;
     sudo.passwordCommand = [ "my-password-helper" ];
     build.signingPublicKeyFile = "/var/lib/nix-cache/key.pub";
-    hooks.beforeRun."10-clean-tree" = [ "git" "diff" "--quiet" ];
   };
-}
+};
 ```
+
+| Setting | Default | What it does |
+|---|---|---|
+| `requireCommitted` | `false` | [deploys only what is committed](#deploying-only-what-is-committed) |
+| `sudo.passwordCommand` | `null` | reads host names on stdin, prints `host=password` lines |
+| `build.signingPublicKeyFile` | `null` | hosts that trust this key accept systems built here |
+| `hooks.<point>.<name>` | none | [programs around a deploy](docs/hooks.md) |
+| `runtimeInputs` | `[ ]` | packages on PATH for all of these programs and for outside-in checks |
+
+belay reads them from the flake on every run that needs them, so an installed `belay` always acts
+on the current ones. `belay status` never does. `nix flake check` warns about an unknown output
+`belaySettings`; that is harmless.
+
+The settings name programs that belay runs on your machine, so `belay --flake REF` trusts `REF` as
+`nix run REF` does.
+
+### Installing the command
+
+Add `belay.packages.<system>.default` to your machine's packages. To use it from any folder, name
+your flake once:
+
+```nix
+environment.variables.BELAY_FLAKE = "/home/me/infra";
+```
+
+belay uses `--flake`, else `BELAY_FLAKE` (an absolute path or a flake URL), else the flake in the
+current folder or above. When the variable decides, belay says so, because it also wins inside
+another checkout of your flake; there, pass `--flake .`.
+
+When the installed belay does not know a setting, a `belay.deploy` option or the hosts' engine, it stops before
+changing anything and prints the command that runs the belay your flake locks.
+
+### Deploying only what is committed
+
+With `requireCommitted`, `belay deploy` refuses a checkout with uncommitted or untracked files, then
+builds exactly the commit it started from. What you edit during the run is left out, and named.
+
+A `beforeBuild` hook that changes files on purpose names them in its `mayChange`
+([hooks](docs/hooks.md#hooks-that-change-files)). Those changes become part of the deploy, and belay
+reminds you to commit them. Your branch, index and history stay as they are: belay builds a commit
+object that no branch names, so `self.rev` in that system is not a commit of your history.
+
+It needs a flake in Git. A repository whose files go through Git filters, such as git-crypt, is
+refused, because Nix reads a commit without them.
 
 ## Commands
 
@@ -115,7 +162,7 @@ cleanly back, 2 usage, 3 refused before any change, 4 needs a human, 130 interru
 ## Documentation
 
 - [Boot protection](docs/boot-protection.md): restarts, staging and the boot check.
-- [Hooks](docs/hooks.md): operator hooks, host hooks and `belay exec`.
+- [Hooks](docs/hooks.md): operator hooks, host hooks, `belay exec`, and testing hooks.
 - [Integrations](docs/integrations.md): the engine under other deploy tools.
 - [Migrating](docs/migrating.md): from colmena, deploy-rs or nixos-rebuild.
 

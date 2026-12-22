@@ -1,6 +1,6 @@
-//! `belay deploy`, in the run order of decision 15: evaluate → `beforeRun` → reach →
-//! credentials → `beforeBuild` → build and copy everything → per wave: `beforeActivate`, the
-//! trial, the restart → `afterHost` → summary → `afterRun`.
+//! `belay deploy`, in this order: evaluate → fix the commit (`requireCommitted`) → `beforeRun` →
+//! reach → credentials → `beforeBuild` → build and copy everything → per wave: `beforeActivate`,
+//! the trial, the restart → `afterHost` → summary → `afterRun`.
 //!
 //! A host refused, failed or rolled back fails its wave, and later waves are skipped unless
 //! `--keep-going`. Ctrl-C tells every trial in flight to roll back, skips what has not started,
@@ -20,7 +20,9 @@ use crate::reach::{self, Reached};
 use crate::report::{self, HostOutcome, Outcome};
 use crate::restart::{self, Plan, Restarted};
 use crate::session::Session;
-use crate::settings::Settings;
+use crate::setup::Setup;
+use crate::snapshot::{self, Pinned, Snapshot};
+use crate::source::Flake;
 use crate::sudo::{self, Login};
 
 /// One selected host through the run.
@@ -104,14 +106,12 @@ impl HostRun {
     }
 }
 
-pub fn deploy(
-    global: &Global,
-    settings: &Settings,
-    selection: &Selection,
-    options: &DeployOptions,
-) -> Result<i32> {
+pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -> Result<i32> {
+    // First, so that a committed-only deploy reads the hosts and settings of the commit it fixes, or
+    // finds that the checkout moved on.
+    let flake = Flake::of(&global.source)?;
     let hosts = inventory::selected(&global.source, selection)?;
-    inventory::check_protocols(&hosts)?;
+    inventory::check_protocols(&global.source, &hosts)?;
     if let Some(unknown) = options
         .addresses
         .keys()
@@ -121,13 +121,34 @@ pub fn deploy(
             "`--address` names `{unknown}`, which this run does not deploy"
         )));
     }
-    let ordered = inventory::in_wave_order(hosts);
     let run_id = hooks::run_id();
     let run_dir = RunDir::create(&run_id)?;
+    let setup = Setup::load(&global.source, flake, &run_dir)?;
+    if !setup.declared {
+        eprintln!(
+            "belay: {} sets no belaySettings; using the defaults",
+            global.source
+        );
+    }
+    let settings = &setup.settings;
+    let ordered = inventory::in_wave_order(hosts);
     let session = Session::default();
     let host_names: Vec<String> = ordered.iter().map(|host| host.name.clone()).collect();
+    let pinned = if settings.require_committed {
+        Some(snapshot::pin(
+            setup.flake.as_ref(),
+            &global.source,
+            &host_names.join(", "),
+            &run_dir.own(),
+        )?)
+    } else {
+        None
+    };
+    let snapshot = pinned.as_ref().and_then(Pinned::snapshot);
     let runner = Runner {
         hooks: &settings.hooks,
+        programs: &setup.programs,
+        snapshot,
         session: &session,
         run_dir: &run_dir,
         run_id: &run_id,
@@ -146,6 +167,7 @@ pub fn deploy(
     let credentials = sudo::collect(
         &logins,
         settings.sudo.password_command.as_deref(),
+        &setup.programs,
         !global.non_interactive,
     )?;
     session.set_credentials(credentials);
@@ -171,7 +193,7 @@ pub fn deploy(
         }
     }
     if !interrupt::interrupted() {
-        build_all(global, &mut runs);
+        build_all(global, pinned.as_ref(), &mut runs);
     }
     drive_waves(global, options, &session, &runner, &mut runs);
 
@@ -185,11 +207,16 @@ pub fn deploy(
     let summary = serde_json::json!({"hosts": outcomes, "exit": code});
     // A failing afterRun hook only warns.
     let _ = runner.run(Point::AfterRun, None, None, Some(summary));
+    // The hosts are settled: a failing reminder only warns.
+    if let Some(Err(error)) = snapshot.map(Snapshot::remind) {
+        eprintln!("belay: warning: cannot tell which files changed during this run: {error}");
+    }
     Ok(code)
 }
 
-/// Evaluates, builds and copies every host still in the run; returns when all copies are done.
-fn build_all(global: &Global, runs: &mut [HostRun]) {
+/// Evaluates, builds and copies every host still in the run, from the `pinned` commit or else the
+/// source as it is now; returns when all copies are done.
+fn build_all(global: &Global, pinned: Option<&Pinned>, runs: &mut [HostRun]) {
     let building: Vec<Reached> = runs
         .iter()
         .filter(|host| host.settled.is_none())
@@ -199,7 +226,8 @@ fn build_all(global: &Global, runs: &mut [HostRun]) {
         return;
     }
     let names: Vec<String> = building.iter().map(|host| host.host.name.clone()).collect();
-    let mut results = match build::evaluate(&global.source, &names) {
+    let source = pinned.map_or_else(|| Ok(global.source.clone()), Pinned::source);
+    let mut results = match source.and_then(|source| build::evaluate(&source, &names)) {
         Ok(toplevels) => build::build_and_copy(&building, &toplevels),
         Err(error) => names
             .iter()
@@ -334,6 +362,7 @@ fn activate(options: &DeployOptions, session: &Session, runner: &Runner, host: &
     }
     let trial = Trial {
         session,
+        programs: runner.programs,
         host: &host.reached.host,
         address: &host.reached.target.address,
         new: &new,

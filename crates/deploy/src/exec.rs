@@ -26,7 +26,7 @@ use crate::interrupt;
 use crate::inventory::{self, Selection, Selector};
 use crate::reach;
 use crate::session::Session;
-use crate::settings::Settings;
+use crate::setup::OnDemand;
 use crate::ssh::{Stream, UNREACHABLE};
 use crate::sudo::{self, Login};
 
@@ -46,28 +46,16 @@ struct ExecRequest {
 }
 
 /// `belay exec`: through the session inside a hook, else directly.
-pub fn exec(
-    global: &Global,
-    settings: &Settings,
-    selection: &Selection,
-    sudo: bool,
-    argv: &[String],
-) -> Result<i32> {
+pub fn exec(global: &Global, selection: &Selection, sudo: bool, argv: &[String]) -> Result<i32> {
     match std::env::var(ENV) {
         Ok(fd) => through_session(&fd, selection, sudo, argv),
-        Err(_) => direct(global, settings, selection, sudo, argv),
+        Err(_) => direct(global, selection, sudo, argv),
     }
 }
 
 /// Reaches the selected hosts, settles root on them when asked, and runs the command on each in
 /// wave order. Returns the first non-zero exit status.
-fn direct(
-    global: &Global,
-    settings: &Settings,
-    selection: &Selection,
-    sudo: bool,
-    argv: &[String],
-) -> Result<i32> {
+fn direct(global: &Global, selection: &Selection, sudo: bool, argv: &[String]) -> Result<i32> {
     let hosts = inventory::in_wave_order(inventory::selected(&global.source, selection)?);
     let mut contacts = Vec::new();
     for host in &hosts {
@@ -88,9 +76,12 @@ fn direct(
                 root: *root,
             })
             .collect();
+        let on_demand = OnDemand::new(&global.source);
+        let setup = on_demand.get(logins.iter().any(|login| !login.root))?;
         let credentials = sudo::collect(
             &logins,
-            settings.sudo.password_command.as_deref(),
+            setup.settings.sudo.password_command.as_deref(),
+            &setup.programs,
             !global.non_interactive,
         )?;
         session.set_credentials(credentials);
@@ -157,13 +148,15 @@ fn through_session(fd: &str, selection: &Selection, sudo: bool, argv: &[String])
     Ok(first)
 }
 
-/// Waits for this client's turn on the session: an exclusive lock on `session.lock` in the
+/// Waits for this client's turn on the session: an exclusive lock on a file in the
 /// run's directory, released when the file is dropped. Without `BELAY_RUN_DIR`, no lock.
 fn session_turn() -> Result<Option<File>> {
     let Some(dir) = std::env::var_os(hooks::RUN_DIR_ENV) else {
         return Ok(None);
     };
-    let path = std::path::Path::new(&dir).join("session.lock");
+    let path = std::path::Path::new(&dir)
+        .join(hooks::OWN)
+        .join("session.lock");
     let failed =
         |source| Error::failed(format!("cannot lock {}", path.display())).with_source(source);
     let file = OpenOptions::new()

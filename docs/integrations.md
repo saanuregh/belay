@@ -48,6 +48,12 @@ killed during a trial does not stop it: the host's timers still decide.
   window is open. Run that command over a **new** SSH connection; without it the host rolls back.
   Not allowed with `system.autoUpgrade`, which has nobody to confirm.
 
+**Keep the login's user manager running.** A switch reloads the user services of everyone who is
+logged in, and fails with exit 4 when one of those user managers stops in the middle. That can
+happen to a tool that closes its SSH session during the switch, because systemd stops the login's
+manager shortly after; belay then rolls back a good system. Set `users.users.<login>.linger = true`
+for the login your tool deploys with.
+
 ## Per tool
 
 | Tool | Setup | Notes |

@@ -79,6 +79,7 @@ with open(os.environ["STUB_LOG"], "a") as log:
         "program": "hook",
         "name": name,
         "point": point,
+        "cwd": os.getcwd(),
         "host": host,
         "input": event,
         "stdin": text,

@@ -63,6 +63,9 @@ let
 
       # The remote confirm command is run over a real SSH connection to this host.
       services.openssh.enable = true;
+      # A switch reloads the user manager of every login, and the activation fails when one stops
+      # in the middle: logind stops it soon after the last SSH session closes (docs/integrations.md).
+      users.users.root.linger = true;
 
       specialisation = {
         good.configuration = variant "good";

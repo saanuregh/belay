@@ -3,25 +3,27 @@
 belay knows nothing about your secrets manager, VPN or host roles. You add those through two kinds
 of hooks:
 
-- **Operator hooks** run on your machine, around a deploy (`belay.lib.mkDeploy` settings).
+- **Operator hooks** run on your machine, around a deploy (the flake's [`belaySettings`](../README.md#operator-settings)).
 - **Host hooks** run as root on the host, around a trial (`belay.hooks.*` NixOS options).
 
 ## Operator hooks
 
 ```nix
-belay.lib.mkDeploy {
+belaySettings.x86_64-linux = belay.lib.mkSettings {
   inherit pkgs;
-  settings.hooks = {
-    beforeRun."10-clean-tree" = [ "git" "diff" "--quiet" "HEAD" ];
-    beforeBuild."10-enroll" = [ "${./enroll}" ];
-    afterRun."10-notify" = [ "${./notify}" ];
+  settings = {
+    hooks.beforeBuild."10-enroll" = {
+      command = [ "${pkgs.writeShellScript "enroll" (builtins.readFile ./enroll.sh)}" ];
+      mayChange = [ "secrets" ];
+    };
+    hooks.afterRun."10-notify".command = [ "my-notifier" ];
+    runtimeInputs = [ pkgs.jq ];
   };
-  settings.runtimeInputs = [ pkgs.git pkgs.curl ];
-}
+};
 ```
 
-Each hook is an argv. Hooks at one point run in name order, and only one hook runs at a time in
-a run, even when `--parallel` deploys several hosts at once.
+`command` is a program and its arguments. Hooks at one point run in name order, and only one hook
+runs at a time in a run, even when `--parallel` deploys several hosts at once.
 
 | Point | Runs | A non-zero exit |
 |---|---|---|
@@ -52,8 +54,10 @@ stopped before touching any host.
 `host` is null for `beforeRun` and `afterRun`. `new` is set from `beforeActivate` on. `outcome` is
 the host's summary row for `afterHost`, and `{"hosts": […], "exit": N}` for `afterRun`.
 
-**Environment.** `BELAY_RUN_DIR` is a directory private to the run, for state shared between
-hooks. `BELAY_SESSION` is the hook's end of a socket into the running deploy. A hook's output goes
+**Environment.** A hook starts in the flake's folder, wherever you started belay; for a flake that is
+not on your machine that is a read-only copy. On its PATH come this belay, then `runtimeInputs`,
+then your own PATH. The same goes for the password command and outside-in checks. `BELAY_RUN_DIR` is a directory private to the run, for state shared between
+hooks, under any name but `.belay`. `BELAY_SESSION` is the hook's end of a socket into the running deploy. A hook's output goes
 to stderr, each line prefixed with its name.
 
 **Running commands on hosts.** Inside a hook, `belay exec HOST [--sudo] -- CMD…` goes through
@@ -64,6 +68,71 @@ once from one hook take turns. Outside a hook, `belay exec` connects by itself.
 `BELAY_SESSION` is a file descriptor number. A hook that starts `belay exec` from a language that
 closes inherited descriptors must keep it open, for example Python's
 `subprocess.run(…, pass_fds=[int(os.environ["BELAY_SESSION"])])`.
+
+### Hooks that change files
+
+With [`requireCommitted`](../README.md#deploying-only-what-is-committed), a `beforeBuild` hook may
+change files only under its `mayChange`, a list of files and folders from the flake's folder.
+
+- What a successful hook changes there is built, for every host of the run. A new file that Git
+  ignores refuses the host, because Nix would not see it either.
+- A change anywhere else refuses the host. An editor saving a file while the hook runs looks the
+  same; rerun the deploy.
+- A file under `mayChange` that something else already changed during the run also refuses the
+  host, so a hook that failed halfway for one host never leaves its files in another's system.
+
+Without `requireCommitted` the working tree is built as it is, and `mayChange` has no effect.
+
+### Testing hooks
+
+`belay.lib.fakeHosts` is the real belay in front of fake hosts, for a check that needs neither a
+network nor VMs:
+
+```nix
+checks.x86_64-linux.enroll = pkgs.runCommand "enroll" {
+  nativeBuildInputs = [
+    pkgs.git
+    (belay.lib.fakeHosts {
+      inherit pkgs;
+      settings = self.belaySettings.x86_64-linux;
+      hosts = { inherit (self.nixosConfigurations) gw; };
+      hostPackages = [ pkgs.age ];
+    })
+  ];
+} ''
+  export HOME=$TMPDIR
+  cp -r --no-preserve=mode ${./tests/infra} infra && cd infra
+  git init -q && git add . && git -c user.name=t -c user.email=t@example.invalid commit -qm start
+  mkdir -p $BELAY_FAKES/gw/root/var/lib/sops-nix
+  echo age1new > $BELAY_FAKES/gw/root/var/lib/sops-nix/recipient
+
+  belay deploy gw --non-interactive
+
+  # Built with the hook's change, and kept.
+  grep age1new $BELAY_FAKES/gw/running/secrets/recipients.json
+  touch $out
+'';
+```
+
+belay, Git, your hooks and `nix flake metadata` are real. So are the commands that run on a host:
+each host is a folder they see as `/`, with a shell, coreutils, grep and `hostPackages`. The
+evaluation, the build and the trial are fakes, and a "system" is the source tree it would have been
+built from. `hosts` are your own configurations, of which only `belay.*` and the platform are read.
+
+| In `$BELAY_FAKES/<host>/` | |
+|---|---|
+| `root/` | the host's files |
+| `built/`, `running/` | the source of the last system built for it, and of the one it runs |
+| `sudo-password` | create it to make sudo ask for this password |
+| `offline` | create it to make SSH fail to connect |
+| `unhealthy` | create it to make every trial roll back |
+
+`$BELAY_FAKES/log` has one JSON line per fake `ssh` and `nix` call, with its arguments, environment
+and stdin, for example to prove that no secret reached an argument.
+
+- The test repository's `flake.nix` needs no inputs, or a committed lock file.
+- Files on a fake host belong to one real user, so a login can read what only root could read on a
+  real host: a forgotten `--sudo` is not caught.
 
 ## Host hooks
 

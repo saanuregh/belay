@@ -115,7 +115,7 @@ let
     done
   '';
 
-  belay = import ../../nix/mk-deploy.nix {
+  settings = import ../../nix/mk-settings.nix {
     inherit pkgs;
     settings.sudo.passwordCommand = [ "${passwordCommand}" ];
   };
@@ -150,7 +150,7 @@ let
 
   # A system's derivation closure holds every source it is built from, which a test VM cannot
   # hold, so the deployer's `nix build` of a toplevel only prints the output already in its
-  # store. Every other `nix` call, the copy to the targets included, is the real one.
+  # store, and that of the settings only makes its link. Every other `nix` call, the copy to the targets included, is the real one.
   builtNix =
     nodes:
     lib.hiPrio (
@@ -172,6 +172,7 @@ let
                   "gamma"
                 ]
               }
+              "${builtins.unsafeDiscardStringContext settings.drvPath}^out") ln -s ${settings} "$6" ;;
               *^out) echo "test nix: unexpected build of $word" >&2; exit 1 ;;
             esac
           done
@@ -193,7 +194,7 @@ pkgs.testers.runNixOSTest {
         imports = [ audit ];
         system.stateVersion = "26.11";
         environment.systemPackages = [
-          belay
+          pkgs.belay
           (builtNix nodes)
         ];
         environment.etc = {
@@ -218,6 +219,12 @@ pkgs.testers.runNixOSTest {
               ) hosts;
             in
             {
+              belaySettings.${pkgs.stdenv.hostPlatform.system} = {
+                value = builtins.fromJSON (
+                  builtins.unsafeDiscardStringContext (builtins.readFile ${settings})
+                );
+                drvPath = "${builtins.unsafeDiscardStringContext settings.drvPath}";
+              };
               # The two direct-boot targets, and the one with boot protection on its own.
               hosts = removeAttrs all [ "gamma" ];
               staged = {

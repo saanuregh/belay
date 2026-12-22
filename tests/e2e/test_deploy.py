@@ -22,6 +22,7 @@ from harness import (
     inventory,
     new,
     prepared,
+    repository,
     summary,
     trial,
 )
@@ -39,7 +40,13 @@ def hook(name, *specs):
 
 
 def settings(password=True, **hooks):
-    chosen = {"schema": 1, "hooks": hooks}
+    """Settings with these hooks, each given as its command."""
+    chosen = {
+        "hooks": {
+            point: {name: {"command": command} for name, command in named.items()}
+            for point, named in hooks.items()
+        }
+    }
     if password:
         chosen["sudo"] = {"passwordCommand": ["pw"]}
     return chosen
@@ -108,7 +115,7 @@ class RunOrder(unittest.TestCase):
             lambda c: (
                 c["program"] == "nix"
                 and "eval" in c["argv"]
-                and "drvPath" in c["argv"][-1]
+                and "toplevel.drvPath" in c["argv"][-1]
             ),
         )
         before_build = hook_calls(run, "beforeBuild")
@@ -636,6 +643,7 @@ class Interrupt(unittest.TestCase):
             process = subprocess.Popen(
                 [BELAY, "deploy", "canary"],
                 env=environment,
+                cwd=repository(log),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -661,6 +669,7 @@ class Interrupt(unittest.TestCase):
             process = subprocess.Popen(
                 [BELAY, "deploy", "canary"],
                 env=environment,
+                cwd=repository(log),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

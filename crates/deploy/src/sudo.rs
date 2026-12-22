@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 
 use crate::error::{Error, Result};
 use crate::interrupt;
+use crate::programs::Programs;
 use crate::ssh::{self, Connection, Output, Stderr, Target};
 
 /// Password prompts per host before the run is refused.
@@ -226,6 +227,7 @@ pub const PASSWORDLESS_PROBE: [&str; 6] = ["sudo", "-k", "-n", "--", "env", "tru
 pub fn collect(
     hosts: &[Login],
     password_command: Option<&[String]>,
+    programs: &Programs,
     interactive: bool,
 ) -> Result<Credentials> {
     let mut credentials = Credentials::default();
@@ -263,7 +265,7 @@ pub fn collect(
         let (program, arguments) = argv
             .split_first()
             .ok_or_else(|| Error::refused("`sudo.passwordCommand` is empty"))?;
-        let mut command = Command::new(program);
+        let mut command = programs.command(program);
         command.args(arguments);
         let output = run_password_command(command, program, &names)?;
         interrupt::check()?;

@@ -37,7 +37,7 @@ instead.
 | nixos-rebuild | belay |
 |---|---|
 | `--target-host user@host` | `belay.deploy.addresses`, `belay.deploy.user` |
-| `--use-remote-sudo` / `--ask-sudo-password` | a non-root `user`, and `sudo.passwordCommand` in `belay.lib.mkDeploy` or a prompt |
+| `--use-remote-sudo` / `--ask-sudo-password` | a non-root `user`, and `sudo.passwordCommand` in `belaySettings` or a prompt |
 | `--build-host` | `belay.deploy.buildOn` |
 | `switch` | `belay deploy` |
 | `boot` | `belay deploy --goal boot` (tried once at the next boot when the protection allows) |

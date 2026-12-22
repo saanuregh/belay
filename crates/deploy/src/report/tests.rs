@@ -48,7 +48,10 @@ fn plan_rows_show_the_reached_address_build_side_and_protection() {
       "b":{"enable":true,"protocols":[1],"system":"x86_64-linux","deploy":{"addresses":["b1","b2"],
         "user":null,"tags":[],"wave":5,"buildOn":"auto","checks":{},
         "restart":{"when":"auto","message":null,"timeout":300}}}}"#;
-    let host = inventory::parse(json).unwrap().hosts.remove(0);
+    let host = inventory::parse(json, &inventory::Source::default())
+        .unwrap()
+        .hosts
+        .remove(0);
     let engine: belay_protocol::Report = serde_json::from_str(
         r#"{"protocol":1,"engine":"1.0.0","result":"ok","boot_id":"b","running":"/r",
             "booted":"/r","boot":{"protection":"grub-reboot","armed":false}}"#,

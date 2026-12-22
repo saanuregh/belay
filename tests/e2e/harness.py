@@ -1,21 +1,21 @@
-"""Helpers for the end-to-end tests of the built `belay` against stub `nix` and `ssh` first on PATH.
+"""Helpers for the end-to-end tests of the built `belay` against the fake `nix` and `ssh` of testkit/,
+first on PATH.
 
-The stubs record their argv, environment and stdin in STUB_LOG and answer from fixtures: the
-hosts' SSH behaviour comes from HOSTS (written to STUB_HOSTS per run). Nothing real is evaluated
-except the `--apply` function, which runs once with real Nix on a dummy store over fake
-configurations.
+The fakes record their argv, environment and stdin in STUB_LOG and answer from fixtures: the
+hosts' SSH behaviour comes from HOSTS (written to STUB_HOSTS per run). belay runs in a small Git
+repository, whose metadata is read by real Nix; the hosts are not evaluated.
 """
 
 import contextlib
+import fcntl
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 BELAY = os.environ["BELAY"]
-CONFIGURED = os.environ["CONFIGURED"]
-SETTINGS_FILE = os.environ["SETTINGS_FILE"]
 STUBS = os.environ["STUBS"]
 FIXTURES = Path(os.environ["FIXTURES"])
 REAL_NIX = os.environ["REAL_NIX"]
@@ -94,6 +94,44 @@ def hosts(**changes):
     return fixture
 
 
+def git(repository, *arguments):
+    """Runs git in a test repository and returns what it prints."""
+    return subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-C",
+            str(repository),
+            *arguments,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+def make_repository(folder):
+    folder.mkdir(parents=True)
+    (folder / "flake.nix").write_text("{ outputs = _: { }; }\n")
+    git(folder, "init", "-q", "-b", "main")
+    git(folder, "add", "-A")
+    git(folder, "commit", "-qm", "start")
+
+
+# Copied for every run, which is faster than making one.
+REPOSITORY = Path(tempfile.mkdtemp()) / "repository"
+make_repository(REPOSITORY)
+
+
+def reads_settings(call):
+    """Whether a `nix` call evaluates the settings or fetches their programs."""
+    argv = call["argv"]
+    return any("belaySettings" in word for word in argv) or "--out-link" in argv
+
+
 class Run:
     def __init__(self, process, calls):
         self.code = process.returncode
@@ -108,10 +146,20 @@ class Run:
         return [call for call in self.calls if call["program"] == "ssh"]
 
     def nix(self, verb):
+        """The `nix` calls with `verb`, except those that read the settings."""
         return [
             call["argv"]
             for call in self.calls
-            if call["program"] == "nix" and verb in call["argv"]
+            if call["program"] == "nix"
+            and verb in call["argv"]
+            and not reads_settings(call)
+        ]
+
+    def settings_reads(self):
+        return [
+            call["argv"]
+            for call in self.calls
+            if call["program"] == "nix" and reads_settings(call)
         ]
 
 
@@ -121,7 +169,8 @@ def prepared(
 ):
     """A scratch directory with the stubs' inputs; yields the environment and the call log.
 
-    `inventory` names a file in FIXTURES or is the evaluated inventory itself (a dict)."""
+    `inventory` names a file in FIXTURES or is the evaluated inventory itself (a dict). `settings`
+    is the value of the flake's settings, `{}` for a flake without any."""
     with tempfile.TemporaryDirectory() as scratch:
         log = Path(scratch) / "calls"
         log.touch()
@@ -129,6 +178,7 @@ def prepared(
         hosts_file.write_text(json.dumps(fixture or hosts()))
         state = Path(scratch) / "state"
         state.mkdir()
+        shutil.copytree(REPOSITORY, Path(scratch) / "repository")
         key = Path(scratch) / "key.pub"
         key.write_text(OPERATOR_KEY + "\n")
         if isinstance(inventory, dict):
@@ -145,30 +195,44 @@ def prepared(
             "STUB_STATE": str(state),
             "STUB_TOPLEVELS": str(FIXTURES / "toplevels.json"),
             "STUB_BELAY": program,
+            "STUB_SETTINGS": str(Path(scratch) / "settings.json"),
+            "REAL_NIX": REAL_NIX,
         }
-        if program == BELAY:
-            settings_file = Path(scratch) / "settings.json"
-            chosen = settings or {
-                "schema": 1,
+        if settings is None:
+            settings = {
                 "build": {"signingPublicKeyFile": str(key)},
                 "sudo": {"passwordCommand": ["pw"]},
             }
-            settings_file.write_text(json.dumps(chosen))
-            environment["BELAY_SETTINGS"] = str(settings_file)
+        declared = {
+            "value": settings,
+            "drv": "/nix/store/ssssssssssssssssssssssssssssssss-belay-settings.json.drv",
+        }
+        Path(environment["STUB_SETTINGS"]).write_text(
+            json.dumps(declared if settings else {})
+        )
         environment.update(env or {})
         yield environment, log
 
 
 def calls_in(log):
-    return [json.loads(line) for line in log.read_text().splitlines()]
+    """The calls so far, also while belay runs: the fakes hold the lock while they write one."""
+    with open(log) as file:
+        fcntl.flock(file, fcntl.LOCK_SH)
+        return [json.loads(line) for line in file]
 
 
-def belay(*args, program=BELAY, stdin=None, **options):
+def repository(log):
+    """The test repository of the run with this log."""
+    return log.parent / "repository"
+
+
+def belay(*args, program=BELAY, stdin=None, cwd=None, **options):
     with prepared(program=program, **options) as (environment, log):
         process = subprocess.run(
             [program, *args],
             check=False,
             env=environment,
+            cwd=cwd or repository(log),
             input=stdin,
             stdin=None if stdin is not None else subprocess.DEVNULL,
             capture_output=True,

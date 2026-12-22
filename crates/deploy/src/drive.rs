@@ -5,7 +5,6 @@
 //! sends `rollback` only when the run is interrupted.
 
 use std::collections::BTreeSet;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use belay_protocol::{CheckStatus, Phase, RefusalReason, Report, ResultKind, TrialReport, exit};
@@ -14,6 +13,7 @@ use crate::cli::DeployGoal;
 use crate::engine::{self, Answer};
 use crate::interrupt;
 use crate::inventory::Host;
+use crate::programs::Programs;
 use crate::report::{Outcome, word};
 use crate::session::Session;
 use crate::ssh::{self, Connection, Stderr};
@@ -53,6 +53,7 @@ impl Driven {
 /// Where and what a trial runs.
 pub struct Trial<'a> {
     pub session: &'a Session,
+    pub programs: &'a Programs,
     pub host: &'a Host,
     /// The address that starts the trial; it must also confirm it.
     pub address: &'a str,
@@ -257,7 +258,7 @@ impl Trial<'_> {
             }
             Err(error) => return Err(format!("a fresh login failed: {error}")),
         }
-        outside_in(self.host, self.address)?;
+        outside_in(self.host, self.address, self.programs)?;
         interrupt::check().map_err(|error| error.to_string())?;
         // The proofs take time and have no timeout of their own.
         let left = self
@@ -435,7 +436,7 @@ fn not_passing_checks(trial: &TrialReport) -> Vec<String> {
 
 /// Runs the host's outside-in checks on this machine, in name order. `Err` names the first that
 /// failed; its output goes to stderr.
-pub fn outside_in(host: &Host, address: &str) -> Result<(), String> {
+pub fn outside_in(host: &Host, address: &str, programs: &Programs) -> Result<(), String> {
     for (name, check) in &host.deploy.checks {
         let argv: Vec<String> = check
             .command
@@ -450,7 +451,7 @@ pub fn outside_in(host: &Host, address: &str) -> Result<(), String> {
                 "the outside-in check `{name}` has an empty command"
             ));
         };
-        let mut command = Command::new(program);
+        let mut command = programs.command(program);
         command.args(arguments);
         let output = ssh::capture(command, program, None, Stderr::Capture)
             .map_err(|error| format!("the outside-in check `{name}` could not run: {error}"))?;

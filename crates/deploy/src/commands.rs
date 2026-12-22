@@ -13,7 +13,7 @@ use crate::reach;
 use crate::report::{self, Outcome, word};
 use crate::restart::{self, Restarted};
 use crate::session::Session;
-use crate::settings::Settings;
+use crate::setup::{OnDemand, Setup};
 use crate::ssh::{Connection, Target};
 use crate::sudo::{self, Login};
 
@@ -34,9 +34,10 @@ fn one(global: &Global, name: &str) -> Result<Host> {
 }
 
 /// A host reached over a fresh connection, with its engine's report and root on it.
-struct Reached {
+struct Reached<'a> {
     session: Session,
     report: Report,
+    setup: &'a Setup,
 }
 
 /// Reaches `host`, at `address` when given, and requires its engine.
@@ -51,27 +52,35 @@ fn contact(host: &Host, address: Option<&str>) -> Result<(Target, u32, Report)> 
     Ok((target, probe.uid, report))
 }
 
-/// Settles root on a contacted host.
-fn with_root(
+/// Settles root on a contacted host. The settings are loaded only for a login that needs sudo, or
+/// when the command `runs_programs` of the operator's.
+fn with_root<'a>(
     global: &Global,
-    settings: &Settings,
+    on_demand: &'a OnDemand,
+    runs_programs: bool,
     host: &Host,
     (target, uid, report): (Target, u32, Report),
-) -> Result<Reached> {
+) -> Result<Reached<'a>> {
     let session = Session::default();
     let login = Login {
         name: &host.name,
         target: &target,
         root: uid == 0,
     };
+    let setup = on_demand.get(runs_programs || !login.root)?;
     let credentials = sudo::collect(
         &[login],
-        settings.sudo.password_command.as_deref(),
+        setup.settings.sudo.password_command.as_deref(),
+        &setup.programs,
         !global.non_interactive,
     )?;
     session.reached(&host.name, target);
     session.set_credentials(credentials);
-    Ok(Reached { session, report })
+    Ok(Reached {
+        session,
+        report,
+        setup,
+    })
 }
 
 /// The engine that owns the host's newest trial, or the running system's.
@@ -117,12 +126,7 @@ pub fn status(global: &Global, selection: &Selection) -> Result<i32> {
 /// `belay confirm HOST`: confirms the trial that awaits its confirm, after the same fresh login
 /// and outside-in checks a deploy runs. A failing check refuses (exit 3); the timer still
 /// decides.
-pub fn confirm(
-    global: &Global,
-    settings: &Settings,
-    name: &str,
-    address: Option<&str>,
-) -> Result<i32> {
+pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32> {
     let host = one(global, name)?;
     let contacted = contact(&host, address)?;
     let trial = contacted
@@ -143,9 +147,12 @@ pub fn confirm(
     let (id, new) = (trial.id.clone(), trial.new.clone());
     // The outside-in checks and the confirm's fresh login use the address that answered.
     let address = contacted.0.address.clone();
-    let reached = with_root(global, settings, &host, contacted)?;
+    let on_demand = OnDemand::new(&global.source);
+    let runs_checks = !host.deploy.checks.is_empty();
+    let reached = with_root(global, &on_demand, runs_checks, &host, contacted)?;
     let driver = Trial {
         session: &reached.session,
+        programs: &reached.setup.programs,
         host: &host,
         address: &address,
         new: &new,
@@ -173,9 +180,10 @@ pub fn confirm(
 
 /// `belay rollback HOST`: rolls back the host's trial unless it is decided. Exit 0 once the
 /// host is cleanly back.
-pub fn rollback(global: &Global, settings: &Settings, name: &str) -> Result<i32> {
+pub fn rollback(global: &Global, name: &str) -> Result<i32> {
     let host = one(global, name)?;
-    let reached = with_root(global, settings, &host, contact(&host, None)?)?;
+    let on_demand = OnDemand::new(&global.source);
+    let reached = with_root(global, &on_demand, false, &host, contact(&host, None)?)?;
     let answer = engine::call(
         &reached.session,
         name,
@@ -220,12 +228,13 @@ pub fn rollback(global: &Global, settings: &Settings, name: &str) -> Result<i32>
 /// `belay restart`: restarts each selected host that owes a restart, one at a time, and waits
 /// for its new boot and boot check. An unprotected restart is announced, not refused: the
 /// operator asked for it.
-pub fn restart(global: &Global, settings: &Settings, selection: &Selection) -> Result<i32> {
+pub fn restart(global: &Global, selection: &Selection) -> Result<i32> {
     let mut codes = Vec::new();
+    let on_demand = OnDemand::new(&global.source);
     for host in selected(global, selection)? {
         interrupt::check()?;
         let name = &host.name;
-        let reached = with_root(global, settings, &host, contact(&host, None)?)?;
+        let reached = with_root(global, &on_demand, false, &host, contact(&host, None)?)?;
         let Some(owed) = engine::restart_owed(&reached.report) else {
             println!("{name}: no restart owed");
             continue;
