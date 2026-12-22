@@ -9,6 +9,9 @@ builtins.mapAttrs (
       protocols = host.config.belay.protocols;
       system = host.pkgs.stdenv.hostPlatform.system;
       bootCheckTimeout = host.config.belay.bootCheck.timeout or 300;
+      optionalChecks = builtins.any (check: !(check.required or true)) (
+        builtins.attrValues host.config.belay.checks
+      );
     }
   else
     { enable = false; }

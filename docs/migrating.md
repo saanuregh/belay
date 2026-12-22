@@ -45,7 +45,8 @@ instead.
 ## What changes in behaviour
 
 - A deploy succeeds only after the new system passed its checks and was confirmed over a fresh
-  login. A deploy that used to "succeed" with a broken service now rolls back and exits 1.
+  login. A deploy that used to "succeed" with a broken service now rolls back and exits 1, unless
+  the service's check has `required = false`.
 - One host at a time by default, wave by wave; a failed host stops later waves unless
   `--keep-going`.
 - A new kernel is not the boot default after the deploy. It is staged and committed after its

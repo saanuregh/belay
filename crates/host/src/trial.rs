@@ -284,6 +284,34 @@ fn refused(
     Ok((report, code))
 }
 
+/// Waits until no other `start` or `check` runs, and holds them off until it is dropped.
+pub fn engine_lock() -> Result<fs::File, Error> {
+    create_run_dir()?;
+    let path = Path::new(RUN_DIR).join("lock");
+    let lock = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(Error::io("open", &path))?;
+    lock.lock().map_err(Error::io("lock", &path))?;
+    Ok(lock)
+}
+
+/// The refusal while a trial or the boot check is pending, asked under [`engine_lock`].
+pub fn busy() -> Result<Option<(Report, i32)>, Failure> {
+    let pending = systemd::pending()?;
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    refused(
+        ResultKind::Busy,
+        RefusalReason::Busy,
+        pending.join("\n"),
+        exit::REFUSED,
+    )
+    .map(Some)
+}
+
 /// `belay-host start`.
 pub fn start(toplevel: &Path, options: &StartOptions) -> Result<(Report, i32), Failure> {
     if !systemd::is_root() {
@@ -300,23 +328,9 @@ pub fn start(toplevel: &Path, options: &StartOptions) -> Result<(Report, i32), F
         }
     }
     let config = BelayConfig::read(Path::new(&new))?;
-    create_run_dir()?;
-    let lock_path = Path::new(RUN_DIR).join("lock");
-    let lock = fs::File::options()
-        .create(true)
-        .append(true)
-        .open(&lock_path)
-        .map_err(Error::io("open", &lock_path))?;
-    lock.lock().map_err(Error::io("lock", &lock_path))?;
-
-    let pending = systemd::pending()?;
-    if !pending.is_empty() {
-        return refused(
-            ResultKind::Busy,
-            RefusalReason::Busy,
-            pending.join("\n"),
-            exit::REFUSED,
-        );
+    let lock = engine_lock()?;
+    if let Some(busy) = busy()? {
+        return Ok(busy);
     }
     if switch_lock_held()? {
         return refused(

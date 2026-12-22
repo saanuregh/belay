@@ -223,6 +223,10 @@ class Engine:
         link(self.folder / "running", Path(trial["new"]).name)
         return self.answer(0)
 
+    def check(self):
+        code, report = self.answer(0)
+        return code, {**report, "checks": []}
+
     def rollback(self):
         trial = self.state["trial"]
         trial["phase"] = "rolled-back"
@@ -233,7 +237,7 @@ class Engine:
     def run(self, program, verb):
         if verb == "start":
             return self.start(str(Path(program).parent.parent))
-        if verb in ("status", "confirm", "rollback"):
+        if verb in ("status", "confirm", "rollback", "check"):
             return getattr(self, verb)()
         sys.exit(f"fake belay-host: `{verb}` is not supported")
 

@@ -92,6 +92,7 @@ warn = specialisation("warn")
 unhealthy = specialisation("unhealthy")
 crashloop = specialisation("crashloop")
 probe = specialisation("probe")
+optional = specialisation("optional")
 machine.succeed(f"nix-env -p /nix/var/nix/profiles/system --set {base}")
 
 with subtest("an unchanged system is reported, and nothing is armed"):
@@ -363,6 +364,80 @@ with subtest("a login that ended before systemd started its session is not repor
     status, report = call(good, "status", user="alice")
     assert report["failed_units"] == [], report
     machine.succeed("systemctl reset-failed session-c99.scope")
+
+
+def states(report):
+    return {check["name"]: check["state"] for check in report["checks"]}
+
+
+with subtest("checks that are not required do not decide, but `check` reports them"):
+    machine.sleep(1)
+    before = current()
+    trial = start(optional, "--confirm", "remote")
+    report = settle(optional, 0, "awaiting-confirm")
+    names = [check["name"] for check in report["trial"]["checks"]]
+    assert names == ["kiosk", "recheck"], report
+    # `failedUnits = "fail"` does not count the crashed service either.
+    machine.wait_until_succeeds("systemctl is-failed crash-stand-in.service")
+    machine.sleep(5)
+    status, report = call(optional, "status")
+    assert report["trial"]["phase"] == "awaiting-confirm", report
+    status, report = call(optional, "check")
+    assert status == 3 and report["result"] == "busy", (status, report)
+    assert "checks" not in report, report
+    status, report = call(optional, "confirm", "--id", trial["id"])
+    assert status == 0, (status, report)
+    wait_until_settled()
+    status, report = call(optional, "check")
+    assert status == 4, (status, report)
+    assert states(report) == {
+        "crash": "failed",
+        "hang": "passed",
+        "kiosk": "passed",
+        "recheck": "passed",
+        "site": "pending",
+    }, report
+    [site] = [check for check in report["checks"] if check["name"] == "site"]
+    assert "503" in site["message"], report
+    machine.succeed("touch /run/belay-test/site-ready")
+    status, report = call(optional, "check")
+    assert states(report)["site"] == "passed", report
+    machine.succeed("rm /run/belay-test/site-ready")
+
+with subtest("a running check blocks no restart, and a trial waits for it"):
+    machine.succeed("touch /run/belay-test/check-hangs")
+    machine.succeed(
+        f"systemd-run --quiet --unit=planted-check {belay(optional, 'check')}"
+    )
+    machine.wait_until_succeeds(
+        "systemctl show -P ActiveState belay-check-hang.service | grep -qx activating"
+    )
+    status, output = machine.execute(f"{belay(optional, 'restart')} 2>&1")
+    assert status == 3 and "nothing to restart into" in output, (status, output)
+    machine.succeed(
+        f"systemd-run --quiet --unit=planted-start {belay(before, 'start', '--confirm', 'self')}"
+    )
+    machine.sleep(4)
+    machine.succeed("systemctl is-active planted-check.service planted-start.service")
+    timers = "systemctl list-units --plain --no-legend 'belay-rollback-*.timer'"
+    assert machine.succeed(timers) == "", "the trial started during the check"
+    machine.succeed("rm /run/belay-test/check-hangs")
+    wait_for_running(before, timeout=60)
+    settle(before, 0, "confirmed")
+
+with subtest("a check that never ends does not hold off trials for good"):
+    machine.sleep(1)
+    status, report = call(optional, "start", "--confirm", "self", "--wait")
+    assert status == 0, (status, report)
+    wait_until_settled()
+    machine.succeed("touch /run/belay-test/check-hangs")
+    status, report = call(optional, "check")
+    assert states(report)["hang"] == "pending", report
+    [hang] = [check for check in report["checks"] if check["name"] == "hang"]
+    assert "still running" in hang["message"], report
+    status, report = call(before, "start", "--confirm", "self", "--wait")
+    assert status == 0 and report["trial"]["phase"] == "confirmed", (status, report)
+    machine.succeed("rm /run/belay-test/check-hangs")
 
 with subtest(
     "a rechecked unit that never passes stays not settled until the timer reverts"

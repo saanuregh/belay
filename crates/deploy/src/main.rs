@@ -17,6 +17,7 @@ mod restart;
 mod run;
 mod session;
 mod settings;
+mod settle;
 mod setup;
 mod snapshot;
 mod source;

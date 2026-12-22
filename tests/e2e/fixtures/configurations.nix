@@ -29,6 +29,10 @@ in
   gw = host "aarch64-linux" {
     enable = true;
     protocols = [ 1 ];
+    checks.app = {
+      required = false;
+      script = throw "the inventory read more than whether a check decides";
+    };
     deploy = deploy {
       addresses = [ "gw-a" ];
       wave = 900;
@@ -37,6 +41,7 @@ in
   web-1 = host "x86_64-linux" {
     enable = true;
     protocols = [ 1 ];
+    checks = { };
     deploy = deploy { tags = [ "web" ]; };
   };
   off = host "x86_64-linux" {

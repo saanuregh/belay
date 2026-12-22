@@ -75,7 +75,8 @@ nothing.
 1. It clears any one-time entry, so a failure cannot loop.
 2. If a trial is pending, it records `skipped`.
 3. It runs the host's `belay.checks` until they pass, or until `belay.bootCheck.timeout` (300 s by
-   default). Other failed units are logged, not fatal.
+   default). Checks with `required = false` are left out, and other failed units are logged, not
+   fatal.
 4. If the booted system is the staged one and the checks pass, it commits it: profile, boot
    default, and a readback of the loader configuration.
 5. If the checks fail on a boot belay made, it marks a counted entry bad and reboots once into the
@@ -84,7 +85,8 @@ nothing.
 With `counting`, the unit is required by `boot-complete.target`, so systemd-boot's own
 bless-boot logic agrees with the verdict.
 
-`belay restart` waits for the host to answer with a new boot ID, then for the verdict. If the host
+`belay restart` waits for the host to answer with a new boot ID, then for the verdict, then for the
+checks with `required = false`, which only warn. If the host
 comes back on any other system than the one it should boot (the staged system, else the boot
 default), it reports that the new system failed and exits 4.
 

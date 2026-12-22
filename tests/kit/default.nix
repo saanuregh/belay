@@ -14,6 +14,11 @@ let
         {
           belay.enable = true;
           belay.deploy = deploy;
+          # So a deploy asks the fake engine for its checks too.
+          belay.checks.site = {
+            url = "http://127.0.0.1/";
+            required = false;
+          };
         }
       ];
     };

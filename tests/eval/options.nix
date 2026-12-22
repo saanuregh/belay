@@ -37,6 +37,11 @@ let
         enable = true;
         checks.app.unit = "app.service";
         checks.wan.script = "ping -c1 -W2 192.0.2.1";
+        checks.site = {
+          url = "http://site/health";
+          unixSocket = "/run/site/site.sock";
+          required = false;
+        };
         hooks.beforeTrial.snapshot.script = "true";
       };
     }
@@ -47,6 +52,11 @@ let
         enable = true;
         checks.app.unit = "app.service";
         checks.wan.script = "ping -c1 -W2 192.0.2.1";
+        checks.site = {
+          url = "http://site/health";
+          unixSocket = "/run/site/site.sock";
+          required = false;
+        };
         hooks.beforeTrial.snapshot.script = "true";
         deploy = {
           addresses = [
@@ -105,6 +115,7 @@ let
   deployDefaults = defaults.belay.deploy;
 
   wanUnit = enabled.systemd.services.belay-check-wan;
+  siteUnit = enabled.systemd.services.belay-check-site;
   hookUnit = enabled.systemd.services.belay-hook-beforeTrial-snapshot;
 
   expectations = {
@@ -172,6 +183,31 @@ let
         "192.0.2.1"
       ]
       && withDeploy.belay.deploy.restart.timeout == 600;
+    "url check becomes a sandboxed unit that reaches private sockets" =
+      siteUnit.serviceConfig.Type == "oneshot"
+      && siteUnit.wantedBy == [ ]
+      && siteUnit.serviceConfig.CapabilityBoundingSet == [ "CAP_DAC_OVERRIDE" ]
+      && lib.hasInfix "--unix-socket /run/site/site.sock" siteUnit.script
+      && lib.hasInfix "http://site/health" siteUnit.script
+      && builtins.elem pkgs.curl siteUnit.path;
+    "refuses a check with both url and script" = refuses (enabledWith {
+      checks.x = {
+        url = "http://127.0.0.1/";
+        script = "true";
+      };
+    });
+    "refuses a unixSocket without a url" = refuses (enabledWith {
+      checks.x = {
+        unit = "x.service";
+        unixSocket = "/run/x.sock";
+      };
+    });
+    "refuses a unit without its suffix" = refuses (enabledWith {
+      checks.x.unit = "nginx";
+    });
+    "refuses a url that is not http" = refuses (enabledWith {
+      checks.x.url = "tcp://127.0.0.1:445";
+    });
     "refuses a check with both unit and script" = refuses (enabledWith {
       checks.x = {
         unit = "x.service";
@@ -240,7 +276,7 @@ pkgs.runCommand "belay-options" { nativeBuildInputs = [ pkgs.jq ]; } ''
     and .activationTimeout == 300 and .timeout == 180 and .stableSeconds == 15
     and .failedUnits == "fail" and .rollbackFailure == "reboot" and .bootProtection == "auto"
     and .bootCheckTimeout == 300 and .shimConfirm == "self" and .restartTriggers == {}
-    and .checks == [{"name":"app","unit":"app.service"},{"name":"wan","unit":"belay-check-wan.service"}]
+    and .checks == [{"name":"app","required":true,"unit":"app.service"},{"name":"site","required":false,"unit":"belay-check-site.service"},{"name":"wan","required":true,"unit":"belay-check-wan.service"}]
     and .hooks == {"beforeTrial":["belay-hook-beforeTrial-snapshot.service"],"afterConfirm":[],"afterRollback":[]}
   ' ${configFile} >/dev/null || { echo "FAIL: belay.json content"; cat ${configFile}; exit 1; }
   touch $out

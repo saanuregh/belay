@@ -15,6 +15,12 @@ let
     restartIfChanged = false;
   };
 
+  answer = pkgs.writeShellScript "answer" ''
+    status="503 Unavailable"
+    if [ -e /run/belay-test/site-ready ]; then status="200 OK"; fi
+    printf 'HTTP/1.0 %s\r\nContent-Length: 0\r\n\r\n' "$status"
+  '';
+
   machine = {
     users.users.alice.isNormalUser = true;
 
@@ -124,6 +130,41 @@ let
             ExecStart = "${coreutils}/sleep 3";
             Restart = "always";
             RestartSec = 1;
+          };
+        };
+      };
+      # Two checks that do not decide: a service that crashes once the switch is done, and a site on a
+      # private socket that answers 503 until the test plants a file.
+      optional.configuration = {
+        belay.checks = {
+          crash = {
+            unit = "crash-stand-in.service";
+            required = false;
+          };
+          site = {
+            url = "http://site/";
+            unixSocket = "/run/site/site.sock";
+            required = false;
+          };
+          # Runs while the test has planted the file, for longer than a round of `check` waits.
+          hang = {
+            script = "while [ -e /run/belay-test/check-hangs ]; do sleep 1; done";
+            timeout = 1000;
+            required = false;
+          };
+        };
+        belay.bootCheck.timeout = 20;
+        systemd.services.crash-stand-in = {
+          wantedBy = [ "multi-user.target" ];
+          script = "sleep 2; exit 1";
+        };
+        systemd.services.site = {
+          wantedBy = [ "multi-user.target" ];
+          serviceConfig = {
+            DynamicUser = true;
+            RuntimeDirectory = "site";
+            RuntimeDirectoryMode = "0700";
+            ExecStart = "${lib.getExe pkgs.socat} UNIX-LISTEN:/run/site/site.sock,fork EXEC:${answer}";
           };
         };
       };

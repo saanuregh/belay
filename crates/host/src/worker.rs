@@ -100,10 +100,12 @@ pub fn worker(id: &str) -> Result<i32, Error> {
     state.phase = Phase::Checking;
     dir.write_state(&state)?;
 
+    let required = config.required_checks();
+    let optional = config.optional_units();
     let mut acted = false;
     while dir.decision()?.is_none() {
         let round = Instant::now();
-        let (samples, outputs) = sample(&config.checks, Some(&dir.file(RUNNING_CHECK_FILE)));
+        let (samples, outputs) = sample(&required, Some(&dir.file(RUNNING_CHECK_FILE)), None);
         let failed = match systemd::failed_units() {
             Ok(failed) => failed,
             Err(error) => {
@@ -111,7 +113,7 @@ pub fn worker(id: &str) -> Result<i32, Error> {
                 Vec::new()
             }
         };
-        let new_failed = newly_failed(&state.failed_before, &failed);
+        let new_failed = newly_failed(&state.failed_before, &optional, &failed);
         let observations = Observations {
             activation: activation.clone(),
             checks: samples,
@@ -236,17 +238,18 @@ fn refuse(
     Ok(0)
 }
 
-/// One round of every check. A oneshot check is started again and its output kept; while it runs,
-/// the file `running` names its unit.
+/// One round of these checks. A oneshot check is started again and its output kept; while it runs,
+/// the file `running` names its unit. One that still runs after `limit` is pending.
 pub fn sample(
     checks: &[CheckConfig],
     running: Option<&Path>,
+    limit: Option<Duration>,
 ) -> (Vec<CheckSample>, BTreeMap<String, String>) {
     let mut samples = Vec::new();
     let mut outputs = BTreeMap::new();
     for check in checks {
         let mut output = String::new();
-        let sampled = sample_one(check, running, &mut output);
+        let sampled = sample_one(check, running, limit, &mut output);
         samples.push(sampled.unwrap_or_else(|message| CheckSample {
             name: check.name.clone(),
             unit: check.unit.clone(),
@@ -265,6 +268,7 @@ pub fn sample(
 fn sample_one(
     check: &CheckConfig,
     running: Option<&Path>,
+    limit: Option<Duration>,
     output: &mut String,
 ) -> Result<CheckSample, String> {
     let unit = check.unit.as_str();
@@ -277,8 +281,7 @@ fn sample_one(
                 .map_err(|e| Error::io("write", file)(e).to_string())?;
         }
         let cursor = systemd::journal_cursor();
-        let _ =
-            systemd::capture(std::process::Command::new("systemctl").args(["start", "--", unit]));
+        systemd::start_and_wait(unit, limit).map_err(|e| e.to_string())?;
         if let Some(cursor) = cursor {
             *output = systemd::journal_since(unit, &cursor);
         }

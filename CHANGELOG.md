@@ -5,7 +5,7 @@
 First version.
 
 - Engine (`belay-host`, `belay.*` options): trial switches with two rollback timers armed before
-  anything changes, health checks declared in Nix (units and scripts) judged over a stability
+  anything changes, health checks declared in Nix (units, scripts and URLs) judged over a stability
   window, host hooks, a rollback that needs neither the engine nor the new closure, and a reboot
   when the rollback itself fails. A oneshot check's unit is not left running or failed when a
   trial, a boot check or `belay-host check` ends.
@@ -19,6 +19,8 @@ First version.
   `BELAY_SESSION`, NDJSON output. A host's addresses are tried in order until SSH connects. What
   the health checks say, a passing check's warning included, is shown during the trial, and a
   rollback names the checks that had not passed.
+- A check with `required = false` never rolls back a trial or a boot: the deploy command waits for it
+  after the new system is kept, and warns. `belay-host check --json` reports every check.
 - Operator settings are the flake output `belaySettings.<system>`, made by `belay.lib.mkSettings` and
   read on every run, so the command can be installed. `BELAY_FLAKE` names the flake to use from any
   folder. Hooks, the password command and outside-in checks start in the flake's folder.

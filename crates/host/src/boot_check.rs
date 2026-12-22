@@ -117,14 +117,15 @@ pub fn boot_check(toplevel: &Path) -> Result<i32, Error> {
     Ok(exit::FAILED)
 }
 
-/// Samples the checks every round until all have kept passing for `stableSeconds`, or until
+/// Samples the required checks every round until all have kept passing for `stableSeconds`, or until
 /// `bootCheck.timeout`. Units that failed meanwhile are only logged.
 fn judge(config: &BelayConfig) -> (bool, Vec<CheckSample>) {
     let deadline = Instant::now() + Duration::from_secs(config.boot_check_timeout);
+    let required = config.required_checks();
     let mut window = None;
     loop {
         let round = Instant::now();
-        let (samples, _) = worker::sample(&config.checks, None);
+        let (samples, _) = worker::sample(&required, None, None);
         let observations = Observations {
             activation: Activation::Exited(0),
             checks: samples,

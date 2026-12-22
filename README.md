@@ -53,7 +53,11 @@ nix run github:saanuregh/belay -- deploy box
   belay = {
     enable = true;
     checks.web.unit = "nginx.service";
-    checks.api.script = "curl -fsS http://127.0.0.1:8080/health";
+    checks.api.url = "http://127.0.0.1:8080/health";
+    checks.search = {
+      url = "http://127.0.0.1:9200/";
+      required = false;
+    };
     deploy = {
       addresses = [ "gw.tail.example.net" "192.168.1.1" ];
       user = "deploy";
@@ -67,6 +71,14 @@ nix run github:saanuregh/belay -- deploy box
 ```
 
 - `checks` run on the host; `deploy.checks` run on your machine before the confirm.
+- A check is a `unit` that must stay up, or a oneshot run again every round; a `script`, with the
+  packages it needs in `path`; or a `url`, through a `unixSocket` if you like, which passes on a
+  status below 400.
+- A check decides: when it does not pass, the host rolls back. One with `required = false` only
+  warns, for a service that starts slowly or needs something outside the host. belay keeps the new
+  system, waits up to `belay.bootCheck.timeout` (300 s) for the check to pass, and names it if it
+  does not. Ctrl-C ends that wait and the run; the host stays on the new system.
+- A unit that fails to start *during* the switch fails the switch, whatever its check says.
 - Lower `wave`s go first, and a failure stops later waves: put a canary early and the host whose
   failure cuts your access last.
 - `belay.deploy.*` is read only by the deploy command and never changes the system's build.
@@ -149,6 +161,10 @@ belay exec    SEL… [--sudo] -- CMD  run a command on hosts
 `SEL` is a host name, a glob with `*`, or `@tag`. `--json` prints one JSON line per host, then a
 summary. Exit codes: 0 as wanted (an owed restart is reported, not a failure), 1 failed and
 cleanly back, 2 usage, 3 refused before any change, 4 needs a human, 130 interrupted.
+
+On a host, `belay-host check` runs every check of the running system once, as root, for example
+from your monitoring. Its `--json` report lists them under `checks`. It exits 0 when all pass, 75
+or 4 when some do not, and 3 while a trial or the boot check runs.
 
 ## What belay does not do
 

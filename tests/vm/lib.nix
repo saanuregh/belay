@@ -97,6 +97,11 @@ in
         stableSeconds = 2;
         bootCheck.timeout = 20;
         checks.boot.script = "! grep -qw belay-test-bad /proc/cmdline";
+        # Never passes, and no boot or trial may care.
+        checks.optional = {
+          script = "exit 1";
+          required = false;
+        };
         shim.enable = true;
       };
       # Makes activation fail, of the new system and of the rollback alike, while the test has

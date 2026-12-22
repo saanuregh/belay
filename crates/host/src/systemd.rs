@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use belay_host::Error;
 use belay_host::checks::parse_show;
@@ -123,8 +123,36 @@ pub fn failed_units() -> Result<Vec<String>, Error> {
         .collect())
 }
 
+/// Starts a unit and waits for its job, for up to `limit`; the unit runs on after that. How it
+/// ended is for its properties to say.
+pub fn start_and_wait(unit: &str, limit: Option<Duration>) -> Result<(), Error> {
+    let failed = |source: std::io::Error| Error::Command {
+        command: format!("systemctl start {unit}"),
+        message: format!("cannot run: {source}"),
+    };
+    let since = Instant::now();
+    let mut client = Command::new("systemctl")
+        .args(["start", "--", unit])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(failed)?;
+    while client.try_wait().map_err(failed)?.is_none() {
+        if limit.is_some_and(|limit| since.elapsed() >= limit) {
+            client.kill().map_err(failed)?;
+            client.wait().map_err(failed)?;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
 /// What makes a trial pending, from any engine version: an active `belay-rollback-*.timer`, or a
-/// job on any `belay-*` unit (a worker, rollback, confirm or hook still running).
+/// job on any `belay-*` unit (a worker, rollback, confirm or hook still running). A check's own
+/// job is not one: a trial has its worker's too, and a round of `belay-host check` decides
+/// nothing.
 pub fn pending() -> Result<Vec<String>, Error> {
     let timers = systemctl(&[
         "list-units",
@@ -138,11 +166,18 @@ pub fn pending() -> Result<Vec<String>, Error> {
     Ok(timers
         .stdout
         .lines()
-        .chain(jobs.stdout.lines())
+        .chain(jobs.stdout.lines().filter(|line| !is_check_job(line)))
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(String::from)
         .collect())
+}
+
+/// Whether a `list-jobs` line (`JOB UNIT TYPE STATE`) is about a generated check unit.
+fn is_check_job(line: &str) -> bool {
+    line.split_whitespace()
+        .nth(1)
+        .is_some_and(|unit| unit.starts_with("belay-check-"))
 }
 
 /// Whether a unit runs now with a live process; when systemd does not answer, `Running`, so a

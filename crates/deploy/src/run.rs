@@ -1,12 +1,13 @@
 //! `belay deploy`, in this order: evaluate → fix the commit (`requireCommitted`) → `beforeRun` →
 //! reach → credentials → `beforeBuild` → build and copy everything → per wave: `beforeActivate`,
-//! the trial, the restart → `afterHost` → summary → `afterRun`.
+//! the trial, the restart, the checks that do not decide → `afterHost` → summary → `afterRun`.
 //!
 //! A host refused, failed or rolled back fails its wave, and later waves are skipped unless
 //! `--keep-going`. Ctrl-C tells every trial in flight to roll back, skips what has not started,
 //! and ends the run with 130.
 
 use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use crate::build;
 use crate::cli::{DeployOptions, Global};
@@ -20,6 +21,7 @@ use crate::reach::{self, Reached};
 use crate::report::{self, HostOutcome, Outcome};
 use crate::restart::{self, Plan, Restarted};
 use crate::session::Session;
+use crate::settle;
 use crate::setup::Setup;
 use crate::snapshot::{self, Pinned, Snapshot};
 use crate::source::Flake;
@@ -287,6 +289,11 @@ fn drive_waves(
             for host in hosts.iter_mut() {
                 restart_host(global, options, session, host);
             }
+            // From one moment for the whole wave: the hosts' services start side by side.
+            let since = Instant::now();
+            for host in hosts.iter_mut() {
+                settle_host(session, host, since);
+            }
         }
         for host in hosts.iter_mut() {
             let outcome = host.outcome();
@@ -445,6 +452,20 @@ fn restart_host(global: &Global, options: &DeployOptions, session: &Session, hos
             }
         }
     };
+}
+
+/// Waits for the checks that do not decide, on a host where this run activated or booted the new
+/// system.
+fn settle_host(session: &Session, host: &mut HostRun, since: Instant) {
+    let restarted = host.restart == "done";
+    let Some(settled) = host.settled.as_mut() else {
+        return;
+    };
+    let runs_new = matches!(settled.outcome, Outcome::Done | Outcome::RestartOwed)
+        && (settled.trial == "kept" || restarted);
+    if runs_new && let Some(warning) = settle::wait(session, &host.reached.host, since) {
+        add_message(settled, &warning);
+    }
 }
 
 fn add_message(settled: &mut Driven, text: &str) {

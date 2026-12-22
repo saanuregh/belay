@@ -1,7 +1,7 @@
 //! The hosts the command can deploy: one `nix eval` over the configurations, then the pure steps
 //! that pick, check and order them.
 //!
-//! The evaluation reads only `belay.enable`, `belay.deploy`, `belay.protocols`,
+//! The evaluation reads only `belay.enable`, `belay.deploy`, `belay.protocols`, `belay.checks`,
 //! `belay.bootCheck.timeout` and the host's platform, never a toplevel, so it stays fast and
 //! builds nothing.
 
@@ -102,6 +102,8 @@ pub struct Host {
     pub system: String,
     /// `belay.bootCheck.timeout`: how long the boot check may take after a restart.
     pub boot_check_timeout: u64,
+    /// Whether a check has `required = false`, so a deploy waits for it after the keep.
+    pub optional_checks: bool,
 }
 
 /// What the evaluation found, in name order.
@@ -231,8 +233,8 @@ pub fn chosen(names: Option<&[String]>) -> String {
     }
 }
 
-/// The `--apply` function: per host `{ enable; deploy; protocols; system; bootCheckTimeout; }`,
-/// or only `{ enable = false; }` for a host without `belay.enable`.
+/// The `--apply` function: per host `{ enable; deploy; protocols; system; bootCheckTimeout;
+/// optionalChecks; }`, or only `{ enable = false; }` for a host without `belay.enable`.
 pub fn apply_expression(names: Option<&[String]>) -> String {
     format!(
         "configurations: ({}) ({})",
@@ -290,6 +292,8 @@ pub fn parse(json: &str, source: &Source) -> Result<Inventory> {
         system: Option<String>,
         #[serde(rename = "bootCheckTimeout")]
         boot_check_timeout: Option<u64>,
+        #[serde(rename = "optionalChecks", default)]
+        optional_checks: bool,
     }
     let entries: BTreeMap<String, Entry> = serde_json::from_str(json).map_err(|source| {
         Error::failed("cannot read the evaluated host configurations").with_source(source)
@@ -322,6 +326,7 @@ pub fn parse(json: &str, source: &Source) -> Result<Inventory> {
             boot_check_timeout: entry
                 .boot_check_timeout
                 .unwrap_or(DEFAULT_BOOT_CHECK_TIMEOUT),
+            optional_checks: entry.optional_checks,
         });
     }
     Ok(inventory)

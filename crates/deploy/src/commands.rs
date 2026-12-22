@@ -1,6 +1,8 @@
 //! `belay status`, `confirm`, `rollback` and `restart`: one engine command per host, for hosts
 //! outside a deploy, such as a trial whose deployer went away or a restart left owed.
 
+use std::time::Instant;
+
 use belay_protocol::{Phase, Report, exit};
 
 use crate::cli::Global;
@@ -13,6 +15,7 @@ use crate::reach;
 use crate::report::{self, Outcome, word};
 use crate::restart::{self, Restarted};
 use crate::session::Session;
+use crate::settle;
 use crate::setup::{OnDemand, Setup};
 use crate::ssh::{Connection, Target};
 use crate::sudo::{self, Login};
@@ -226,8 +229,8 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
 }
 
 /// `belay restart`: restarts each selected host that owes a restart, one at a time, and waits
-/// for its new boot and boot check. An unprotected restart is announced, not refused: the
-/// operator asked for it.
+/// for its new boot, its boot check and the checks that do not decide. An unprotected restart is
+/// announced, not refused: the operator asked for it.
 pub fn restart(global: &Global, selection: &Selection) -> Result<i32> {
     let mut codes = Vec::new();
     let on_demand = OnDemand::new(&global.source);
@@ -246,7 +249,9 @@ pub fn restart(global: &Global, selection: &Selection) -> Result<i32> {
         let code = match restart::restart(&reached.session, &host, engine::CURRENT, &reached.report)
         {
             Restarted::Done(report) => {
-                println!("{name}: restart done: {}", runs_and_boots(&report));
+                let warning = settle::wait(&reached.session, &host, Instant::now())
+                    .map_or_else(String::new, |warning| format!("; {warning}"));
+                println!("{name}: restart done: {}{warning}", runs_and_boots(&report));
                 exit::OK
             }
             Restarted::Refused(why) => {

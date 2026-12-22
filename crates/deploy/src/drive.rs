@@ -7,7 +7,9 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use belay_protocol::{CheckStatus, Phase, RefusalReason, Report, ResultKind, TrialReport, exit};
+use belay_protocol::{
+    CheckReport, CheckStatus, Phase, RefusalReason, Report, ResultKind, TrialReport, exit,
+};
 
 use crate::cli::DeployGoal;
 use crate::engine::{self, Answer};
@@ -85,6 +87,8 @@ impl Trial<'_> {
         if goal == DeployGoal::Boot {
             args.extend(["--goal", "boot"]);
         }
+        // A periodic `belay-host check` holds `start` until its round ends.
+        eprintln!("belay: {}: starting its trial", self.name());
         let Some(start) = self.call(Connection::Shared, &args, true) else {
             return Driven::new(
                 Outcome::Refused,
@@ -421,10 +425,13 @@ impl Trial<'_> {
     }
 }
 
-/// The trial's checks that have not passed, each with what it said.
 fn not_passing_checks(trial: &TrialReport) -> Vec<String> {
-    trial
-        .checks
+    not_passing(&trial.checks)
+}
+
+/// The checks that have not passed, each with what it said.
+pub fn not_passing(checks: &[CheckReport]) -> Vec<String> {
+    checks
         .iter()
         .filter(|check| check.state != CheckStatus::Passed)
         .map(|check| match &check.message {

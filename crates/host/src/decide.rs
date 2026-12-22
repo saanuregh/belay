@@ -119,10 +119,11 @@ pub fn stable_for(window: &StabilityWindow, now: Duration) -> Duration {
     Duration::from_micros(micros(now).saturating_sub(window.start_usec))
 }
 
-/// Units failed now that were not failed before the trial, in `now`'s order.
-pub fn newly_failed(before: &[String], now: &[String]) -> Vec<String> {
+/// Units failed now that were not failed before the trial, in `now`'s order. `optional` are the
+/// units of checks that do not decide, so their failure does not either.
+pub fn newly_failed(before: &[String], optional: &[&str], now: &[String]) -> Vec<String> {
     now.iter()
-        .filter(|unit| !before.contains(unit))
+        .filter(|unit| !before.contains(unit) && !optional.contains(&unit.as_str()))
         .cloned()
         .collect()
 }

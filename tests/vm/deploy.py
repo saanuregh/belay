@@ -73,9 +73,13 @@ with subtest("a failing outside-in check rolls the host back and skips the later
     deployer.succeed("rm /tmp/fail-alpha /tmp/belay-checks")
 
 with subtest("both waves deploy in order with the password command's passwords"):
+    beta.succeed("touch /run/belay-test-extra")
     status, hosts, lines = deploy("deploy", "--all")
     assert status == 0, (status, hosts)
     assert [line["host"] for line in lines[:-1]] == ["alpha", "beta"], lines
+    assert "not passing after 6 s: extra: " in hosts["alpha"]["message"], hosts
+    assert "no extra" in hosts["alpha"]["message"], hosts
+    assert "message" not in hosts["beta"], hosts
     for name, machine in TARGETS.items():
         assert hosts[name]["outcome"] == "done", hosts
         assert hosts[name]["trial"] == "kept", hosts

@@ -1,5 +1,5 @@
 # The on-host engine: options `belay.*`, the `belay-host` wrapper and `belay.json` in the toplevel,
-# generated units for script checks and host hooks, and the boot check.
+# generated units for script and URL checks and host hooks, and the boot check.
 {
   config,
   lib,
@@ -26,7 +26,10 @@ let
   checkType = types.submodule {
     options = {
       unit = mkOption {
-        type = types.nullOr types.str;
+        # With its suffix, as systemd lists failed units.
+        type = types.nullOr (
+          types.strMatching ".+\\.(service|socket|target|mount|automount|swap|path|timer|slice|scope|device)"
+        );
         default = null;
         example = "nginx.service";
         description = ''
@@ -37,8 +40,36 @@ let
       script = mkOption {
         type = types.nullOr types.lines;
         default = null;
-        example = "curl -fsS http://127.0.0.1:8080/health";
-        description = "A shell script run as a oneshot unit every round; exit 0 passes.";
+        example = "ping -c1 -W2 192.0.2.1";
+        description = ''
+          A shell script run as a oneshot unit every round; exit 0 passes. Name the packages it
+          needs in `path`.
+        '';
+      };
+      url = mkOption {
+        type = types.nullOr (types.strMatching "https?://.+");
+        default = null;
+        example = "http://127.0.0.1:8080/health";
+        description = ''
+          A URL fetched every round by a sandboxed oneshot unit; a status below 400 passes.
+          Redirects are not followed.
+        '';
+      };
+      unixSocket = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "/run/app/http.sock";
+        description = "A Unix socket to send the request for `url` through.";
+      };
+      required = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Whether the check decides: a trial it fails is rolled back, and a staged system whose boot
+          it fails is given up. Otherwise the new system is kept, and the deploy command waits up to
+          `belay.bootCheck.timeout` for the check to pass and then only warns. Use that when a
+          failure may come from outside this host, or when a rollback costs more than it saves.
+        '';
       };
     }
     // scriptSubmodule 30;
@@ -65,7 +96,7 @@ let
   hookService = point: name: "belay-hook-${point}-${name}";
   checkUnit = name: "${checkService name}.service";
   hookUnit = point: name: "${hookService point name}.service";
-  scriptChecks = lib.filterAttrs (_: c: c.script != null) cfg.checks;
+  generatedChecks = lib.filterAttrs (_: c: c.unit == null) cfg.checks;
 
   oneshot = description: s: {
     inherit description;
@@ -76,6 +107,49 @@ let
       TimeoutStartSec = toString s.timeout;
     };
   };
+
+  checkOneshot =
+    name: c:
+    if c.url != null then urlOneshot "belay check ${name}" c else oneshot "belay check ${name}" c;
+
+  # Runs as root for sockets and ports only root may use, so it may do nothing else.
+  urlOneshot =
+    description: c:
+    lib.recursiveUpdate
+      (oneshot description {
+        path = [ pkgs.curl ];
+        # curl ends first and says why.
+        timeout = c.timeout + 5;
+        script = lib.escapeShellArgs (
+          [
+            "curl"
+            "-fsS"
+            "-o"
+            "/dev/null"
+            "--max-time"
+            (toString c.timeout)
+          ]
+          ++ lib.optionals (c.unixSocket != null) [
+            "--unix-socket"
+            c.unixSocket
+          ]
+          ++ [ c.url ]
+        );
+      })
+      {
+        serviceConfig = {
+          CapabilityBoundingSet = [ "CAP_DAC_OVERRIDE" ];
+          NoNewPrivileges = true;
+          PrivateDevices = true;
+          ProtectSystem = "strict";
+          ProtectHome = "read-only";
+          RestrictAddressFamilies = [
+            "AF_INET"
+            "AF_INET6"
+            "AF_UNIX"
+          ];
+        };
+      };
 
   systemdBoot = config.boot.loader.systemd-boot;
   limine = config.boot.loader.limine;
@@ -113,6 +187,7 @@ let
       ;
     checks = lib.mapAttrsToList (name: c: {
       inherit name;
+      inherit (c) required;
       unit = if c.unit != null then c.unit else checkUnit name;
     }) cfg.checks;
     hooks = lib.genAttrs hookPoints (
@@ -177,8 +252,8 @@ in
       default = "fail";
       description = ''
         What a unit that enters the failed state during the trial does: fail the trial or only
-        warn. Units that were failed before the trial are always warnings, and login sessions
-        (`session-*.scope`) never count.
+        warn. Units that were failed before the trial are always warnings. Login sessions
+        (`session-*.scope`) and the units of checks with `required = false` never count.
       '';
     };
 
@@ -188,10 +263,10 @@ in
       example = lib.literalExpression ''
         {
           app.unit = "app.service";
-          http.script = "curl -fsS http://127.0.0.1:8080/health";
+          http.url = "http://127.0.0.1:8080/health";
         }
       '';
-      description = "Health checks run on the host. Each sets exactly one of `unit` or `script`.";
+      description = "Health checks run on the host. Each sets exactly one of `unit`, `script` or `url`.";
     };
 
     hooks = lib.genAttrs hookPoints (
@@ -251,7 +326,10 @@ in
     bootCheck.timeout = mkOption {
       type = types.ints.positive;
       default = 300;
-      description = "Seconds after boot in which the checks must pass.";
+      description = ''
+        Seconds after boot in which the required checks must pass. The deploy command waits as long
+        for the other checks once it kept a new system.
+      '';
     };
 
     shim = {
@@ -284,8 +362,17 @@ in
   config = lib.mkIf cfg.enable {
     assertions =
       lib.mapAttrsToList (name: c: {
-        assertion = (c.unit == null) != (c.script == null);
-        message = "belay.checks.${name} must set exactly one of `unit` or `script`.";
+        assertion =
+          lib.count (value: value != null) [
+            c.unit
+            c.script
+            c.url
+          ] == 1;
+        message = "belay.checks.${name} must set exactly one of `unit`, `script` or `url`.";
+      }) cfg.checks
+      ++ lib.mapAttrsToList (name: c: {
+        assertion = c.unixSocket == null || c.url != null;
+        message = "belay.checks.${name}.unixSocket needs `url`.";
       }) cfg.checks
       ++ [
         {
@@ -347,9 +434,7 @@ in
     ];
 
     systemd.services =
-      lib.mapAttrs' (
-        name: c: lib.nameValuePair (checkService name) (oneshot "belay check ${name}" c)
-      ) scriptChecks
+      lib.mapAttrs' (name: c: lib.nameValuePair (checkService name) (checkOneshot name c)) generatedChecks
       // lib.foldl' (
         acc: point:
         acc

@@ -51,6 +51,12 @@ let
       timeout = 60;
       stableSeconds = 2;
       checks.app.unit = "app.service";
+      # Does not decide: the deploy keeps the system, waits and warns until the test plants the file.
+      checks.extra = {
+        script = "test -e /run/belay-test-extra || { echo 'no extra'; exit 1; }";
+        required = false;
+      };
+      bootCheck.timeout = 6;
       deploy = {
         user = "ops";
         inherit wave;
@@ -89,7 +95,9 @@ let
     # Keeps the machine ID across reboots.
     environment.etc."machine-id".text = "1234567890abcdef1234567890abcdef\n";
     systemd.services.belay-boot-check.enable = lib.mkForce true;
-    belay.bootCheck.timeout = 60;
+    belay.bootCheck.timeout = lib.mkForce 60;
+    # Its other check passes, also after a reboot.
+    systemd.tmpfiles.rules = [ "f /run/belay-test-extra" ];
     specialisation.next.configuration.boot.kernelParams = [ "belay-test-next" ];
   };
 
@@ -132,6 +140,7 @@ let
               belay = {
                 inherit (node.belay) enable deploy protocols;
                 bootCheck.timeout = node.belay.bootCheck.timeout;
+                checks = lib.mapAttrs (_: check: { inherit (check) required; }) node.belay.checks;
               };
             };
             # Not `outPath`: `toJSON` would turn the set into that string. The derivation is

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use belay_host::Error;
 use belay_host::boot::{self, STAGED_FILE, Staged};
@@ -13,11 +14,11 @@ use belay_host::outcome::{self, TrialFiles};
 use belay_host::restart::{owed, restart_reasons};
 use belay_host::state::TrialState;
 use belay_protocol::{
-    PROTOCOL, Phase, Report, RestartReport, ResultKind, TrialReport, exit, units,
+    CheckReport, PROTOCOL, Phase, Report, RestartReport, ResultKind, TrialReport, exit, units,
 };
 
 use crate::loader::boot_default;
-use crate::trial::{TrialDir, read_optional, realpath, running};
+use crate::trial::{TrialDir, busy, engine_lock, read_optional, realpath, running};
 use crate::{Failure, boot_check, loader, systemd, worker};
 
 /// What every report says about the host; the restart compares the booted system with the boot
@@ -53,6 +54,7 @@ pub fn host(result: ResultKind) -> Result<Report, Error> {
         trial: None,
         boot: loader::boot_report(),
         boot_check: Some(boot_check::report()),
+        checks: None,
         failed_units: systemd::failed_units()?,
         refusal: None,
     })
@@ -102,15 +104,7 @@ pub fn trial(dir: &TrialDir, state: &TrialState, files: &TrialFiles) -> Result<R
         .checks
         .iter()
         .cloned()
-        .map(|mut check| {
-            if let Some(output) = outputs.get(&check.name) {
-                check.message = Some(match check.message {
-                    Some(message) => format!("{message}: {output}"),
-                    None => output.clone(),
-                });
-            }
-            check
-        })
+        .map(|check| with_output(check, &outputs))
         .collect();
     report.trial = Some(TrialReport {
         id: id.clone(),
@@ -158,14 +152,31 @@ pub fn status(wait: bool) -> Result<(Report, i32), Failure> {
     Ok((report, code))
 }
 
-/// `belay-host check`: one round of the running system's checks. 0 all pass, 75 not yet, 4 a
-/// long-running check failed.
+/// The check, with what its unit printed added to its message.
+fn with_output(mut check: CheckReport, outputs: &BTreeMap<String, String>) -> CheckReport {
+    if let Some(output) = outputs.get(&check.name) {
+        check.message = Some(match check.message {
+            Some(message) => format!("{message}: {output}"),
+            None => output.clone(),
+        });
+    }
+    check
+}
+
+/// `belay-host check`: one round of all the running system's checks. 0 all pass, 75 not yet, 4 a
+/// long-running check failed, 3 while a trial or the boot check runs them.
 pub fn check() -> Result<(Report, i32, Vec<String>), Failure> {
     if !systemd::is_root() {
         return Err(Failure::Refused("running the checks needs root".into()));
     }
+    let _lock = engine_lock()?;
+    if let Some((report, code)) = busy()? {
+        return Ok((report, code, Vec::new()));
+    }
     let config = BelayConfig::read(Path::new("/run/current-system"))?;
-    let (samples, outputs) = worker::sample(&config.checks, None);
+    // A trial waits for the lock, so a check that hangs must not hold it for good.
+    let limit = Duration::from_secs(config.boot_check_timeout);
+    let (samples, outputs) = worker::sample(&config.checks, None, Some(limit));
     let mut lines = Vec::new();
     let (mut failed, mut pending) = (false, false);
     for sample in &samples {
@@ -192,5 +203,11 @@ pub fn check() -> Result<(Report, i32, Vec<String>), Failure> {
     } else {
         exit::OK
     };
-    Ok((host(ResultKind::Ok)?, code, lines))
+    let checks = samples
+        .iter()
+        .map(|sample| with_output(sample.report(), &outputs))
+        .collect();
+    let mut report = host(ResultKind::Ok)?;
+    report.checks = Some(checks);
+    Ok((report, code, lines))
 }

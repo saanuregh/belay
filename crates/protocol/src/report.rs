@@ -23,6 +23,9 @@ pub struct Report {
     pub boot: Option<BootReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_check: Option<BootCheckReport>,
+    /// What `belay-host check` found, for every check of the running system.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Vec<CheckReport>>,
     /// Units in the failed state now.
     #[serde(default)]
     pub failed_units: Vec<String>,

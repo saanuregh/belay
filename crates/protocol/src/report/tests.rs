@@ -187,6 +187,7 @@ fn minimal() -> Report {
         boot_check: None,
         failed_units: vec![],
         restart: None,
+        checks: None,
         refusal: None,
     }
 }

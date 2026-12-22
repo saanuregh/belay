@@ -8,9 +8,9 @@ null when `nix config show` fails), `engine` (null without belay-host, else `{"e
 print the output path STUB_TOPLEVELS names for the derivation.
 
 A fake engine answers `…/bin/belay-host <command>` from the host's `trial` object: `start`,
-`confirm`, `rollback` and `restart` are `{"exit", "report"}` answers (or a list, one per call;
+`confirm`, `rollback`, `restart` and `check` are `{"exit", "report"}` answers (or a list, one per call;
 `delay` seconds to wait before answering), and
-`status` maps the last of those commands to run (`"start"`, …) to a list of answers, one per call,
+`status` maps the last of those commands but `check` to run (`"start"`, …) to a list of answers, one per call,
 the last repeated. Before any of them ran, `status` answers like the probe (`engine`). Calls are
 counted in STUB_STATE. `echo` prints its words; `fail N` exits N.
 """
@@ -130,7 +130,8 @@ if command[:1] and command[0].endswith("/bin/belay-host"):
         if not privileged:
             print(f"belay-host: {verb} needs root", file=sys.stderr)
             sys.exit(3)
-        state["last"] = verb
+        if verb != "check":
+            state["last"] = verb
     with open(state_file, "w") as file:
         json.dump(state, file)
     if verb == "status":

@@ -50,6 +50,14 @@ pub struct BootLoader {
 pub struct CheckConfig {
     pub name: String,
     pub unit: String,
+    /// Whether it decides a trial and a boot. Missing in a `belay.json` written before the field
+    /// existed, when every check did.
+    #[serde(default = "yes")]
+    pub required: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Hook units per point, in the order they run.
@@ -78,6 +86,17 @@ pub enum RollbackFailure {
 }
 
 impl BelayConfig {
+    /// The checks that decide a trial and a boot.
+    pub fn required_checks(&self) -> Vec<CheckConfig> {
+        self.checks.iter().filter(|c| c.required).cloned().collect()
+    }
+
+    /// The units of the other checks.
+    pub fn optional_units(&self) -> Vec<&str> {
+        let optional = self.checks.iter().filter(|c| !c.required);
+        optional.map(|c| c.unit.as_str()).collect()
+    }
+
     /// Reads `<toplevel>/belay.json`.
     pub fn read(toplevel: &Path) -> Result<BelayConfig, Error> {
         let path = toplevel.join("belay.json");
@@ -115,7 +134,7 @@ mod tests {
     use super::*;
 
     // The shape `nix/engine.nix` writes (`builtins.toJSON` sorts keys).
-    const WRITTEN: &str = r#"{"activationTimeout":120,"bootCheckTimeout":300,"bootProtection":"grub-reboot","checks":[{"name":"router","unit":"router-health.service"},{"name":"http","unit":"belay-check-http.service"}],"failedUnits":"warn","hooks":{"afterConfirm":[],"afterRollback":["belay-hook-afterRollback-notify.service"],"beforeTrial":["belay-hook-beforeTrial-snap.service"]},"restartTriggers":{"firmware":"2026-12"},"rollbackFailure":"stay","shimConfirm":"self","stableSeconds":15,"timeout":180,"version":1}"#;
+    const WRITTEN: &str = r#"{"activationTimeout":120,"bootCheckTimeout":300,"bootProtection":"grub-reboot","checks":[{"name":"router","unit":"router-health.service"},{"name":"http","required":false,"unit":"belay-check-http.service"}],"failedUnits":"warn","hooks":{"afterConfirm":[],"afterRollback":["belay-hook-afterRollback-notify.service"],"beforeTrial":["belay-hook-beforeTrial-snap.service"]},"restartTriggers":{"firmware":"2026-12"},"rollbackFailure":"stay","shimConfirm":"self","stableSeconds":15,"timeout":180,"version":1}"#;
 
     fn parse(text: &str) -> Result<BelayConfig, Error> {
         BelayConfig::parse(text, Path::new("/x/belay.json"))
@@ -136,11 +155,13 @@ mod tests {
                 checks: vec![
                     CheckConfig {
                         name: "router".into(),
-                        unit: "router-health.service".into()
+                        unit: "router-health.service".into(),
+                        required: true,
                     },
                     CheckConfig {
                         name: "http".into(),
-                        unit: "belay-check-http.service".into()
+                        unit: "belay-check-http.service".into(),
+                        required: false,
                     },
                 ],
                 hooks: Hooks {

@@ -275,8 +275,17 @@ fn a_rerun_check_unit_in_the_failed_list_is_judged_by_its_check_only() {
 fn only_units_that_failed_during_the_trial_are_new() {
     let before = ["old.service".to_string(), "gone.service".to_string()];
     let now = ["new.service".to_string(), "old.service".to_string()];
-    assert_eq!(newly_failed(&before, &now), ["new.service"]);
-    assert!(newly_failed(&now, &now).is_empty());
+    assert_eq!(newly_failed(&before, &[], &now), ["new.service"]);
+    assert!(newly_failed(&now, &[], &now).is_empty());
+}
+
+#[test]
+fn the_unit_of_a_check_that_is_not_required_never_counts_as_failed() {
+    let now = ["new.service".to_string(), "optional.service".to_string()];
+    assert_eq!(
+        newly_failed(&[], &["optional.service"], &now),
+        ["new.service"]
+    );
 }
 
 #[test]
