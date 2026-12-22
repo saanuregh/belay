@@ -177,7 +177,8 @@ in
       default = "fail";
       description = ''
         What a unit that enters the failed state during the trial does: fail the trial or only
-        warn. Units that were failed before the trial are always warnings.
+        warn. Units that were failed before the trial are always warnings, and login sessions
+        (`session-*.scope`) never count.
       '';
     };
 

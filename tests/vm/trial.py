@@ -349,6 +349,21 @@ with subtest("status reports the boot ID and other failed units unprivileged"):
     assert "planted-status-failure.service" in report["failed_units"], report
     machine.succeed("systemctl reset-failed planted-status-failure.service")
 
+with subtest("a login that ended before systemd started its session is not reported"):
+    machine.succeed(
+        "systemd-run --quiet --no-block --unit=planted-slow --property=Type=oneshot sleep 3"
+    )
+    # The scope waits for the slow unit; by then this shell, its only process, is gone.
+    machine.succeed(
+        "sh -c 'busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 "
+        'org.freedesktop.systemd1.Manager StartTransientUnit "ssa(sv)a(sa(sv))" '
+        "session-c99.scope fail 2 PIDs au 1 $$ After as 1 planted-slow.service 0'"
+    )
+    machine.wait_until_succeeds("systemctl is-failed session-c99.scope", timeout=30)
+    status, report = call(good, "status", user="alice")
+    assert report["failed_units"] == [], report
+    machine.succeed("systemctl reset-failed session-c99.scope")
+
 with subtest(
     "a rechecked unit that never passes stays not settled until the timer reverts"
 ):

@@ -45,6 +45,18 @@ impl UnitSource {
     }
 }
 
+/// Whether `unit` is a login session's scope, which logind names `session-<id>.scope` with the
+/// audit session's number or `c` and a counter. It fails when a login ends before systemd starts
+/// its scope, as short SSH commands do early in a boot, so it says nothing about the system.
+pub fn is_login_session(unit: &str) -> bool {
+    unit.strip_prefix("session-")
+        .and_then(|rest| rest.strip_suffix(".scope"))
+        .map(|id| id.strip_prefix('c').unwrap_or(id))
+        .is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
 fn dropin_paths(unit: &Path) -> Result<Vec<PathBuf>, Error> {
     let mut dir_name = unit.file_name().unwrap_or_default().to_os_string();
     dir_name.push(".d");
@@ -210,6 +222,22 @@ mod tests {
             .unwrap()
             .expect("exists");
         assert!(source.parse().held_back());
+    }
+
+    #[test]
+    fn only_logind_scopes_are_login_sessions() {
+        for unit in ["session-c1.scope", "session-42.scope"] {
+            assert!(is_login_session(unit), "{unit}");
+        }
+        for unit in [
+            "session-c.scope",
+            "session-cleanup.scope",
+            "session-1.service",
+            "session-.scope",
+            "init.scope",
+        ] {
+            assert!(!is_login_session(unit), "{unit}");
+        }
     }
 
     #[test]

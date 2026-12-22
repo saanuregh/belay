@@ -6,6 +6,7 @@ use belay_protocol::{DecisionLink, Phase, RefusalReason, RollbackReport, exit};
 use serde::{Deserialize, Serialize};
 
 use crate::state::TrialState;
+use crate::units::is_login_session;
 
 /// What the confirm unit wrote when it finished (`/run/belay/<id>/confirm`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +42,9 @@ impl RollbackRecord {
                 "exit" => record.exit = value.parse().ok(),
                 "lock" => record.lock_acquired = value == "acquired",
                 "hooks" => record.hooks_ok = value == "ok",
-                "failed" => record.failed_units.push(value.to_string()),
+                "failed" if !is_login_session(value) => {
+                    record.failed_units.push(value.to_string());
+                }
                 "reboot" => record.rebooted = value == "yes",
                 _ => {}
             }
@@ -158,7 +161,7 @@ mod tests {
     #[test]
     fn rollback_records_parse_and_judge_cleanliness() {
         let record = RollbackRecord::parse(
-            "exit=4\nlock=acquired\nhooks=ok\nfailed=a.service\nfailed=b.service\nreboot=no\n",
+            "exit=4\nlock=acquired\nhooks=ok\nfailed=a.service\nfailed=session-c1.scope\nfailed=b.service\nreboot=no\n",
         );
         assert_eq!(
             record,

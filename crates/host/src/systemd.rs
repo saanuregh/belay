@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use belay_host::Error;
 use belay_host::checks::parse_show;
 use belay_host::restart::UnitLiveness;
+use belay_host::units::is_login_session;
 
 /// A finished command: its status code (`None` when a signal killed it) and output.
 pub struct Ran {
@@ -104,7 +105,7 @@ pub fn active_state(unit: &str) -> Result<String, Error> {
         .unwrap_or_default())
 }
 
-/// Units in the failed state, by name.
+/// Units in the failed state, by name, without login sessions.
 pub fn failed_units() -> Result<Vec<String>, Error> {
     let ran = systemctl(&[
         "list-units",
@@ -113,14 +114,13 @@ pub fn failed_units() -> Result<Vec<String>, Error> {
         "--no-legend",
         "--full",
     ])?;
-    Ok(first_words(&ran.stdout))
-}
-
-fn first_words(text: &str) -> Vec<String> {
-    text.lines()
+    Ok(ran
+        .stdout
+        .lines()
         .filter_map(|line| line.split_whitespace().next())
+        .filter(|unit| !is_login_session(unit))
         .map(String::from)
-        .collect()
+        .collect())
 }
 
 /// What makes a trial pending, from any engine version: an active `belay-rollback-*.timer`, or a
