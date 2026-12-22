@@ -13,7 +13,7 @@ fn the_variable_wins_over_the_current_folder_and_says_so() {
         default_source(variable.map(OsStr::new), here.map(Path::new)).unwrap()
     };
     assert_eq!(source(None, Some("/a")), (Source::default(), None));
-    assert_eq!(source(Some(""), None), (Source::default(), None));
+    assert_eq!(source(Some(""), Some("/a")), (Source::default(), None));
     let (chosen, note) = source(Some("/srv/infra"), None);
     assert_eq!(chosen, Source::Flake("/srv/infra".into()));
     assert_eq!(note.unwrap(), "using /srv/infra (BELAY_FLAKE)");
@@ -30,6 +30,16 @@ fn a_relative_variable_is_a_usage_error() {
     let error = default_source(Some(OsStr::new("./infra")), None).unwrap_err();
     assert_eq!(error.exit, belay_protocol::exit::USAGE);
     assert!(error.message.contains("./infra"));
+}
+
+#[test]
+fn without_any_flake_the_error_names_both_ways_to_give_one() {
+    for variable in [None, Some(OsStr::new(""))] {
+        let error = default_source(variable, None).unwrap_err();
+        assert_eq!(error.exit, belay_protocol::exit::USAGE);
+        assert!(error.message.contains("--flake"), "{}", error.message);
+        assert!(error.message.contains(FLAKE_ENV), "{}", error.message);
+    }
 }
 
 #[test]

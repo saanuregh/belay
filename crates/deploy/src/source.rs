@@ -17,13 +17,19 @@ pub const FLAKE_ENV: &str = "BELAY_FLAKE";
 
 /// The source to use when the command line names none: `BELAY_FLAKE`, else the current folder,
 /// where Nix searches upwards. The message says which flake the variable chose; `here` is the
-/// folder of the flake the caller stands in.
+/// folder of the flake the caller stands in, and without either there is nothing to work on.
 pub fn default_source(
     variable: Option<&OsStr>,
     here: Option<&Path>,
 ) -> Result<(Source, Option<String>)> {
     let Some(value) = variable.filter(|value| !value.is_empty()) else {
-        return Ok((Source::default(), None));
+        return match here {
+            Some(_) => Ok((Source::default(), None)),
+            None => Err(Error::usage(format!(
+                "no flake.nix in this folder or above; pass `--flake REF`, or set {FLAKE_ENV} to \
+                 your flake's absolute path or URL to use belay from any folder"
+            ))),
+        };
     };
     let reference = value
         .to_str()

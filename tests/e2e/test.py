@@ -514,6 +514,13 @@ class Flake(unittest.TestCase):
         self.assertIn("/srv/infra#nixosConfigurations", argv)
         self.assertIn("using /srv/infra (BELAY_FLAKE)\n", run.err)
 
+    def test_without_a_flake_the_error_says_how_to_name_one(self):
+        run = belay("status", "gw", cwd="/")
+        self.assertEqual(run.code, 2)
+        self.assertIn("--flake", run.err)
+        self.assertIn("BELAY_FLAKE", run.err)
+        self.assertEqual(run.calls, [])
+
     def test_the_variable_wins_over_another_flake_and_says_so(self):
         run = belay("status", "gw", env={"BELAY_FLAKE": "/srv/infra"})
         [argv] = run.nix("eval")

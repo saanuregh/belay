@@ -115,8 +115,8 @@ environment.variables.BELAY_FLAKE = "/home/me/infra";
 ```
 
 belay uses `--flake`, else `BELAY_FLAKE` (an absolute path or a flake URL), else the flake in the
-current folder or above. When the variable decides, belay says so, because it also wins inside
-another checkout of your flake; there, pass `--flake .`.
+current folder or above; with none of them, it stops and says so. When the variable decides, belay
+says so, because it also wins inside another checkout of your flake; there, pass `--flake .`.
 
 When the installed belay does not know a setting, a `belay.deploy` option or the hosts' engine, it stops before
 changing anything and prints the command that runs the belay your flake locks.
