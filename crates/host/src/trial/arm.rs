@@ -1,0 +1,204 @@
+//! Arming a trial: its directory and record, GC roots, the rollback script and units, the
+//! activation timer, and only then the worker. Also removing settled trials.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use belay_host::Error;
+use belay_host::config::{BelayConfig, RollbackFailure};
+use belay_host::script::{self, TimerKind, UNIT_DIR};
+use belay_host::state::{STATE_VERSION, TrialState};
+use belay_protocol::{Phase, ResultKind, units};
+
+use super::{StartOptions, TrialDir, profile_points_at, real_switch};
+use crate::{Failure, loader, systemd, worker};
+
+const GC_ROOTS: &str = "/nix/var/nix/gcroots/auto";
+
+pub(super) struct Arm<'a> {
+    pub(super) result: ResultKind,
+    pub(super) new: String,
+    pub(super) parent: Option<String>,
+    pub(super) old: String,
+    pub(super) target: String,
+    pub(super) config: BelayConfig,
+    pub(super) environment: Vec<(String, String)>,
+    pub(super) options: &'a StartOptions,
+}
+
+/// Records the trial, arms the activation timer, and only then starts the worker.
+pub(super) fn arm(arm: Arm) -> Result<TrialDir, Failure> {
+    let old_tools = format!("{}/sw/bin", arm.old);
+    for tool in ["sh", "systemctl", "systemd-run"] {
+        let path = Path::new(&old_tools).join(tool);
+        if !path.exists() {
+            return Err(Error::Invalid {
+                path,
+                message: "missing; the rollback needs the old system's tools".into(),
+            }
+            .into());
+        }
+    }
+    prune()?;
+    let dir = new_trial_dir()?;
+    let id = dir.id.clone();
+    let state = TrialState {
+        state_version: STATE_VERSION,
+        id: id.clone(),
+        result: arm.result,
+        goal: arm.options.goal,
+        confirm: arm.options.confirm,
+        specialisation: arm.options.specialisation.clone(),
+        parent: arm.parent,
+        old: arm.old.clone(),
+        new: arm.new.clone(),
+        skip_activation: arm.result == ResultKind::Unconfirmed,
+        environment: arm.environment.clone(),
+        profile_had_new: arm.result == ResultKind::Started && profile_points_at(&arm.target),
+        phase: Phase::Activating,
+        stable_seconds: arm.config.stable_seconds,
+        failed_units: arm.config.failed_units,
+        failed_before: systemd::failed_units()?,
+        window: None,
+        checks: vec![],
+        message: None,
+        refusal: None,
+    };
+    dir.write_state(&state)?;
+    gc_root(&dir, "old", &arm.old)?;
+    gc_root(&dir, "new", &arm.new)?;
+
+    let rollback = script::Rollback {
+        id: id.clone(),
+        old: arm.old.clone(),
+        old_switch: real_switch(&arm.old).to_string_lossy().into_owned(),
+        tools: old_tools,
+        restore_profile: state.profile_had_new,
+        // The old system waits, staged, for the boot that tries it: its `boot` would make its
+        // untried kernel the default.
+        old_staged: arm.old != loader::booted()
+            && loader::staged().is_some_and(|staged| staged.system == arm.old),
+        reboot_on_failure: arm.config.rollback_failure == RollbackFailure::Reboot,
+        install_bootloader: arm
+            .environment
+            .iter()
+            .find(|(name, _)| name == "NIXOS_INSTALL_BOOTLOADER")
+            .map(|(_, value)| value.clone()),
+        hooks: worker::hooks(&arm.new, &arm.config.hooks.after_rollback, &id)?,
+        activation_timeout: arm.config.activation_timeout,
+    };
+    write_file(
+        &PathBuf::from(rollback.script_path()),
+        &script::rollback_script(&rollback),
+    )?;
+    let unit_dir = Path::new(UNIT_DIR);
+    fs::create_dir_all(unit_dir).map_err(Error::io("create", unit_dir))?;
+    write_file(
+        &unit_dir.join(units::rollback_service(&id)),
+        &script::rollback_service(&rollback),
+    )?;
+    let timeout = arm.options.timeout.unwrap_or(arm.config.timeout);
+    write_file(
+        &unit_dir.join(units::rollback_activation_timer(&id)),
+        &script::timer(&id, TimerKind::Activation, arm.config.activation_timeout),
+    )?;
+    write_file(
+        &unit_dir.join(units::rollback_confirm_timer(&id)),
+        &script::timer(&id, TimerKind::Confirm, timeout),
+    )?;
+    systemd::systemctl(&["start", "--", &units::rollback_activation_timer(&id)])?;
+    let worker = format!("{}/bin/belay-host", arm.new);
+    systemd::run(
+        "systemd-run",
+        &[
+            "--quiet",
+            "--no-block",
+            &format!("--unit={}", units::trial_service(&id)),
+            &format!("--description=belay: trial {id} of {}", arm.new),
+            "--service-type=oneshot",
+            "--remain-after-exit",
+            "--property=TimeoutStartSec=infinity",
+            "--",
+            &worker,
+            "worker",
+            &id,
+        ],
+    )?;
+    Ok(dir)
+}
+
+/// A new directory named by the UTC time, with a suffix when a trial started in the same second.
+fn new_trial_dir() -> Result<TrialDir, Error> {
+    let base = units::utc_stamp(systemd::unix_seconds());
+    for attempt in 1.. {
+        let id = if attempt == 1 {
+            base.clone()
+        } else {
+            format!("{base}-{attempt}")
+        };
+        let dir = TrialDir::new(&id);
+        match fs::create_dir(&dir.path) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(Error::io("create", &dir.path)(error)),
+        }
+    }
+    unreachable!("an unbounded range always yields")
+}
+
+fn write_file(path: &Path, text: &str) -> Result<(), Error> {
+    fs::write(path, text).map_err(Error::io("write", path))
+}
+
+/// `/run/belay/<id>/<name>` points at the system, and an indirect root in Nix's `auto` directory
+/// points at that link; after a reboot the link is gone and the root with it.
+fn gc_root(dir: &TrialDir, name: &str, system: &str) -> Result<(), Error> {
+    let link = dir.file(name);
+    symlink(system, &link).map_err(Error::io("create", &link))?;
+    let roots = Path::new(GC_ROOTS);
+    fs::create_dir_all(roots).map_err(Error::io("create", roots))?;
+    let root = roots.join(format!("belay-{}-{name}", dir.id));
+    symlink(&link, &root).map_err(Error::io("create", &root))
+}
+
+/// Removes earlier trials: nothing is pending when this runs, so they are all settled. Their
+/// units are stopped, their unit files and GC roots removed.
+fn prune() -> Result<(), Error> {
+    for dir in TrialDir::all()? {
+        let id = &dir.id;
+        let unit_names = [
+            units::trial_service(id),
+            units::rollback_service(id),
+            units::rollback_activation_timer(id),
+            units::rollback_confirm_timer(id),
+        ];
+        let names: Vec<&str> = unit_names.iter().map(String::as_str).collect();
+        if let Err(error) = systemd::stop(&names) {
+            eprintln!("belay-host: {error}");
+        }
+        let _ = systemd::capture(
+            Command::new("systemctl")
+                .args(["reset-failed", "--"])
+                .args(&names),
+        );
+        for name in &unit_names[1..] {
+            remove_if_present(&Path::new(UNIT_DIR).join(name))?;
+        }
+        for name in ["old", "new"] {
+            remove_if_present(&Path::new(GC_ROOTS).join(format!("belay-{id}-{name}")))?;
+        }
+        fs::remove_dir_all(&dir.path).map_err(Error::io("remove", &dir.path))?;
+    }
+    Ok(())
+}
+
+fn remove_if_present(path: &Path) -> Result<(), Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::io("remove", path)(error)),
+    }
+}

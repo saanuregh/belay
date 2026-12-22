@@ -1,0 +1,121 @@
+use super::*;
+
+fn target(user: Option<&str>) -> Target {
+    Target {
+        address: "gw.example.net".to_string(),
+        user: user.map(str::to_string),
+    }
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| item.to_string()).collect()
+}
+
+#[test]
+fn argv_puts_options_user_address_and_one_quoted_command() {
+    let remote = strings(&["nix", "build", "/nix/store/x.drv^out", "--no-link"]);
+    assert_eq!(
+        argv(&target(Some("sr")), Connection::Shared, &remote),
+        strings(&[
+            "ssh",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-l",
+            "sr",
+            "gw.example.net",
+            "--",
+            "nix build '/nix/store/x.drv^out' --no-link",
+        ])
+    );
+}
+
+#[test]
+fn a_fresh_connection_never_shares_a_master() {
+    let argv = argv(&target(None), Connection::Fresh, &strings(&["true"]));
+    assert_eq!(
+        argv,
+        strings(&[
+            "ssh",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPath=none",
+            "gw.example.net",
+            "--",
+            "true",
+        ])
+    );
+}
+
+#[test]
+fn without_a_user_ssh_config_decides() {
+    let argv = argv(&target(None), Connection::Shared, &strings(&["id", "-u"]));
+    assert!(!argv.contains(&"-l".to_string()));
+    assert_eq!(argv.last().unwrap(), "id -u");
+}
+
+#[test]
+fn quote_keeps_every_word_intact_for_a_posix_shell() {
+    assert_eq!(
+        quote(&strings(&["a", "b-c_d/e.f:g,h=i@j%k+l"])),
+        "a b-c_d/e.f:g,h=i@j%k+l"
+    );
+    assert_eq!(quote(&strings(&[""])), "''");
+    assert_eq!(quote(&strings(&["it's"])), r#"'it'"'"'s'"#);
+    assert_eq!(quote(&strings(&["$HOME", "a b", "*"])), "'$HOME' 'a b' '*'");
+    assert_eq!(quote(&strings(&["--prompt="])), "--prompt=");
+}
+
+#[test]
+fn store_url_names_the_login_user_when_set() {
+    assert_eq!(store_url(&target(Some("sr"))), "ssh-ng://sr@gw.example.net");
+    assert_eq!(store_url(&target(None)), "ssh-ng://gw.example.net");
+}
+
+#[test]
+fn nix_sshopts_adds_the_same_options_to_the_operators_own() {
+    let options = "-o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3";
+    assert_eq!(nix_sshopts(None), options);
+    assert_eq!(nix_sshopts(Some("")), options);
+    assert_eq!(nix_sshopts(Some("-i /k")), format!("-i /k {options}"));
+}
+
+#[test]
+fn output_tells_an_unreachable_host_from_a_failed_command() {
+    let output = |code| Output {
+        code,
+        stdout: String::new(),
+        stderr: String::new(),
+    };
+    assert!(output(Some(0)).success());
+    assert!(!output(Some(1)).unreachable());
+    assert!(output(Some(UNREACHABLE)).unreachable());
+    assert!(!output(None).success());
+}
+
+#[test]
+fn capture_feeds_stdin_and_collects_output() {
+    let mut command = Command::new("sh");
+    command.args(["-c", "read line; echo \"got $line\"; echo oops >&2; exit 3"]);
+    let output = capture(command, "sh", Some(b"word\n"), Stderr::Capture).unwrap();
+    assert_eq!(output.code, Some(3));
+    assert_eq!(output.stdout, "got word\n");
+    assert_eq!(output.stderr, "oops\n");
+}
+
+#[test]
+fn capture_ignores_a_program_that_does_not_read_its_stdin() {
+    let big = vec![b'x'; 1 << 20];
+    let output = capture(Command::new("true"), "true", Some(&big), Stderr::Capture).unwrap();
+    assert!(output.success());
+}

@@ -1,0 +1,6 @@
+[Unit]
+Description=drop-ins
+
+[Service]
+ExecStart=/bin/dropins
+X-RestartIfChanged=false

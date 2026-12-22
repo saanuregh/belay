@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Stub `ssh`: records argv, environment and stdin, and answers like the host STUB_HOSTS describes.
+
+STUB_HOSTS is a JSON file keyed by address: `uid`, `keys` (the live trusted-public-keys, or
+null when `nix config show` fails), `engine` (null without belay-host, else `{"exit", "report"}`),
+`sudo` (`"nopasswd"` or the password `sudo --stdin` accepts), and `unreachable`. Remote builds
+print the output path STUB_TOPLEVELS names for the derivation.
+
+A fake engine answers `…/bin/belay-host <command>` from the host's `trial` object: `start`,
+`confirm`, `rollback` and `restart` are `{"exit", "report"}` answers (or a list, one per call;
+`delay` seconds to wait before answering), and
+`status` maps the last of those commands to run (`"start"`, …) to a list of answers, one per call,
+the last repeated. Before any of them ran, `status` answers like the probe (`engine`). Calls are
+counted in STUB_STATE. `echo` prints its words; `fail N` exits N.
+"""
+
+import json
+import os
+import shlex
+import sys
+import time
+
+argv = sys.argv[1:]
+stdin = sys.stdin.read()
+options, user, index = [], None, 0
+while argv[index].startswith("-"):
+    if argv[index] == "-o":
+        options.append(argv[index + 1])
+    elif argv[index] == "-l":
+        user = argv[index + 1]
+    else:
+        sys.exit(f"stub ssh: unexpected option {argv[index]}")
+    index += 2
+address = argv[index]
+if argv[index + 1] != "--" or len(argv) != index + 3:
+    sys.exit(f"stub ssh: expected `ADDRESS -- COMMAND`, got {argv[index:]}")
+command = shlex.split(argv[index + 2])
+
+with open(os.environ["STUB_LOG"], "a") as log:
+    record = {
+        "program": "ssh",
+        "argv": sys.argv[1:],
+        "env": dict(os.environ),
+        "stdin": stdin,
+        "options": options,
+        "user": user,
+        "address": address,
+        "command": command,
+    }
+    log.write(json.dumps(record) + "\n")
+
+with open(os.environ["STUB_HOSTS"]) as file:
+    hosts = json.load(file)
+host = hosts.get(address)
+if host is None or host.get("unreachable"):
+    print(f"ssh: connect to host {address}: Connection refused", file=sys.stderr)
+    sys.exit(255)
+
+if command[:2] == ["sh", "-c"]:
+    print(f"uid={host['uid']}")
+    if host.get("keys") is not None:
+        print("trusted-public-keys=" + " ".join(host["keys"]))
+    else:
+        print("trusted-public-keys-error=error: experimental Nix feature 'nix-command' is disabled")
+    engine = host.get("engine")
+    if engine is None:
+        print("engine=absent")
+    else:
+        print(f"engine={engine['exit']}")
+        print(json.dumps(engine["report"]))
+    sys.exit(0)
+
+privileged = host.get("uid") == 0
+if command[:1] == ["sudo"]:
+    sudo = host.get("sudo")
+    if command == ["sudo", "-k", "-n", "--", "env", "true"]:
+        sys.exit(0 if sudo == "nopasswd" else 1)
+    if command[:7] != ["sudo", "-k", "--prompt=", "--stdin", "--", "env", "--"]:
+        sys.exit(f"stub ssh: unexpected sudo command {command}")
+    first = stdin.split("\n", 1)[0]
+    if sudo != "nopasswd" and first != sudo:
+        print("sudo: 1 incorrect password attempt", file=sys.stderr)
+        sys.exit(1)
+    command = command[7:]
+    privileged = True
+
+if command == ["true"]:
+    sys.exit(0)
+if command[:1] == ["echo"]:
+    print(" ".join(command[1:]))
+    sys.exit(0)
+if command[:1] == ["fail"]:
+    print("failing on purpose", file=sys.stderr)
+    sys.exit(int(command[1]))
+
+
+def answer(found):
+    time.sleep(found.get("delay", 0))
+    if found.get("stderr"):
+        print(found["stderr"], file=sys.stderr)
+    if found.get("report") is not None:
+        print(json.dumps(found["report"]))
+    sys.exit(found["exit"])
+
+
+if command[:1] and command[0].endswith("/bin/belay-host"):
+    verb = command[1]
+    trial = host.get("trial", {})
+    state_file = os.path.join(os.environ["STUB_STATE"], address + ".json")
+    state = {"last": None, "calls": {}}
+    if os.path.exists(state_file):
+        with open(state_file) as file:
+            state = json.load(file)
+    key = verb if verb != "status" else f"status-{state['last']}"
+    count = state["calls"].get(key, 0)
+    state["calls"][key] = count + 1
+    if verb != "status":
+        if not privileged:
+            print(f"belay-host: {verb} needs root", file=sys.stderr)
+            sys.exit(3)
+        state["last"] = verb
+    with open(state_file, "w") as file:
+        json.dump(state, file)
+    if verb == "status":
+        if key == "status-None":
+            if host.get("engine") is None:
+                sys.exit("sh: belay-host: not found")
+            answer(host["engine"])
+        answers = trial["status"][state["last"]]
+    else:
+        answers = trial[verb]
+        if isinstance(answers, dict):
+            answers = [answers]
+    answer(answers[min(count, len(answers) - 1)])
+
+if command[:1] == ["nix"] and "build" in command:
+    with open(os.environ["STUB_TOPLEVELS"]) as file:
+        toplevels = json.load(file)
+    wanted = [word.removesuffix("^out") for word in command if word.endswith("^out")]
+    for drv in wanted:
+        [out] = [t["out"] for t in toplevels.values() if t["drv"] == drv]
+        print(out)
+    sys.exit(0)
+
+sys.exit(f"stub ssh: unexpected command {command}")

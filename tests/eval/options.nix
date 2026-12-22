@@ -1,0 +1,247 @@
+# Evaluates the NixOS modules without building a system or starting a VM: option defaults, the
+# generated belay.json and units, the wrapper, assertions, and that deploy facts never reach the
+# toplevel.
+{
+  nixpkgs,
+  self,
+  pkgs,
+  system,
+}:
+let
+  inherit (nixpkgs) lib;
+
+  base = {
+    boot.loader.grub.device = "nodev";
+    fileSystems."/" = {
+      device = "/dev/null";
+      fsType = "ext4";
+    };
+    system.stateVersion = "26.11";
+  };
+
+  eval =
+    modules:
+    (nixpkgs.lib.nixosSystem {
+      inherit system;
+      modules = [
+        self.nixosModules.default
+        base
+      ]
+      ++ modules;
+    }).config;
+
+  defaults = eval [ ];
+  enabled = eval [
+    {
+      belay = {
+        enable = true;
+        checks.app.unit = "app.service";
+        checks.wan.script = "ping -c1 -W2 192.0.2.1";
+        hooks.beforeTrial.snapshot.script = "true";
+      };
+    }
+  ];
+  withDeploy = eval [
+    {
+      belay = {
+        enable = true;
+        checks.app.unit = "app.service";
+        checks.wan.script = "ping -c1 -W2 192.0.2.1";
+        hooks.beforeTrial.snapshot.script = "true";
+        deploy = {
+          addresses = [
+            "gw.example.net"
+            "192.0.2.1"
+          ];
+          user = "admin";
+          tags = [ "edge" ];
+          wave = 900;
+          buildOn = "target";
+          checks.web.command = [
+            "curl"
+            "-fsS"
+            "https://{address}/"
+          ];
+          restart = {
+            when = "never";
+            message = "The internet drops for two minutes.";
+            timeout = 600;
+          };
+        };
+      };
+    }
+  ];
+
+  refuses =
+    modules:
+    !(builtins.tryEval (builtins.deepSeq (eval modules).system.build.toplevel.drvPath true)).success;
+
+  enabledWith = extra: [
+    {
+      belay = {
+        enable = true;
+      }
+      // extra;
+    }
+  ];
+
+  engineDefaults = {
+    inherit (defaults.belay)
+      enable
+      activationTimeout
+      timeout
+      stableSeconds
+      failedUnits
+      checks
+      rollbackFailure
+      protocols
+      ;
+    bootProtection = defaults.belay.boot.protection;
+    restartTriggers = defaults.belay.restart.triggers;
+    bootCheckTimeout = defaults.belay.bootCheck.timeout;
+    shim = defaults.belay.shim;
+    hooks = defaults.belay.hooks;
+  };
+  deployDefaults = defaults.belay.deploy;
+
+  wanUnit = enabled.systemd.services.belay-check-wan;
+  hookUnit = enabled.systemd.services.belay-hook-beforeTrial-snapshot;
+
+  expectations = {
+    "engine option defaults" =
+      engineDefaults == {
+        enable = false;
+        activationTimeout = 300;
+        timeout = 180;
+        stableSeconds = 15;
+        failedUnits = "fail";
+        checks = { };
+        rollbackFailure = "reboot";
+        protocols = [ 1 ];
+        bootProtection = "auto";
+        restartTriggers = { };
+        bootCheckTimeout = 300;
+        shim = {
+          enable = false;
+          confirm = "self";
+        };
+        hooks = {
+          beforeTrial = { };
+          afterConfirm = { };
+          afterRollback = { };
+        };
+      };
+    "deploy option defaults" =
+      deployDefaults == {
+        addresses = [ ];
+        user = null;
+        tags = [ ];
+        wave = 0;
+        buildOn = "auto";
+        checks = { };
+        restart = {
+          when = "ask";
+          message = null;
+          timeout = 300;
+        };
+      };
+    "disabled module adds nothing to the system" =
+      !(defaults.systemd.services ? belay-boot-check)
+      && !(lib.hasInfix "belay" defaults.system.systemBuilderCommands);
+    "script check becomes a oneshot unit that nothing starts" =
+      wanUnit.serviceConfig.Type == "oneshot"
+      && wanUnit.wantedBy == [ ]
+      && !wanUnit.restartIfChanged
+      && wanUnit.serviceConfig.TimeoutStartSec == "30";
+    "host hook becomes a oneshot unit that nothing starts" =
+      hookUnit.serviceConfig.Type == "oneshot" && hookUnit.wantedBy == [ ] && !hookUnit.restartIfChanged;
+    "unit checks generate no unit" = !(enabled.systemd.services ? belay-check-app);
+    "boot check runs on every boot and never restarts on switch" =
+      enabled.systemd.services.belay-boot-check.wantedBy == [ "multi-user.target" ]
+      && !enabled.systemd.services.belay-boot-check.restartIfChanged;
+    "wrapper and belay.json are written into the toplevel" =
+      lib.hasInfix "$out/bin/belay-host" enabled.system.systemBuilderCommands
+      && lib.hasInfix "$out/belay.json" enabled.system.systemBuilderCommands;
+    "package is on the system path" =
+      builtins.elem enabled.belay.package enabled.environment.systemPackages;
+    "deploy facts do not change the toplevel" =
+      enabled.system.build.toplevel.drvPath == withDeploy.system.build.toplevel.drvPath;
+    "deploy facts evaluate" =
+      withDeploy.belay.deploy.addresses == [
+        "gw.example.net"
+        "192.0.2.1"
+      ]
+      && withDeploy.belay.deploy.restart.timeout == 600;
+    "refuses a check with both unit and script" = refuses (enabledWith {
+      checks.x = {
+        unit = "x.service";
+        script = "true";
+      };
+    });
+    "refuses a check with neither unit nor script" = refuses (enabledWith {
+      checks.x = { };
+    });
+    "refuses a confirm window under 60 s" = refuses (enabledWith {
+      timeout = 30;
+    });
+    "refuses an activation timeout under 30 s" = refuses (enabledWith {
+      activationTimeout = 10;
+    });
+    "refuses remote shim confirm with autoUpgrade" = refuses [
+      {
+        belay = {
+          enable = true;
+          shim = {
+            enable = true;
+            confirm = "remote";
+          };
+        };
+        system.autoUpgrade.enable = true;
+      }
+    ];
+    "refuses counting without systemd-boot boot counting" = refuses (enabledWith {
+      boot.protection = "counting";
+    });
+    "refuses oneshot without systemd-boot" = refuses (enabledWith {
+      boot.protection = "oneshot";
+    });
+    "refuses grub-reboot with GRUB users" = refuses [
+      {
+        belay = {
+          enable = true;
+          boot.protection = "grub-reboot";
+        };
+        boot.loader.grub.users.root.hashedPassword = "x";
+      }
+    ];
+    "refuses kexec with initrd secrets" = refuses [
+      {
+        belay = {
+          enable = true;
+          boot.protection = "kexec";
+        };
+        boot.initrd.secrets."/etc/key" = null;
+      }
+    ];
+    "accepts grub-reboot on plain GRUB" =
+      !(refuses (enabledWith {
+        boot.protection = "grub-reboot";
+      }));
+  };
+
+  failures = lib.attrNames (lib.filterAttrs (_: ok: !ok) expectations);
+  configFile = enabled.system.build.belayConfig;
+in
+pkgs.runCommand "belay-options" { nativeBuildInputs = [ pkgs.jq ]; } ''
+  ${lib.concatMapStrings (f: "echo ${lib.escapeShellArg "FAIL: ${f}"}\n") failures}
+  ${lib.optionalString (failures != [ ]) "exit 1"}
+  jq -e '
+    .version == 1
+    and .activationTimeout == 300 and .timeout == 180 and .stableSeconds == 15
+    and .failedUnits == "fail" and .rollbackFailure == "reboot" and .bootProtection == "auto"
+    and .bootCheckTimeout == 300 and .shimConfirm == "self" and .restartTriggers == {}
+    and .checks == [{"name":"app","unit":"app.service"},{"name":"wan","unit":"belay-check-wan.service"}]
+    and .hooks == {"beforeTrial":["belay-hook-beforeTrial-snapshot.service"],"afterConfirm":[],"afterRollback":[]}
+  ' ${configFile} >/dev/null || { echo "FAIL: belay.json content"; cat ${configFile}; exit 1; }
+  touch $out
+''

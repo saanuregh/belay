@@ -1,0 +1,177 @@
+use belay_protocol::exit;
+
+use super::*;
+
+fn run(args: &str) -> Result<Cli> {
+    let args: Vec<String> = args.split_whitespace().map(str::to_string).collect();
+    parse(&args)
+}
+
+fn usage_error(args: &str) -> String {
+    let error = run(args).unwrap_err();
+    assert_eq!(error.exit, exit::USAGE, "{args}: {error}");
+    error.to_string()
+}
+
+fn names(selectors: &[&str]) -> Selection {
+    Selection {
+        selectors: selectors.iter().map(|text| Selector::parse(text)).collect(),
+        all: false,
+    }
+}
+
+#[test]
+fn plan_with_selectors_and_globals_anywhere() {
+    let cli = run("--json plan gw @web --flake github:o/r web-* -v -v --non-interactive").unwrap();
+    assert_eq!(cli.command, Command::Plan(names(&["gw", "@web", "web-*"])));
+    assert_eq!(
+        cli.global,
+        Global {
+            source: Source::Flake("github:o/r".into()),
+            json: true,
+            non_interactive: true,
+            verbose: 2,
+        }
+    );
+}
+
+#[test]
+fn defaults() {
+    let cli = run("plan --all").unwrap();
+    assert_eq!(cli.global, Global::default());
+    assert_eq!(cli.global.source, Source::Flake(".".into()));
+    assert_eq!(
+        cli.command,
+        Command::Plan(Selection {
+            selectors: vec![],
+            all: true
+        })
+    );
+}
+
+#[test]
+fn equals_form_and_file_source() {
+    let cli = run("status --file=./hosts.nix --attr nodes a").unwrap();
+    assert_eq!(
+        cli.global.source,
+        Source::File {
+            path: "./hosts.nix".into(),
+            attr: "nodes".into()
+        }
+    );
+    assert_eq!(cli.command, Command::Status(names(&["a"])));
+}
+
+#[test]
+fn source_mistakes() {
+    usage_error("plan a --file x.nix");
+    usage_error("plan a --attr nodes");
+    usage_error("plan a --flake . --file x.nix --attr n");
+    usage_error("plan a --flake");
+}
+
+#[test]
+fn help() {
+    assert_eq!(run("--help").unwrap().command, Command::Help);
+    assert_eq!(run("deploy -h").unwrap().command, Command::Help);
+}
+
+#[test]
+fn command_mistakes() {
+    assert!(usage_error("").contains("usage"));
+    assert!(usage_error("frobnicate").contains("frobnicate"));
+    assert!(usage_error("plan --bogus").contains("--bogus"));
+    usage_error("plan --all gw");
+    usage_error("plan --restart auto gw");
+    usage_error("restart --all");
+}
+
+#[test]
+fn deploy_options() {
+    let cli = run(
+        "deploy @web --restart auto --parallel 3 --keep-going --build-on target \
+         --address gw=192.168.1.1 --address=web-1=10.0.0.2 --goal boot",
+    )
+    .unwrap();
+    let mut addresses = BTreeMap::new();
+    addresses.insert("gw".to_string(), "192.168.1.1".to_string());
+    addresses.insert("web-1".to_string(), "10.0.0.2".to_string());
+    assert_eq!(
+        cli.command,
+        Command::Deploy(
+            names(&["@web"]),
+            DeployOptions {
+                restart: Some(RestartWhen::Auto),
+                parallel: 3,
+                keep_going: true,
+                build_on: Some(BuildOn::Target),
+                addresses,
+                goal: DeployGoal::Boot,
+            }
+        )
+    );
+    assert_eq!(
+        run("deploy --all").unwrap().command,
+        Command::Deploy(
+            Selection {
+                selectors: vec![],
+                all: true
+            },
+            DeployOptions::default()
+        )
+    );
+}
+
+#[test]
+fn deploy_option_mistakes() {
+    assert!(usage_error("deploy a --restart sometimes").contains("sometimes"));
+    usage_error("deploy a --parallel 0");
+    usage_error("deploy a --parallel x");
+    usage_error("deploy a --build-on cloud");
+    usage_error("deploy a --address gw");
+    usage_error("deploy a --address =x");
+    usage_error("deploy a --goal test");
+    usage_error("deploy a --restart");
+}
+
+#[test]
+fn confirm_and_rollback_take_one_host() {
+    assert_eq!(
+        run("confirm gw --address 10.0.0.1").unwrap().command,
+        Command::Confirm {
+            host: "gw".into(),
+            address: Some("10.0.0.1".into())
+        }
+    );
+    assert_eq!(
+        run("rollback gw").unwrap().command,
+        Command::Rollback { host: "gw".into() }
+    );
+    usage_error("confirm");
+    usage_error("confirm a b");
+    usage_error("confirm @web");
+    usage_error("rollback web-*");
+    usage_error("rollback --all");
+}
+
+#[test]
+fn exec_takes_the_command_after_the_separator() {
+    assert_eq!(
+        run("exec @web --sudo -- systemctl status --json -v")
+            .unwrap()
+            .command,
+        Command::Exec {
+            selection: names(&["@web"]),
+            sudo: true,
+            argv: vec![
+                "systemctl".into(),
+                "status".into(),
+                "--json".into(),
+                "-v".into()
+            ],
+        }
+    );
+    usage_error("exec gw");
+    usage_error("exec gw --");
+    usage_error("plan gw -- x");
+}

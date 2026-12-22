@@ -1,0 +1,228 @@
+# One-time boot protection (systemd-boot and Limine `LoaderEntryOneShot`, GRUB `grub-reboot`):
+# a confirmed kernel change is staged, the boot default stays old, and the next boot of any kind
+# tries the new system once.
+# ruff: noqa: F821
+import shlex
+
+base = None
+
+with subtest("auto resolves to the loader's one-time entry"):
+    machine.start(allow_reboot=True)
+    report = wait_for_boot_check()
+    base = booted()
+    assert report["boot"]["protection"] == values["protection"], report
+    assert report["boot"].get("resolved_from") == "auto", report
+    assert report["boot"].get("staged") is None, report
+
+with subtest("goal boot stages a configuration-only change and owes a restart"):
+    config = candidates["config"]
+    code, report = call(config, "start", "--confirm", "remote", "--goal", "boot")
+    assert code == 0 and report["result"] == "ok", (code, report)
+    assert running() == base, "--goal boot activated the new system"
+    assert boot_default() == base, (
+        "--goal boot made a system that never ran the default"
+    )
+    assert staged()["system"] == config and staged()["armed"], staged()
+    assert armed_entry(), "no one-time entry armed"
+    report = status()
+    assert report["boot_default"] == base, report
+    assert report["restart"]["needed"], report
+    assert {"kind": "not-activated"} in report["restart"]["reasons"], report
+
+with subtest("the shim's boot of another system replaces the earlier stage"):
+    config_shim = candidates["config-shim"]
+    machine.succeed(f"nix-env -p {PROFILE} --set {config_shim}")
+    machine.succeed(f"{config_shim}/bin/switch-to-configuration boot")
+    assert staged()["system"] == config_shim, staged()
+    assert boot_default() == base, (
+        "the shim's boot made a system that never ran the default"
+    )
+    assert armed_entry(), "no one-time entry armed"
+    restart()
+    assert booted() == config_shim, "the next boot did not try the latest stage"
+    wait_for_boot_check()
+    assert boot_default() == config_shim and staged() is None, staged()
+    base = booted()
+
+with subtest(
+    "a kernel change is staged: the default stays old and the one-time entry is armed"
+):
+    good = candidates["good"]
+    report = trial(good)
+    assert profile() == good
+    assert boot_default() == base, "the boot default moved to the new system"
+    assert armed_entry(), "no one-time entry armed"
+    assert staged()["system"] == good, staged()
+    report = status()
+    assert report["boot"]["staged"] == good and report["boot"]["armed"], report
+    assert report["boot_default"] == base, report
+    assert report["restart"]["needed"], report
+    assert {"kind": "kernel-params"} in report["restart"]["reasons"], report
+
+with subtest("the boot check judges each boot once"):
+    verdict = sh(f"cat {BOOT_CHECK}")
+    for planted in (verdict, json.dumps({"state": "failed", "checks": []})):
+        machine.succeed(f"echo {shlex.quote(planted)} >{BOOT_CHECK}")
+        machine.execute("systemctl restart belay-boot-check.service")
+        assert sh(f"cat {BOOT_CHECK}") == planted, (
+            "a second boot check changed the verdict"
+        )
+        assert armed_entry(), "a second boot check cleared the one-time entry"
+        assert staged()["armed"], staged()
+    machine.succeed(f"echo {shlex.quote(verdict)} >{BOOT_CHECK}")
+    machine.succeed("systemctl restart belay-boot-check.service")
+
+with subtest("a tool's switch to the running staged system changes nothing"):
+    code, output = machine.execute(f"{good}/bin/switch-to-configuration switch 2>&1")
+    assert code == 0, (code, output)
+    assert boot_default() == base, "the switch made the untried kernel the default"
+    assert armed_entry(), "the switch cleared the one-time entry"
+    assert staged()["system"] == good and staged()["armed"], staged()
+
+with subtest("a trial rolled back to a staged system keeps its stage"):
+    rolled = candidates["rolled"]
+    machine.succeed(f"nix-env -p {PROFILE} --set {rolled}")
+    code, report = call(rolled, "start", "--confirm", "remote")
+    assert code == 0 and report["trial"]["old"] == good, (code, report)
+    code, report = call(rolled, "status", "--wait")
+    assert code == 0 and report["trial"]["phase"] == "awaiting-confirm", (code, report)
+    code, report = call(rolled, "rollback")
+    assert code == 1 and report["trial"]["rollback"]["clean"], (code, report)
+    assert running() == good and profile() == good, (running(), profile())
+    assert boot_default() == base, (
+        "the rollback made the staged, untried kernel the default"
+    )
+    assert armed_entry(), "the rollback cleared the one-time entry"
+    assert staged()["system"] == good and staged()["armed"], staged()
+
+with subtest(
+    "restart boots the staged system once and its passing boot check commits it"
+):
+    printed = restart()
+    assert printed["boot"]["proof"], printed
+    assert booted() == good
+    report = wait_for_boot_check()
+    assert staged() is None, staged()
+    assert boot_default() == good, (
+        "the passing boot check did not make the new system the default"
+    )
+    assert armed_entry() is None
+    assert report["boot_default"] == good and not report["restart"]["needed"], report
+    assert report["boot"].get("staged") is None, report
+
+with subtest("a failing boot check reboots once into the old default"):
+    bad = candidates["bad"]
+    trial(bad)
+    assert boot_default() == good
+    start_restart()
+    await_reboot()
+    assert booted() == bad
+    # The check fails until bootCheck.timeout, then the engine reboots once.
+    await_reboot()
+    assert booted() == good, "the fallback did not boot the old default"
+    report = wait_for_boot_check()
+    assert staged() is None, staged()
+    assert armed_entry() is None
+    assert boot_default() == good
+    assert report["boot_default"] == good, report
+    assert any(bad in warning for warning in report["boot"]["warnings"]), report
+    settled = boot_id()
+    time.sleep(10)
+    assert boot_id() == settled, "rebooted more than once"
+
+with subtest("a power cut while staged tries the new system once"):
+    crash = candidates["crash"]
+    trial(crash)
+    assert armed_entry()
+    machine.crash()
+    machine.start(allow_reboot=True)
+    assert booted() == crash, "the power cut did not try the staged system"
+    wait_for_boot_check()
+    assert armed_entry() is None
+    assert boot_default() == crash
+    assert staged() is None
+
+with subtest("the shim's boot stages a kernel change as a confirm does"):
+    shimmed = candidates["shimmed"]
+    before = boot_default()
+    machine.succeed(f"nix-env -p {PROFILE} --set {shimmed}")
+    machine.succeed(f"{shimmed}/bin/switch-to-configuration boot")
+    assert staged()["system"] == shimmed, staged()
+    assert boot_default() == before, "the shim's boot moved the default"
+    assert armed_entry()
+    restart()
+    assert booted() == shimmed
+    wait_for_boot_check()
+    assert boot_default() == shimmed and staged() is None
+
+with subtest(
+    "an arming failure stages without the one-time entry, and restart refuses it"
+):
+    unarmed = candidates["unarmed"]
+    before = boot_default()
+    machine.succeed(values["break_arming"])
+    trial(unarmed)
+    assert boot_default() == before, "a failed arm made the untried kernel the default"
+    assert staged()["system"] == unarmed and not staged()["armed"], staged()
+    report = status()
+    assert report["boot"]["staged"] == unarmed and not report["boot"]["armed"], report
+    assert any("arm" in warning for warning in report["boot"]["warnings"]), report
+    assert report["boot_default"] == before and report["restart"]["needed"], report
+    code, refused = call(running(), "restart")
+    assert code == 3, (code, refused)
+    machine.succeed(values["mend_arming"])
+
+with subtest("goal boot stages a kernel change without activating it"):
+    unarmed = candidates["unarmed"]
+    restart()
+    assert booted() == unarmed
+    wait_for_boot_check()
+    goal = candidates["goal"]
+    code, report = call(goal, "start", "--confirm", "remote", "--goal", "boot")
+    assert code == 0 and report["result"] == "ok", (code, report)
+    assert "trial" not in report, report
+    assert running() == unarmed, "--goal boot activated the new system"
+    assert staged()["system"] == goal, staged()
+    assert boot_default() == unarmed, "--goal boot moved the default"
+    assert armed_entry(), "no one-time entry armed"
+    assert report["boot"]["staged"] == goal and report["boot"]["armed"], report
+
+with subtest(
+    "a rollback that fails while a system is staged reboots once into the old system"
+):
+    before = boot_id()
+    machine.succeed("mkdir -p /run/belay-test && touch /run/belay-test/fail-activation")
+    code, report = call(candidates["good"], "start", "--confirm", "remote")
+    assert code == 0 and report["result"] == "started", (code, report)
+    await_reboot()
+    assert boot_id() != before
+    assert booted() == unarmed, "the rollback's reboot did not start the old system"
+    wait_for_boot_check()
+    assert armed_entry() is None, "the rollback's reboot left the one-time entry armed"
+    settled = boot_id()
+    time.sleep(10)
+    assert boot_id() == settled, "rebooted more than once"
+
+with subtest(
+    "an init interface change exits 100 without activating, and goal boot stages it"
+):
+    interface = candidates["interface"]
+    before = boot_default()
+    machine.succeed(f"nix-env -p {PROFILE} --set {interface}")
+    code, output = machine.execute(
+        f"{interface}/bin/switch-to-configuration switch 2>&1"
+    )
+    assert code == 100, (code, output)
+    assert running() == unarmed, "the switch activated the new init interface"
+    assert boot_default() == before, "the switch made the untried system the default"
+    assert staged()["system"] == interface and armed_entry(), staged()
+    code, report = call(interface, "start", "--confirm", "remote")
+    assert code == 100 and report["result"] == "needs-reboot", (code, report)
+    assert running() == unarmed
+    code, report = call(interface, "start", "--confirm", "remote", "--goal", "boot")
+    assert code == 0 and report["boot"]["staged"] == interface, (code, report)
+    assert boot_default() == unarmed and armed_entry()
+    restart()
+    assert booted() == interface
+    wait_for_boot_check()
+    assert boot_default() == interface and staged() is None

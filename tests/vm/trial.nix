@@ -1,0 +1,137 @@
+# Trials on a real systemd: a healthy trial is kept, an unhealthy one is rolled back, an abandoned
+# one reverts by its timer, a hung activation by the activation timer, and a failed rollback
+# reboots. The candidate systems are specialisations of one VM.
+{ pkgs, vm }:
+let
+  inherit (pkgs) lib;
+  coreutils = "${pkgs.coreutils}/bin";
+
+  # Stands in for an app, the long-running unit the trial checks.
+  kiosk = {
+    wantedBy = [ "multi-user.target" ];
+    serviceConfig.ExecStart = "${coreutils}/sleep infinity";
+  };
+  heldBack = kiosk // {
+    restartIfChanged = false;
+  };
+
+  machine = {
+    users.users.alice.isNormalUser = true;
+
+    belay = {
+      enable = true;
+      activationTimeout = 60;
+      stableSeconds = 4;
+      checks.kiosk.unit = "kiosk-stand-in.service";
+      checks.recheck.unit = "recheck-stand-in.service";
+      hooks.beforeTrial.snapshot.script = ''
+        mkdir -p /run/belay-test
+        if [ -e /run/belay-test/fail-hook ]; then
+          echo "snapshot failed"
+          exit 1
+        fi
+        echo ran >>/run/belay-test/before-trial
+      '';
+      hooks.afterConfirm.note.script = "mkdir -p /run/belay-test; echo confirmed >>/run/belay-test/after-confirm";
+      hooks.afterRollback.note.script = "mkdir -p /run/belay-test; echo rolled-back >>/run/belay-test/after-rollback";
+    };
+
+    systemd.services.kiosk-stand-in = kiosk;
+    # A running service the switch leaves alone: a new version applies only after a reboot.
+    systemd.services.held-back = heldBack;
+    # A oneshot check, run again every round: fails as many more runs as the file says. Nothing
+    # starts it but the trial, because a unit that fails during the switch fails the activation.
+    systemd.services.recheck-stand-in = {
+      serviceConfig.Type = "oneshot";
+      script = ''
+        failures=$(cat /run/recheck-failures 2>/dev/null || echo 0)
+        if [ "$failures" -gt 0 ]; then
+          echo $((failures - 1)) >/run/recheck-failures
+          echo "not ready yet"
+          exit 1
+        fi
+        echo "ready, with a warning"
+      '';
+    };
+    # Fails when the test plants the file; the `probe` system replaces it, so a rollback from there
+    # restarts it.
+    systemd.services.rollback-probe = {
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = "${coreutils}/test ! -e /run/belay-test/fail-probe";
+      };
+    };
+    # Makes activation exit 2 when the test plants the file.
+    system.activationScripts.belayTestFail = ''
+      if [ -e /run/belay-test/fail-activation ]; then
+        echo "activation fails on purpose"
+        exit 1
+      fi
+    '';
+
+    specialisation = {
+      good.configuration.environment.etc."panel-variant".text = "good";
+      broken.configuration = {
+        environment.etc."panel-variant".text = "broken";
+        systemd.services.always-fails = {
+          wantedBy = [ "multi-user.target" ];
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = "${coreutils}/false";
+          };
+        };
+      };
+      # Its activation never finishes: the oneshot holds it until the activation timer fires.
+      slow.configuration = {
+        belay.activationTimeout = lib.mkForce 30;
+        systemd.services.slow-start = {
+          wantedBy = [ "multi-user.target" ];
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = "${coreutils}/sleep 1000";
+          };
+        };
+      };
+      # Same kernel, other parameters: applies only after a reboot.
+      kernel-params.configuration.boot.kernelParams = [ "belay-test" ];
+      held-back.configuration.systemd.services.held-back.environment.VERSION = "new";
+      # A brand-new X-RestartIfChanged=false service did not exist at boot, so it is not held back.
+      new-held-back.configuration.systemd.services.brand-new-held-back = heldBack;
+      initrd.configuration.boot.initrd.systemd.contents."/etc/belay-initrd-test".text = "test";
+      # Another kernel-modules tree without compiling a module.
+      kernel-modules.configuration.boot.extraModulePackages = [
+        (pkgs.runCommand "belay-dummy-module" { } ''
+          mkdir -p $out/lib/modules
+          echo marker > $out/lib/modules/.belay-test
+        '')
+      ];
+      warn.configuration.belay.failedUnits = lib.mkForce "warn";
+      unhealthy.configuration.belay.checks.gone.unit = "belay-test-missing.service";
+      # Restarts every 4 seconds; each start looks healthy on its own.
+      crashloop.configuration = {
+        belay.stableSeconds = lib.mkForce 10;
+        belay.checks.crashy.unit = "crashy.service";
+        systemd.services.crashy = {
+          wantedBy = [ "multi-user.target" ];
+          serviceConfig = {
+            ExecStart = "${coreutils}/sleep 3";
+            Restart = "always";
+            RestartSec = 1;
+          };
+        };
+      };
+      probe.configuration.systemd.services.rollback-probe.serviceConfig.ExecStart =
+        lib.mkForce "${coreutils}/true";
+    };
+  };
+in
+vm.mkTest {
+  name = "trial";
+  inherit machine;
+  script = [
+    ./switch-common.py
+    ./trial.py
+  ];
+}

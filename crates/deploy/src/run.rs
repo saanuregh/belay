@@ -1,0 +1,426 @@
+//! `belay deploy`, in the run order of decision 15: evaluate → `beforeRun` → reach →
+//! credentials → `beforeBuild` → build and copy everything → per wave: `beforeActivate`, the
+//! trial, the restart → `afterHost` → summary → `afterRun`.
+//!
+//! A host refused, failed or rolled back fails its wave, and later waves are skipped unless
+//! `--keep-going`. Ctrl-C tells every trial in flight to roll back, skips what has not started,
+//! and ends the run with 130.
+
+use std::sync::{Mutex, PoisonError};
+
+use crate::build;
+use crate::cli::{DeployOptions, Global};
+use crate::drive::{Driven, Trial};
+use crate::engine;
+use crate::error::{Error, Result};
+use crate::hooks::{self, HookHost, Point, RunDir, Runner};
+use crate::interrupt;
+use crate::inventory::{self, BuildOn, Selection};
+use crate::reach::{self, Reached};
+use crate::report::{self, HostOutcome, Outcome};
+use crate::restart::{self, Plan, Restarted};
+use crate::session::Session;
+use crate::settings::Settings;
+use crate::sudo::{self, Login};
+
+/// One selected host through the run.
+struct HostRun {
+    reached: Reached,
+    /// The build column: `local`, `target`, or `-` before a build.
+    build: String,
+    /// The system built for it, once built and copied.
+    new: Option<String>,
+    /// How it ended, once it did.
+    settled: Option<Driven>,
+    /// The restart column: `none`, `owed`, `done`, `failed`, or `-`.
+    restart: String,
+}
+
+impl HostRun {
+    fn name(&self) -> &str {
+        &self.reached.host.name
+    }
+
+    fn hook_host(&self) -> HookHost {
+        HookHost::new(&self.reached.host, &self.reached.target.address)
+    }
+
+    /// Settles a host on which nothing changed.
+    fn untouched(&mut self, outcome: Outcome, trial: &'static str, message: String) {
+        self.settled = Some(Driven {
+            outcome,
+            trial,
+            report: None,
+            message: Some(message),
+        });
+    }
+
+    fn failed(&self) -> bool {
+        self.settled.as_ref().is_some_and(|settled| {
+            !matches!(
+                settled.outcome,
+                Outcome::Done | Outcome::RestartOwed | Outcome::Skipped
+            )
+        })
+    }
+
+    /// The summary row and `{"type":"host"}` line.
+    fn outcome(&self) -> HostOutcome {
+        let settled = self.settled.as_ref();
+        let outcome = settled.map_or(Outcome::Skipped, |settled| settled.outcome);
+        let report = settled.and_then(|settled| settled.report.as_ref());
+        let old = report
+            .and_then(|report| Some(report.trial.as_ref()?.old.clone()))
+            .or_else(|| Some(self.reached.engine.as_ref()?.running.clone()));
+        let name = |path: &str| {
+            if Some(path) == self.new.as_deref() {
+                "new"
+            } else if Some(path) == old.as_deref() {
+                "old"
+            } else {
+                "other"
+            }
+        };
+        let kept = matches!(outcome, Outcome::Done | Outcome::RestartOwed);
+        let runs = report.map_or("old", |report| name(&report.running));
+        let boots = match report.and_then(|report| report.boot_default.as_deref()) {
+            Some(path) => name(path),
+            None if kept => "-",
+            None => "old",
+        };
+        HostOutcome {
+            host: self.name().to_string(),
+            outcome,
+            build: self.build.clone(),
+            trial: settled
+                .map_or("skipped", |settled| settled.trial)
+                .to_string(),
+            restart: self.restart.clone(),
+            runs: runs.to_string(),
+            boots: boots.to_string(),
+            new: self.new.clone(),
+            message: settled.and_then(|settled| settled.message.clone()),
+        }
+    }
+}
+
+pub fn deploy(
+    global: &Global,
+    settings: &Settings,
+    selection: &Selection,
+    options: &DeployOptions,
+) -> Result<i32> {
+    let hosts = inventory::selected(&global.source, selection)?;
+    inventory::check_protocols(&hosts)?;
+    if let Some(unknown) = options
+        .addresses
+        .keys()
+        .find(|name| !hosts.iter().any(|host| &host.name == *name))
+    {
+        return Err(Error::usage(format!(
+            "`--address` names `{unknown}`, which this run does not deploy"
+        )));
+    }
+    let ordered = inventory::in_wave_order(hosts);
+    let run_id = hooks::run_id();
+    let run_dir = RunDir::create(&run_id)?;
+    let session = Session::default();
+    let host_names: Vec<String> = ordered.iter().map(|host| host.name.clone()).collect();
+    let runner = Runner {
+        hooks: &settings.hooks,
+        session: &session,
+        run_dir: &run_dir,
+        run_id: &run_id,
+        hosts: &host_names,
+        one_at_a_time: Mutex::default(),
+    };
+    runner.run(Point::BeforeRun, None, None, None)?;
+    interrupt::check()?;
+
+    let operator = reach::operator(settings)?;
+    let reached = reach::reach_all(&ordered, &operator, options.build_on, &options.addresses)?;
+    for host in &reached {
+        session.reached(&host.host.name, host.target.clone());
+    }
+    let logins: Vec<Login> = reached.iter().map(Reached::login).collect();
+    let credentials = sudo::collect(
+        &logins,
+        settings.sudo.password_command.as_deref(),
+        !global.non_interactive,
+    )?;
+    session.set_credentials(credentials);
+    interrupt::check()?;
+
+    let mut runs: Vec<HostRun> = reached
+        .into_iter()
+        .map(|reached| HostRun {
+            reached,
+            build: "-".to_string(),
+            new: None,
+            settled: None,
+            restart: "-".to_string(),
+        })
+        .collect();
+    for host in &mut runs {
+        if interrupt::interrupted() {
+            break;
+        }
+        if let Err(error) = runner.run(Point::BeforeBuild, Some(&host.hook_host()), None, None) {
+            eprintln!("belay: {}: {error}", host.name());
+            host.untouched(Outcome::Refused, "refused", error.to_string());
+        }
+    }
+    if !interrupt::interrupted() {
+        build_all(global, &mut runs);
+    }
+    drive_waves(global, options, &session, &runner, &mut runs);
+
+    let outcomes: Vec<HostOutcome> = runs.iter().map(HostRun::outcome).collect();
+    let code = report::exit_code(&outcomes, interrupt::interrupted());
+    if global.json {
+        println!("{}", report::summary_json(&outcomes, code));
+    } else {
+        print!("{}", report::render_summary(&outcomes));
+    }
+    let summary = serde_json::json!({"hosts": outcomes, "exit": code});
+    // A failing afterRun hook only warns.
+    let _ = runner.run(Point::AfterRun, None, None, Some(summary));
+    Ok(code)
+}
+
+/// Evaluates, builds and copies every host still in the run; returns when all copies are done.
+fn build_all(global: &Global, runs: &mut [HostRun]) {
+    let building: Vec<Reached> = runs
+        .iter()
+        .filter(|host| host.settled.is_none())
+        .map(|host| host.reached.clone())
+        .collect();
+    if building.is_empty() {
+        return;
+    }
+    let names: Vec<String> = building.iter().map(|host| host.host.name.clone()).collect();
+    let mut results = match build::evaluate(&global.source, &names) {
+        Ok(toplevels) => build::build_and_copy(&building, &toplevels),
+        Err(error) => names
+            .iter()
+            .map(|name| (name.clone(), Err(Error::failed(error.to_string()))))
+            .collect(),
+    };
+    for host in runs.iter_mut().filter(|host| host.settled.is_none()) {
+        match results.remove(host.name()) {
+            Some(Ok(built)) => {
+                host.build = report::word(&BuildOn::from(built.side));
+                host.new = Some(built.toplevel);
+            }
+            Some(Err(error)) => {
+                eprintln!("belay: {}: {error}", host.name());
+                host.build = report::word(&BuildOn::from(host.reached.build.side));
+                host.untouched(Outcome::BuildFailed, "build-failed", error.to_string());
+            }
+            None => host.untouched(
+                Outcome::BuildFailed,
+                "build-failed",
+                "it was neither built nor failed".to_string(),
+            ),
+        }
+    }
+}
+
+/// Drives each wave in turn, then its restarts, then each host's `afterHost` hooks.
+fn drive_waves(
+    global: &Global,
+    options: &DeployOptions,
+    session: &Session,
+    runner: &Runner,
+    runs: &mut [HostRun],
+) {
+    let mut earlier_failed = false;
+    let mut start = 0;
+    while start < runs.len() {
+        let wave = runs[start].reached.host.deploy.wave;
+        let end = start
+            + runs[start..]
+                .iter()
+                .take_while(|host| host.reached.host.deploy.wave == wave)
+                .count();
+        let hosts = &mut runs[start..end];
+        start = end;
+        if interrupt::interrupted() || (earlier_failed && !options.keep_going) {
+            let why = if interrupt::interrupted() {
+                "the run was interrupted"
+            } else {
+                "an earlier wave failed"
+            };
+            for host in hosts.iter_mut().filter(|host| host.settled.is_none()) {
+                host.untouched(Outcome::Skipped, "skipped", why.to_string());
+            }
+        } else {
+            drive_wave(options, session, runner, hosts);
+            for host in hosts.iter_mut() {
+                restart_host(global, options, session, host);
+            }
+        }
+        for host in hosts.iter_mut() {
+            let outcome = host.outcome();
+            if global.json {
+                println!("{}", report::host_json(&outcome));
+            } else {
+                println!("{}", report::render_outcome(&outcome));
+            }
+            let value = serde_json::to_value(&outcome).ok();
+            // A failing afterHost hook only warns.
+            let _ = runner.run(
+                Point::AfterHost,
+                Some(&host.hook_host()),
+                host.new.as_deref(),
+                value,
+            );
+            session.finish(host.name());
+        }
+        earlier_failed |= hosts.iter().any(HostRun::failed);
+    }
+}
+
+/// Runs `beforeActivate` and the trial of each built host of one wave, up to `--parallel` at a
+/// time.
+fn drive_wave(options: &DeployOptions, session: &Session, runner: &Runner, hosts: &mut [HostRun]) {
+    let ready: Vec<&mut HostRun> = hosts
+        .iter_mut()
+        .filter(|host| host.settled.is_none())
+        .collect();
+    let workers = usize::try_from(options.parallel)
+        .unwrap_or(1)
+        .clamp(1, ready.len().max(1));
+    let queue = Mutex::new(ready.into_iter());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+                    let Some(host) = next else { break };
+                    activate(options, session, runner, host);
+                }
+            });
+        }
+    });
+}
+
+fn activate(options: &DeployOptions, session: &Session, runner: &Runner, host: &mut HostRun) {
+    if interrupt::interrupted() {
+        host.untouched(
+            Outcome::Skipped,
+            "skipped",
+            "the run was interrupted".into(),
+        );
+        return;
+    }
+    let Some(new) = host.new.clone() else {
+        host.untouched(
+            Outcome::BuildFailed,
+            "build-failed",
+            "no system was built".into(),
+        );
+        return;
+    };
+    if let Err(error) = runner.run(
+        Point::BeforeActivate,
+        Some(&host.hook_host()),
+        Some(&new),
+        None,
+    ) {
+        eprintln!("belay: {}: {error}", host.name());
+        host.untouched(Outcome::Refused, "refused", error.to_string());
+        return;
+    }
+    let trial = Trial {
+        session,
+        host: &host.reached.host,
+        address: &host.reached.target.address,
+        new: &new,
+    };
+    host.settled = Some(trial.drive(options.goal));
+}
+
+/// Handles the restart a kept host owes, after its wave settled.
+fn restart_host(global: &Global, options: &DeployOptions, session: &Session, host: &mut HostRun) {
+    let Some(settled) = host.settled.as_mut() else {
+        return;
+    };
+    let Some(report) = settled.report.clone() else {
+        return;
+    };
+    if settled.outcome != Outcome::Done {
+        return;
+    }
+    let config = &host.reached.host;
+    let when = options.restart.unwrap_or(config.deploy.restart.when);
+    let decision = match restart::plan(when, &report) {
+        Plan::NotNeeded => None,
+        Plan::Owed(why) => Some(Err(why)),
+        Plan::Ask if global.non_interactive || interrupt::interrupted() => {
+            Some(Err("not asked with --non-interactive".to_string()))
+        }
+        Plan::Ask if restart::ask(config, &report) => Some(Ok(())),
+        Plan::Ask => Some(Err("not restarted now".to_string())),
+        Plan::Restart => Some(Ok(())),
+    };
+    let owed = |settled: &mut Driven, why: &str| {
+        let reasons = report
+            .restart
+            .as_ref()
+            .map(restart::reasons)
+            .unwrap_or_default();
+        settled.outcome = Outcome::RestartOwed;
+        add_message(
+            settled,
+            &format!(
+                "restart owed ({reasons}): {why}; restart with `belay restart {}`",
+                config.name
+            ),
+        );
+    };
+    host.restart = match decision {
+        None => "none".to_string(),
+        Some(Err(why)) => {
+            owed(settled, &why);
+            "owed".to_string()
+        }
+        Some(Ok(())) => {
+            let system = host.new.as_deref().unwrap_or(engine::CURRENT);
+            match restart::restart(session, config, system, &report) {
+                Restarted::Done(after) => {
+                    settled.report = Some(after);
+                    "done".to_string()
+                }
+                Restarted::Refused(why) => {
+                    owed(settled, &why);
+                    "owed".to_string()
+                }
+                Restarted::NeedsHuman(after, why) => {
+                    settled.outcome = Outcome::NeedsHuman;
+                    settled.report = after.or_else(|| Some(report.clone()));
+                    add_message(
+                        settled,
+                        &format!("{why}; see `belay status {}`", config.name),
+                    );
+                    "failed".to_string()
+                }
+                Restarted::Interrupted(why) => {
+                    settled.outcome = Outcome::Interrupted;
+                    add_message(
+                        settled,
+                        &format!("{why}; see `belay status {}`", config.name),
+                    );
+                    "interrupted".to_string()
+                }
+            }
+        }
+    };
+}
+
+fn add_message(settled: &mut Driven, text: &str) {
+    settled.message = Some(match settled.message.take() {
+        Some(message) => format!("{message}; {text}"),
+        None => text.to_string(),
+    });
+}

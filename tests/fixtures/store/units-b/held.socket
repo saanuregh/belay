@@ -1,0 +1,5 @@
+[Unit]
+RefuseManualStop=true
+
+[Socket]
+ListenStream=/b/held

@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Stub outside-in check: `check NAME HOST ADDRESS`. Records its argv; fails while HOST is listed
+in STUB_CHECK_FAIL (comma-separated)."""
+
+import json
+import os
+import sys
+
+with open(os.environ["STUB_LOG"], "a") as log:
+    log.write(json.dumps({"program": "check", "argv": sys.argv[1:]}) + "\n")
+host = sys.argv[2]
+if host in os.environ.get("STUB_CHECK_FAIL", "").split(","):
+    print(f"{host} does not answer from outside", file=sys.stderr)
+    sys.exit(1)
+print(f"{host} answers")

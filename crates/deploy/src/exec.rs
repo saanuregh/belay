@@ -1,0 +1,260 @@
+//! `belay exec`: runs a command on hosts, as root with `--sudo`.
+//!
+//! Inside a hook, `BELAY_SESSION` names a socket inherited from the running deploy, and the
+//! command goes through it: the deploy runs it with the address and password it holds, so a hook
+//! gets root on a host without ever seeing a password. One request is one JSON line,
+//! `{"exec":{"host","sudo","argv"}}`; the answer is frames, each a JSON header line
+//! (`{"stdout":N}` or `{"stderr":N}` followed by N raw bytes), ending with `{"exit":N}` or
+//! `{"error":"…","exit":N}`. Requests on one session are served one at a time, and an answer
+//! names no request, so each client holds a lock on a file in `BELAY_RUN_DIR` from its request
+//! to its answer: commands a hook runs at once each read their own answer.
+
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::{FromRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::sync::{Mutex, PoisonError};
+
+use belay_protocol::exit;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::cli::Global;
+use crate::error::{Error, Result};
+use crate::hooks;
+use crate::interrupt;
+use crate::inventory::{self, Selection, Selector};
+use crate::reach;
+use crate::session::Session;
+use crate::settings::Settings;
+use crate::ssh::{Stream, UNREACHABLE};
+use crate::sudo::{self, Login};
+
+/// The environment variable that names a hook's end of the session.
+pub const ENV: &str = "BELAY_SESSION";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Request {
+    exec: ExecRequest,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ExecRequest {
+    host: String,
+    sudo: bool,
+    argv: Vec<String>,
+}
+
+/// `belay exec`: through the session inside a hook, else directly.
+pub fn exec(
+    global: &Global,
+    settings: &Settings,
+    selection: &Selection,
+    sudo: bool,
+    argv: &[String],
+) -> Result<i32> {
+    match std::env::var(ENV) {
+        Ok(fd) => through_session(&fd, selection, sudo, argv),
+        Err(_) => direct(global, settings, selection, sudo, argv),
+    }
+}
+
+/// Reaches the selected hosts, settles root on them when asked, and runs the command on each in
+/// wave order. Returns the first non-zero exit status.
+fn direct(
+    global: &Global,
+    settings: &Settings,
+    selection: &Selection,
+    sudo: bool,
+    argv: &[String],
+) -> Result<i32> {
+    let hosts = inventory::in_wave_order(inventory::selected(&global.source, selection)?);
+    let mut contacts = Vec::new();
+    for host in &hosts {
+        let (target, probe) = reach::contact(host, &host.deploy.addresses[0])?;
+        contacts.push((target, probe.uid == 0));
+    }
+    let session = Session::default();
+    for (host, (target, _)) in hosts.iter().zip(&contacts) {
+        session.reached(&host.name, target.clone());
+    }
+    if sudo {
+        let logins: Vec<Login> = hosts
+            .iter()
+            .zip(&contacts)
+            .map(|(host, (target, root))| Login {
+                name: &host.name,
+                target,
+                root: *root,
+            })
+            .collect();
+        let credentials = sudo::collect(
+            &logins,
+            settings.sudo.password_command.as_deref(),
+            !global.non_interactive,
+        )?;
+        session.set_credentials(credentials);
+    }
+    let sink = |stream: Stream, bytes: &[u8]| write_out(stream, bytes);
+    let mut first = exit::OK;
+    for host in &hosts {
+        interrupt::check()?;
+        let code = session.stream(&host.name, argv, sudo, &sink)?;
+        let code = code.unwrap_or(UNREACHABLE);
+        if first == exit::OK {
+            first = code;
+        }
+    }
+    Ok(first)
+}
+
+fn write_out(stream: Stream, bytes: &[u8]) {
+    // Output that cannot be written (a closed pipe) is the reader's business.
+    let _ = match stream {
+        Stream::Stdout => std::io::stdout().lock().write_all(bytes),
+        Stream::Stderr => std::io::stderr().lock().write_all(bytes),
+    };
+}
+
+/// Sends one request per named host through the session. Returns the first non-zero status.
+fn through_session(fd: &str, selection: &Selection, sudo: bool, argv: &[String]) -> Result<i32> {
+    let hosts = selection
+        .selectors
+        .iter()
+        .map(|selector| match selector {
+            Selector::Name(name) => Ok(name.clone()),
+            _ => Err(Error::usage(
+                "inside a hook, `belay exec` takes host names, not globs, tags or --all",
+            )),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if hosts.is_empty() {
+        return Err(Error::usage("`belay exec` needs a host name"));
+    }
+    let fd: RawFd = fd
+        .parse()
+        .map_err(|_| Error::usage(format!("{ENV}={fd} is not a file descriptor")))?;
+    // SAFETY: the hook runner left this descriptor open for this process, which owns it now.
+    let socket = unsafe { UnixStream::from_raw_fd(fd) };
+    let mut first = exit::OK;
+    for host in hosts {
+        let request = Request {
+            exec: ExecRequest {
+                host,
+                sudo,
+                argv: argv.to_vec(),
+            },
+        };
+        let turn = session_turn()?;
+        let code = ask(&socket, &request).map_err(|source| {
+            Error::failed(format!("the belay session in {ENV} failed")).with_source(source)
+        })?;
+        drop(turn);
+        if first == exit::OK {
+            first = code;
+        }
+    }
+    Ok(first)
+}
+
+/// Waits for this client's turn on the session: an exclusive lock on `session.lock` in the
+/// run's directory, released when the file is dropped. Without `BELAY_RUN_DIR`, no lock.
+fn session_turn() -> Result<Option<File>> {
+    let Some(dir) = std::env::var_os(hooks::RUN_DIR_ENV) else {
+        return Ok(None);
+    };
+    let path = std::path::Path::new(&dir).join("session.lock");
+    let failed =
+        |source| Error::failed(format!("cannot lock {}", path.display())).with_source(source);
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(failed)?;
+    file.lock().map_err(failed)?;
+    Ok(Some(file))
+}
+
+fn ask(socket: &UnixStream, request: &Request) -> std::io::Result<i32> {
+    let mut line = serde_json::to_string(request).map_err(std::io::Error::other)?;
+    line.push('\n');
+    (&*socket).write_all(line.as_bytes())?;
+    let mut reader = BufReader::new(socket);
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header)? == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the deploy closed the session",
+            ));
+        }
+        let frame: serde_json::Value =
+            serde_json::from_str(&header).map_err(std::io::Error::other)?;
+        for stream in [Stream::Stdout, Stream::Stderr] {
+            let key = if stream == Stream::Stdout {
+                "stdout"
+            } else {
+                "stderr"
+            };
+            if let Some(length) = frame.get(key).and_then(serde_json::Value::as_u64) {
+                let mut bytes = vec![0; usize::try_from(length).map_err(std::io::Error::other)?];
+                reader.read_exact(&mut bytes)?;
+                write_out(stream, &bytes);
+            }
+        }
+        if let Some(error) = frame.get("error").and_then(serde_json::Value::as_str) {
+            eprintln!("belay exec: {error}");
+        }
+        if let Some(code) = frame.get("exit").and_then(serde_json::Value::as_i64) {
+            return Ok(i32::try_from(code).unwrap_or(exit::FAILED));
+        }
+    }
+}
+
+/// Serves `belay exec` requests on one hook's end of the session until every copy of the other
+/// end is closed or `socket` is shut down.
+pub fn serve(session: &Session, socket: UnixStream) {
+    let writer = match socket.try_clone() {
+        Ok(writer) => Mutex::new(writer),
+        Err(error) => {
+            eprintln!("belay: cannot serve the hooks' session: {error}");
+            return;
+        }
+    };
+    let send = |header: serde_json::Value, bytes: &[u8]| {
+        let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut line = header.to_string();
+        line.push('\n');
+        // A hook that went away cannot be told anything.
+        let _ = writer
+            .write_all(line.as_bytes())
+            .and_then(|()| writer.write_all(bytes));
+    };
+    let mut reader = BufReader::new(socket);
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let request = match serde_json::from_str::<Request>(&line) {
+            Ok(request) => request.exec,
+            Err(error) => {
+                let message = format!("cannot read the request: {error}");
+                send(json!({"error": message, "exit": exit::USAGE}), b"");
+                continue;
+            }
+        };
+        let sink = |stream: Stream, bytes: &[u8]| {
+            let key = match stream {
+                Stream::Stdout => "stdout",
+                Stream::Stderr => "stderr",
+            };
+            send(json!({ key: bytes.len() }), bytes);
+        };
+        match session.stream(&request.host, &request.argv, request.sudo, &sink) {
+            Ok(code) => send(json!({"exit": code.unwrap_or(UNREACHABLE)}), b""),
+            Err(error) => send(json!({"error": error.to_string(), "exit": error.exit}), b""),
+        }
+    }
+}

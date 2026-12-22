@@ -1,0 +1,13 @@
+[package]
+name = "belay"
+description = "Safety-first deploys for NixOS hosts you can't afford to lose"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+belay-protocol.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true

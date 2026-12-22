@@ -1,0 +1,267 @@
+//! `belay status`, `confirm`, `rollback` and `restart`: one engine command per host, for hosts
+//! outside a deploy, such as a trial whose deployer went away or a restart left owed.
+
+use belay_protocol::{Phase, Report, exit};
+
+use crate::cli::Global;
+use crate::drive::{Trial, runs_and_boots};
+use crate::engine;
+use crate::error::{Error, Result};
+use crate::interrupt;
+use crate::inventory::{self, Host, Selection, Selector};
+use crate::reach;
+use crate::report::{self, Outcome, word};
+use crate::restart::{self, Restarted};
+use crate::session::Session;
+use crate::settings::Settings;
+use crate::ssh::{Connection, Target};
+use crate::sudo::{self, Login};
+
+/// The selected hosts in wave order.
+fn selected(global: &Global, selection: &Selection) -> Result<Vec<Host>> {
+    Ok(inventory::in_wave_order(inventory::selected(
+        &global.source,
+        selection,
+    )?))
+}
+
+fn one(global: &Global, name: &str) -> Result<Host> {
+    let selection = Selection {
+        selectors: vec![Selector::Name(name.to_string())],
+        all: false,
+    };
+    Ok(selected(global, &selection)?.remove(0))
+}
+
+/// A host reached over a fresh connection, with its engine's report and root on it.
+struct Reached {
+    session: Session,
+    report: Report,
+}
+
+/// Reaches `host` at `address` and requires its engine.
+fn contact(host: &Host, address: &str) -> Result<(Target, u32, Report)> {
+    let (target, probe) = reach::contact(host, address)?;
+    let Some((_, report)) = probe.engine else {
+        return Err(Error::refused(format!(
+            "{} is not on belay yet: its running system has no engine",
+            host.name
+        )));
+    };
+    Ok((target, probe.uid, report))
+}
+
+/// Settles root on a contacted host.
+fn with_root(
+    global: &Global,
+    settings: &Settings,
+    host: &Host,
+    (target, uid, report): (Target, u32, Report),
+) -> Result<Reached> {
+    let session = Session::default();
+    let login = Login {
+        name: &host.name,
+        target: &target,
+        root: uid == 0,
+    };
+    let credentials = sudo::collect(
+        &[login],
+        settings.sudo.password_command.as_deref(),
+        !global.non_interactive,
+    )?;
+    session.reached(&host.name, target);
+    session.set_credentials(credentials);
+    Ok(Reached { session, report })
+}
+
+/// The engine that owns the host's newest trial, or the running system's.
+fn owner(report: &Report) -> &str {
+    report
+        .trial
+        .as_ref()
+        .map_or(engine::CURRENT, |trial| trial.new.as_str())
+}
+
+/// `belay status`: what each host runs and boots, its trial, owed restart and boot check. Needs
+/// no sudo. Exit 1 when a host could not be read.
+pub fn status(global: &Global, selection: &Selection) -> Result<i32> {
+    let mut code = exit::OK;
+    for host in selected(global, selection)? {
+        interrupt::check()?;
+        let address = &host.deploy.addresses[0];
+        let report = reach::contact(&host, address)
+            .map(|(_, probe)| probe.engine.map(|(_, report)| report))
+            .map_err(|error| {
+                eprintln!("belay: {error}");
+                code = exit::FAILED;
+                error.to_string()
+            });
+        match (&report, global.json) {
+            (report, true) => {
+                let report = report.as_ref().map(Option::as_ref).map_err(String::clone);
+                println!("{}", report::status_json(&host.name, address, report));
+            }
+            (Ok(report), false) => {
+                println!("{}", report::render_status(&host.name, report.as_ref()))
+            }
+            (Err(_), false) => {}
+        }
+    }
+    Ok(code)
+}
+
+/// `belay confirm HOST`: confirms the trial that awaits its confirm, after the same fresh login
+/// and outside-in checks a deploy runs. A failing check refuses (exit 3); the timer still
+/// decides.
+pub fn confirm(
+    global: &Global,
+    settings: &Settings,
+    name: &str,
+    address: Option<&str>,
+) -> Result<i32> {
+    let host = one(global, name)?;
+    let address = address.unwrap_or(&host.deploy.addresses[0]);
+    let contacted = contact(&host, address)?;
+    let trial = contacted
+        .2
+        .trial
+        .as_ref()
+        .filter(|trial| !matches!(trial.phase, Phase::Confirmed | Phase::RolledBack));
+    let Some(trial) = trial else {
+        return Err(Error::refused(format!("{name} has no trial to confirm")));
+    };
+    if trial.phase != Phase::AwaitingConfirm {
+        return Err(Error::refused(format!(
+            "trial {} on {name} is {}, not awaiting its confirm; try again once it is",
+            trial.id,
+            word(&trial.phase)
+        )));
+    }
+    let (id, new) = (trial.id.clone(), trial.new.clone());
+    let reached = with_root(global, settings, &host, contacted)?;
+    let driver = Trial {
+        session: &reached.session,
+        host: &host,
+        address,
+        new: &new,
+    };
+    let driven = driver
+        .try_confirm(&id)
+        .map_err(|why| Error::refused(format!("{name}: not confirmed: {why}")))?;
+    let where_ = driven
+        .report
+        .as_ref()
+        .map(runs_and_boots)
+        .unwrap_or_default();
+    let message = driven
+        .message
+        .as_deref()
+        .map_or_else(String::new, |message| format!("; {message}"));
+    println!("{name}: {}: {where_}{message}", driven.trial);
+    Ok(match driven.outcome {
+        Outcome::Done => exit::OK,
+        Outcome::RolledBack => exit::FAILED,
+        Outcome::Refused => exit::REFUSED,
+        _ => exit::NEEDS_HUMAN,
+    })
+}
+
+/// `belay rollback HOST`: rolls back the host's trial unless it is decided. Exit 0 once the
+/// host is cleanly back.
+pub fn rollback(global: &Global, settings: &Settings, name: &str) -> Result<i32> {
+    let host = one(global, name)?;
+    let reached = with_root(
+        global,
+        settings,
+        &host,
+        contact(&host, &host.deploy.addresses[0])?,
+    )?;
+    let answer = engine::call(
+        &reached.session,
+        name,
+        Connection::Fresh,
+        owner(&reached.report),
+        &["rollback"],
+        true,
+    )?;
+    let Some(report) = answer.report.as_ref() else {
+        return Err(Error::new(
+            exit::NEEDS_HUMAN,
+            format!(
+                "{name}: the rollback gave no report ({}); see `belay status {name}`",
+                answer.why()
+            ),
+        ));
+    };
+    let clean = report
+        .trial
+        .as_ref()
+        .and_then(|trial| trial.rollback.as_ref())
+        .is_some_and(|rollback| rollback.clean);
+    match answer.code() {
+        Some(exit::FAILED) if clean => {
+            println!("{name}: rolled back: {}", runs_and_boots(report));
+            Ok(exit::OK)
+        }
+        Some(exit::REFUSED) => Err(Error::refused(format!(
+            "{name}: the engine refused the rollback ({})",
+            answer.why()
+        ))),
+        _ => {
+            println!(
+                "{name}: the rollback did not finish cleanly: {}; see `belay status {name}`",
+                runs_and_boots(report)
+            );
+            Ok(exit::NEEDS_HUMAN)
+        }
+    }
+}
+
+/// `belay restart`: restarts each selected host that owes a restart, one at a time, and waits
+/// for its new boot and boot check. An unprotected restart is announced, not refused: the
+/// operator asked for it.
+pub fn restart(global: &Global, settings: &Settings, selection: &Selection) -> Result<i32> {
+    let mut codes = Vec::new();
+    for host in selected(global, selection)? {
+        interrupt::check()?;
+        let name = &host.name;
+        let reached = with_root(
+            global,
+            settings,
+            &host,
+            contact(&host, &host.deploy.addresses[0])?,
+        )?;
+        let Some(owed) = engine::restart_owed(&reached.report) else {
+            println!("{name}: no restart owed");
+            continue;
+        };
+        eprintln!("belay: {name}: owes a restart: {}", restart::reasons(owed));
+        if let Some(why) = restart::unprotected(reached.report.boot.as_ref()) {
+            eprintln!("belay: {name}: warning: {why}");
+        }
+        let code = match restart::restart(&reached.session, &host, engine::CURRENT, &reached.report)
+        {
+            Restarted::Done(report) => {
+                println!("{name}: restart done: {}", runs_and_boots(&report));
+                exit::OK
+            }
+            Restarted::Refused(why) => {
+                println!("{name}: {why}; the restart is still owed");
+                exit::REFUSED
+            }
+            Restarted::NeedsHuman(_, why) => {
+                println!("{name}: {why}; see `belay status {name}`");
+                exit::NEEDS_HUMAN
+            }
+            Restarted::Interrupted(why) => {
+                println!("{name}: {why}; see `belay status {name}`");
+                exit::INTERRUPTED
+            }
+        };
+        codes.push(code);
+    }
+    Ok([exit::INTERRUPTED, exit::NEEDS_HUMAN, exit::REFUSED]
+        .into_iter()
+        .find(|code| codes.contains(code))
+        .unwrap_or(exit::OK))
+}

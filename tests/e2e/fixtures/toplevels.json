@@ -1,0 +1,18 @@
+{
+  "canary": {
+    "drv": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-canary.drv",
+    "out": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-canary"
+  },
+  "web-1": {
+    "drv": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nixos-system-web-1.drv",
+    "out": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nixos-system-web-1"
+  },
+  "web-2": {
+    "drv": "/nix/store/cccccccccccccccccccccccccccccccc-nixos-system-web-2.drv",
+    "out": "/nix/store/cccccccccccccccccccccccccccccccc-nixos-system-web-2"
+  },
+  "gw": {
+    "drv": "/nix/store/dddddddddddddddddddddddddddddddd-nixos-system-gw.drv",
+    "out": "/nix/store/dddddddddddddddddddddddddddddddd-nixos-system-gw"
+  }
+}

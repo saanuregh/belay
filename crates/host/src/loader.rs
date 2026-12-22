@@ -1,0 +1,421 @@
+//! Running the boot loaders: the facts protection is resolved from, keeping a confirmed system
+//! (committing it as the boot default, or staging it with a one-time entry armed), clearing
+//! one-time entries, reading the loader's configuration back, and loading a kexec image.
+
+use std::fs;
+use std::path::Path;
+
+use belay_host::Error;
+use belay_host::boot::{
+    self, FAILED_FILE, FailedBoot, LoaderFacts, LoaderKind, PLAN_FILE, Plan, Resolved, STAGED_FILE,
+    Staged, files,
+};
+use belay_host::config::{BelayConfig, BootLoader};
+use belay_host::restart::restart_reasons;
+use belay_protocol::{BootReport, Protection};
+
+mod adapters;
+
+pub use adapters::{armed, clear, default_system, load_kexec, prove_default, rearm};
+
+use adapters::{arm, counted_entry, entry_for};
+
+use crate::systemd;
+use crate::trial::{PROFILE, profile_points_at, profile_system, realpath, switch_command};
+
+const BOOTED: &str = "/run/booted-system";
+const EFI_VARS: &str = "/sys/firmware/efi/efivars";
+const GRUB_CFG: &str = "/boot/grub/grub.cfg";
+
+pub fn booted() -> String {
+    realpath(BOOTED).unwrap_or_default()
+}
+
+/// How a restart into `new` would be protected, and whether it changes what boots.
+pub struct BootPlan {
+    pub wanted: Protection,
+    pub resolved: Resolved,
+    pub loader: BootLoader,
+    pub boot_change: bool,
+}
+
+impl BootPlan {
+    pub fn report(&self) -> BootReport {
+        BootReport {
+            protection: self.resolved.protection,
+            resolved_from: (self.wanted != self.resolved.protection).then_some(self.wanted),
+            staged: None,
+            armed: false,
+            proof: Vec::new(),
+            warnings: self.resolved.warnings.clone(),
+        }
+    }
+}
+
+pub fn plan(new: &str) -> Result<BootPlan, Error> {
+    let config = BelayConfig::read(Path::new(new))?;
+    let facts = facts(new, &config.boot_loader);
+    let booted = booted();
+    let reasons = restart_reasons(Path::new(&booted), Path::new(new), &systemd::liveness)?;
+    Ok(BootPlan {
+        wanted: config.boot_protection,
+        resolved: boot::resolve_protection(config.boot_protection, &facts),
+        loader: config.boot_loader,
+        boot_change: boot::boot_inputs_changed(&reasons),
+    })
+}
+
+/// The facts about this host and the loader `new` installs.
+fn facts(new: &str, loader: &BootLoader) -> LoaderFacts {
+    let new = Path::new(new);
+    let read = |path: &Path| fs::read_to_string(path).unwrap_or_default();
+    let params = read(&new.join("kernel-params"));
+    let watchdog = read(&new.join("etc/systemd/system.conf"))
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("RuntimeWatchdogSec="))
+        .any(|value| !matches!(value.trim(), "" | "0" | "off" | "infinity"));
+    let lockdown = read(Path::new("/sys/kernel/security/lockdown"));
+    LoaderFacts {
+        loader: loader.kind,
+        counting_enabled: loader.counting,
+        efi_vars_writable: loader.efi_variables && Path::new(EFI_VARS).is_dir(),
+        grub_plain_partition: loader.kind == LoaderKind::Grub && grub_plain_partition(),
+        grub_users_set: read(Path::new(GRUB_CFG)).contains("set superusers="),
+        kexec_supported: Path::new("/sys/kernel/kexec_loaded").exists()
+            && (lockdown.is_empty() || lockdown.contains("[none]")),
+        initrd_secrets: new.join("append-initrd-secrets").exists(),
+        watchdog_or_panic: watchdog || params.split_whitespace().any(|p| p.starts_with("panic=")),
+        booted_engine: Path::new(BOOTED).join("belay.json").exists(),
+    }
+}
+
+/// GRUB writes its environment block by sector, so it needs `/boot` on a plain partition with a
+/// file system it can write: no device mapper or RAID below it, not a checksumming one.
+fn grub_plain_partition() -> bool {
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let Some(mount) = files::mount_of(&mountinfo, "/boot/grub") else {
+        return false;
+    };
+    if !matches!(mount.fstype.as_str(), "ext2" | "ext3" | "ext4" | "vfat") {
+        return false;
+    }
+    let Ok(device) = fs::canonicalize(&mount.source) else {
+        return false;
+    };
+    let Some(name) = device.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let sys = Path::new("/sys/class/block").join(name);
+    let stacked = fs::read_dir(sys.join("slaves")).is_ok_and(|mut d| d.next().is_some());
+    !name.starts_with("md") && !sys.join("dm").exists() && !stacked
+}
+
+/// The staged record: a system waiting for the boot that tries it.
+pub fn staged() -> Option<Staged> {
+    boot::read_record(STAGED_FILE).ok().flatten()
+}
+
+/// The system the boot loader starts by default: the old one while a system is staged or after a
+/// staged system failed its boot check; else what the running system's loader's files say, when
+/// they tell; else the one the system profile holds. A tool may point the profile at a system
+/// before it switches to it, so the loader's own files come first.
+pub fn boot_default() -> Option<String> {
+    if let Some(staged) = staged() {
+        return Some(staged.default);
+    }
+    let profile = profile_system();
+    if let Ok(Some(failed)) = boot::read_record::<FailedBoot>(FAILED_FILE)
+        && profile.as_deref() == Some(failed.target.as_str())
+    {
+        return Some(failed.previous);
+    }
+    let kind = BelayConfig::read(Path::new("/run/current-system"))
+        .map_or(LoaderKind::Other, |config| config.boot_loader.kind);
+    match default_system(kind) {
+        Ok(Some(default)) => Some(default),
+        _ => profile,
+    }
+}
+
+/// Whether the next boot starts `new`, whose system profile target is `target`: it is staged, or,
+/// with nothing staged, `target` is the boot default.
+pub fn boots_next(new: &str, target: &str) -> bool {
+    match staged() {
+        Some(staged) => staged.system == new,
+        None => boot_default().as_deref() == Some(target),
+    }
+}
+
+/// Whether a kept system ran here and passed its checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activated {
+    /// A confirmed trial: staged only when its boot inputs changed.
+    Yes,
+    /// Kept for the next boot only (`--goal boot`, the shim's `boot`, a changed init interface):
+    /// staged whenever the protection defers, so the next boot tries it once.
+    No,
+}
+
+/// What keeping a system did to the boot loader.
+pub struct Kept {
+    pub boot: BootReport,
+    /// Warnings for the confirm record.
+    pub message: Option<String>,
+}
+
+/// Keeps a system for the next boot. A confirmed system ([`Activated::Yes`]) without a boot input
+/// change, or any system without a deferring protection, becomes the boot default now
+/// (`counting` arms its tries this way). Otherwise it is staged: `kexec` touches nothing; a
+/// one-time entry points the profile at it, installs the booted system's loader so the default
+/// stays old, and arms the entry. When arming fails, it stays staged without the entry: the
+/// default stays old and a restart into it is not protected. The loader is read back afterwards;
+/// a mismatch is an error.
+pub fn keep(
+    new: &str,
+    target: &str,
+    environment: &[(String, String)],
+    activated: Activated,
+) -> Result<Kept, Error> {
+    let plan = plan(new)?;
+    let mut report = plan.report();
+    let booted = booted();
+    let kind = plan.loader.kind;
+    let changes_boot = plan.boot_change || activated == Activated::No;
+    if changes_boot && plan.resolved.defers {
+        let staged = |default: String, armed| Staged {
+            system: new.to_string(),
+            target: target.to_string(),
+            default,
+            previous: booted.clone(),
+            protection: plan.resolved.protection,
+            loader: kind,
+            armed,
+            staged_at: systemd::unix_seconds(),
+        };
+        report.staged = Some(new.to_string());
+        boot::remove_record(FAILED_FILE)?;
+        let record = if plan.resolved.protection == Protection::Kexec {
+            staged(boot_default().unwrap_or_else(|| booted.clone()), false)
+        } else {
+            match stage(new, target, &booted, kind, environment) {
+                Ok(proof) => {
+                    report.armed = true;
+                    report.proof = proof;
+                    staged(booted.clone(), true)
+                }
+                Err(why) => {
+                    if let Err(error) = clear(kind) {
+                        eprintln!("belay-host: {error}");
+                    }
+                    let default = default_system(kind)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| booted.clone());
+                    report.warnings.push(format!(
+                        "could not arm the one-time boot entry ({why}); {new} is staged without \
+                         it, so the boot default stays {default} and a restart into {new} is not \
+                         protected"
+                    ));
+                    staged(default, false)
+                }
+            }
+        };
+        boot::write_record(STAGED_FILE, &record)?;
+        return finish(new, report, true);
+    }
+    report.proof = commit(new, target, kind, environment)?;
+    if plan.boot_change && report.protection == Protection::Counting {
+        let name = counted_entry(new)?;
+        report.armed = name.is_some();
+        report.staged = Some(new.to_string());
+        if let Some(name) = name {
+            report
+                .proof
+                .push(format!("boot entry {name} counts its tries"));
+        }
+        boot::write_record(
+            STAGED_FILE,
+            &Staged {
+                system: new.to_string(),
+                target: target.to_string(),
+                default: new.to_string(),
+                previous: booted,
+                protection: Protection::Counting,
+                loader: kind,
+                armed: report.armed,
+                staged_at: systemd::unix_seconds(),
+            },
+        )?;
+    }
+    finish(new, report, changes_boot)
+}
+
+fn finish(new: &str, boot: BootReport, boot_change: bool) -> Result<Kept, Error> {
+    // The profile link and the loader's files must survive a power cut as the records do.
+    // SAFETY: sync has no preconditions.
+    unsafe { libc::sync() };
+    boot::write_record(
+        PLAN_FILE,
+        &Plan {
+            system: new.to_string(),
+            boot: boot.clone(),
+        },
+    )?;
+    let message = (boot_change && !boot.warnings.is_empty()).then(|| boot.warnings.join("; "));
+    Ok(Kept { boot, message })
+}
+
+/// The shim's `boot`: keeps a changed system for the next boot ([`keep`], staged when the
+/// protection defers) and returns the caller's exit status; `None` leaves a system that runs and
+/// boots next already to the real program.
+pub fn shim_boot(toplevel: &Path) -> Result<Option<i32>, Error> {
+    let new = toplevel.to_string_lossy().into_owned();
+    let target = profile_target(toplevel);
+    if crate::trial::running()? == new && boots_next(&new, &target) {
+        return Ok(None);
+    }
+    let kept = keep(
+        &new,
+        &target,
+        &crate::trial::recorded_environment(),
+        Activated::No,
+    )?;
+    tell_kept(&new, &kept);
+    Ok(Some(belay_protocol::exit::OK))
+}
+
+/// What the system profile points at for `toplevel`: tools point it at the parent of a
+/// specialisation before they run its program.
+pub fn profile_target(toplevel: &Path) -> String {
+    crate::trial::parent_of(toplevel).map_or_else(
+        || toplevel.to_string_lossy().into_owned(),
+        |(parent, _)| parent.to_string_lossy().into_owned(),
+    )
+}
+
+/// Tells the shim's caller how `new` was kept for the next boot.
+pub fn tell_kept(new: &str, kept: &Kept) {
+    if let Some(message) = &kept.message {
+        eprintln!("belay: {message}");
+    }
+    match &kept.boot.staged {
+        Some(staged) => eprintln!(
+            "belay: staged {staged} for the next boot ({}); the boot default stays the old \
+             system until it passes its boot check after a restart",
+            boot::name(kept.boot.protection)
+        ),
+        None => eprintln!("belay: {new} is the boot default from the next boot"),
+    }
+}
+
+/// Makes `new` the boot default now: profile, its `boot`, readback. Clears what an earlier stage
+/// left, since this commit supersedes it.
+pub fn commit(
+    new: &str,
+    target: &str,
+    kind: LoaderKind,
+    environment: &[(String, String)],
+) -> Result<Vec<String>, Error> {
+    set_profile(target)?;
+    if let Err(error) = clear(kind) {
+        eprintln!("belay-host: {error}");
+    }
+    install(new, environment)?;
+    boot::remove_record(STAGED_FILE)?;
+    boot::remove_record(FAILED_FILE)?;
+    match default_system(kind)? {
+        Some(default) if default == new => {
+            Ok(vec![format!("the boot loader starts {new} by default")])
+        }
+        Some(default) => Err(Error::Command {
+            command: format!("{new}/bin/switch-to-configuration boot"),
+            message: format!("the boot loader starts {default} by default, not {new}"),
+        }),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Stages `new` behind the booted system and arms its one-time entry; the proof, or why not.
+fn stage(
+    new: &str,
+    target: &str,
+    booted: &str,
+    kind: LoaderKind,
+    environment: &[(String, String)],
+) -> Result<Vec<String>, String> {
+    set_profile(target).map_err(|e| e.to_string())?;
+    install(booted, environment).map_err(|e| e.to_string())?;
+    let default = default_system(kind).map_err(|e| e.to_string())?;
+    if default.as_deref() != Some(booted) {
+        return Err(format!(
+            "after installing {booted}'s boot loader, the default is {}",
+            default.as_deref().unwrap_or("unknown")
+        ));
+    }
+    let entry = entry_for(kind, new)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("the boot loader has no entry for {new}"))?;
+    arm(kind, &entry).map_err(|e| e.to_string())?;
+    match armed(kind).map_err(|e| e.to_string())? {
+        Some(armed) if armed == entry => Ok(vec![
+            format!("the boot loader starts {booted} by default"),
+            format!("the next boot tries {new} once ({entry})"),
+        ]),
+        other => Err(format!(
+            "the one-time entry reads back as {other:?}, not {entry}"
+        )),
+    }
+}
+
+fn set_profile(target: &str) -> Result<(), Error> {
+    if !profile_points_at(target) {
+        systemd::run("nix-env", &["--profile", PROFILE, "--set", target])?;
+    }
+    Ok(())
+}
+
+/// Runs a system's real `switch-to-configuration boot`, which makes it the loader's default.
+fn install(system: &str, environment: &[(String, String)]) -> Result<(), Error> {
+    let ran = systemd::capture(&mut switch_command(system, "boot", environment))?;
+    // Both to stderr: stdout carries the JSON report of `start --goal boot`.
+    eprint!("{}{}", ran.stdout, ran.stderr);
+    if ran.success() {
+        Ok(())
+    } else {
+        Err(systemd::exited(
+            format!("{system}/bin/switch-to-configuration boot"),
+            &ran,
+        ))
+    }
+}
+
+/// The boot section of a report: the plan of a restart still owed, else the running system's
+/// protection now; the staged system; a failed boot trial.
+pub fn boot_report() -> Option<BootReport> {
+    let booted = booted();
+    let staged = staged();
+    let failed: Option<FailedBoot> = boot::read_record(FAILED_FILE).ok().flatten();
+    let plan: Option<Plan> = boot::read_record(PLAN_FILE).ok().flatten();
+    let mut report = match plan {
+        Some(plan) if plan.system != booted => plan.boot,
+        _ => {
+            let running = realpath("/run/current-system")?;
+            let config = BelayConfig::read(Path::new(&running)).ok()?;
+            let facts = facts(&running, &config.boot_loader);
+            let resolved = boot::resolve_protection(config.boot_protection, &facts);
+            BootPlan {
+                wanted: config.boot_protection,
+                resolved,
+                loader: config.boot_loader,
+                boot_change: false,
+            }
+            .report()
+        }
+    };
+    report.staged = staged.as_ref().map(|staged| staged.system.clone());
+    report.armed = staged.is_some_and(|staged| staged.armed);
+    if let Some(failed) = failed {
+        report.warnings.push(failed.warning());
+    }
+    Some(report)
+}

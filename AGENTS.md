@@ -1,0 +1,39 @@
+# Working on belay
+
+belay is a safety-first deploy framework for NixOS: an on-host engine (`belay-host`, the
+`belay.*` NixOS options), a deploy command (`belay`, the `belay.deploy.*` options and
+`belay.lib.mkDeploy`), and a shim for other deploy tools.
+
+Docs: `README.md` (overview, options, commands), `docs/boot-protection.md`, `docs/hooks.md`,
+`docs/integrations.md`, `docs/migrating.md`. Update them in the same change as the behaviour.
+A ```` ```nix module ```` block in any of them is evaluated by `checks.<system>.doc-snippets`.
+
+## Rules
+
+- The boot default is only a system that has booted on this machine, or one the loader can fall
+  back from. Never make an untested kernel, initrd or device tree the default by another path.
+- The rollback must work without the belay binary and without the new closure: it uses only the
+  old system's `switch-to-configuration`, `sh`, coreutils, `systemctl`, and the loader's own tools
+  (`bootctl`, `grub-editenv`). Its shell lives in `crates/host/src/rollback.sh`, checked by
+  `checks.<system>.shellcheck`.
+- Secrets never go in argv, environment variables or files: sudo passwords reach `sudo --stdin`
+  only, and hooks get a capability (`BELAY_SESSION`), never a password.
+- The JSON protocol (`crates/protocol`) only gains fields within a protocol version. The unit-name
+  pattern `belay-rollback-*.timer` is a contract between versions.
+- No product logic: nothing knows about a particular secrets manager, VPN or host role. Setups
+  extend belay through checks, hooks and settings.
+- Keep source files under about 600 lines. Pure logic (decisions, parsing, ordering, rendering)
+  lives apart from code that runs commands, so it is unit-tested without systemd.
+
+## Build and test
+
+```sh
+git add -N .                     # flakes only see tracked files
+nix fmt
+nix flake check -L --max-silent-time 900
+nix build .#checks.x86_64-linux.<name> -L   # one check
+```
+
+Never use `path:` flake references. VM tests need KVM. The VM that builds a test's disk image
+sometimes hangs without output when several run at once; `--max-silent-time` fails it after 15
+minutes, and the check passes when rerun.

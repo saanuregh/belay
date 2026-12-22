@@ -1,0 +1,5 @@
+[Unit]
+X-OnlyManualStart=true
+
+[Service]
+ExecStart=/b/manual

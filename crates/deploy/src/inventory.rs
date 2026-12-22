@@ -1,0 +1,421 @@
+//! The hosts the command can deploy: one `nix eval` over the configurations, then the pure steps
+//! that pick, check and order them.
+//!
+//! The evaluation reads only `belay.enable`, `belay.deploy`, `belay.protocols`,
+//! `belay.bootCheck.timeout` and the host's platform, never a toplevel, so it stays fast and
+//! builds nothing.
+
+use std::collections::BTreeMap;
+use std::process::{Command, Stdio};
+
+use belay_protocol::PROTOCOL;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+
+/// `belay.bootCheck.timeout`'s default, for an engine module that does not declare it.
+const DEFAULT_BOOT_CHECK_TIMEOUT: u64 = 300;
+
+/// Where the host configurations come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// `--flake REF`: `REF#nixosConfigurations`.
+    Flake(String),
+    /// `--file PATH --attr A`: an attribute set of NixOS systems.
+    File { path: String, attr: String },
+}
+
+impl Default for Source {
+    fn default() -> Self {
+        Source::Flake(".".to_string())
+    }
+}
+
+/// `belay.deploy` as the module defines it (`nix/deploy-options.nix`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Deploy {
+    /// Never empty after [`parse`]: an empty list becomes the host's attribute name.
+    pub addresses: Vec<String>,
+    pub user: Option<String>,
+    pub tags: Vec<String>,
+    pub wave: i64,
+    pub build_on: BuildOn,
+    pub checks: BTreeMap<String, OutsideCheck>,
+    pub restart: Restart,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutsideCheck {
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BuildOn {
+    Auto,
+    Local,
+    Target,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restart {
+    pub when: RestartWhen,
+    pub message: Option<String>,
+    pub timeout: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RestartWhen {
+    Ask,
+    Auto,
+    Never,
+}
+
+/// A host with `belay.enable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Host {
+    /// The attribute name in the configurations.
+    pub name: String,
+    pub deploy: Deploy,
+    /// The engine's protocol versions (`belay.protocols`).
+    pub protocols: Vec<u32>,
+    /// `pkgs.stdenv.hostPlatform.system`, e.g. `aarch64-linux`.
+    pub system: String,
+    /// `belay.bootCheck.timeout`: how long the boot check may take after a restart.
+    pub boot_check_timeout: u64,
+}
+
+/// What the evaluation found, in name order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Inventory {
+    pub hosts: Vec<Host>,
+    /// Evaluated configurations without `belay.enable`, named only in error messages.
+    pub disabled: Vec<String>,
+}
+
+/// One command-line host selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selector {
+    Name(String),
+    /// A name pattern where `*` matches any run of characters.
+    Glob(String),
+    /// `@tag`: hosts whose `belay.deploy.tags` contain it.
+    Tag(String),
+}
+
+impl Selector {
+    pub fn parse(text: &str) -> Selector {
+        if let Some(tag) = text.strip_prefix('@') {
+            Selector::Tag(tag.to_string())
+        } else if text.contains('*') {
+            Selector::Glob(text.to_string())
+        } else {
+            Selector::Name(text.to_string())
+        }
+    }
+}
+
+/// The hosts a command was asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Selection {
+    pub selectors: Vec<Selector>,
+    pub all: bool,
+}
+
+impl Selection {
+    /// The names to restrict the evaluation to, or `None` when a tag, a glob, `--all` or no
+    /// selector needs every configuration.
+    pub fn names_only(&self) -> Option<Vec<String>> {
+        if self.all || self.selectors.is_empty() {
+            return None;
+        }
+        self.selectors
+            .iter()
+            .map(|selector| match selector {
+                Selector::Name(name) => Some(name.clone()),
+                Selector::Glob(_) | Selector::Tag(_) => None,
+            })
+            .collect()
+    }
+}
+
+/// Hosts sharing one `belay.deploy.wave`, in name order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wave {
+    pub number: i64,
+    pub hosts: Vec<Host>,
+}
+
+/// The `nix eval` argv for `source`, restricted to `names` when given.
+pub fn eval_command(source: &Source, names: Option<&[String]>) -> Vec<String> {
+    eval_with(source, apply_expression(names))
+}
+
+/// `nix eval --json` over the configurations of `source`, applying `apply` to them.
+pub fn eval_with(source: &Source, apply: String) -> Vec<String> {
+    let mut argv: Vec<String> = [
+        "nix",
+        "--extra-experimental-features",
+        "nix-command flakes",
+        "eval",
+        "--json",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    match source {
+        Source::Flake(reference) => argv.push(format!("{reference}#nixosConfigurations")),
+        Source::File { path, attr } => {
+            argv.extend(["--file".to_string(), path.clone(), attr.clone()]);
+        }
+    }
+    argv.extend(["--apply".to_string(), apply]);
+    argv
+}
+
+/// A Nix expression for the configurations named in `names`, or all of them, inside a function
+/// of `configurations`.
+pub fn chosen(names: Option<&[String]>) -> String {
+    match names {
+        None => "configurations".to_string(),
+        Some(names) => {
+            let list: Vec<String> = names.iter().map(|name| nix_string(name)).collect();
+            format!(
+                "builtins.intersectAttrs (builtins.listToAttrs (map (name: {{ inherit name; \
+                 value = null; }}) [ {} ])) configurations",
+                list.join(" ")
+            )
+        }
+    }
+}
+
+/// The `--apply` function: per host `{ enable; deploy; protocols; system; bootCheckTimeout; }`,
+/// or only `{ enable = false; }` for a host without `belay.enable`.
+pub fn apply_expression(names: Option<&[String]>) -> String {
+    let chosen = chosen(names);
+    format!(
+        "configurations: builtins.mapAttrs (name: host: \
+         if host.config.belay.enable or false then {{ \
+         enable = true; \
+         deploy = host.config.belay.deploy; \
+         protocols = host.config.belay.protocols; \
+         system = host.pkgs.stdenv.hostPlatform.system; \
+         bootCheckTimeout = host.config.belay.bootCheck.timeout or {DEFAULT_BOOT_CHECK_TIMEOUT}; \
+         }} else {{ enable = false; }}) ({chosen})"
+    )
+}
+
+/// A Nix string literal holding `text`.
+fn nix_string(text: &str) -> String {
+    let mut quoted = String::from("\"");
+    for character in text.chars() {
+        match character {
+            '"' | '\\' | '$' => {
+                quoted.push('\\');
+                quoted.push(character);
+            }
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// Runs the evaluation; nix's own messages go to the terminal.
+pub fn evaluate(source: &Source, names: Option<&[String]>) -> Result<Inventory> {
+    let argv = eval_command(source, names);
+    let output = Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|source| Error::failed("cannot run `nix eval`").with_source(source))?;
+    if !output.status.success() {
+        return Err(Error::failed(format!(
+            "`nix eval` of the host configurations failed ({}); its messages are above",
+            output.status
+        )));
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|source| Error::failed("`nix eval` printed invalid UTF-8").with_source(source))?;
+    parse(&text)
+}
+
+/// Reads the evaluation's JSON.
+pub fn parse(json: &str) -> Result<Inventory> {
+    #[derive(Deserialize)]
+    struct Entry {
+        enable: bool,
+        deploy: Option<Deploy>,
+        protocols: Option<Vec<u32>>,
+        system: Option<String>,
+        #[serde(rename = "bootCheckTimeout")]
+        boot_check_timeout: Option<u64>,
+    }
+    let entries: BTreeMap<String, Entry> = serde_json::from_str(json).map_err(|source| {
+        Error::failed("cannot read the evaluated host configurations").with_source(source)
+    })?;
+    let mut inventory = Inventory::default();
+    for (name, entry) in entries {
+        if !entry.enable {
+            inventory.disabled.push(name);
+            continue;
+        }
+        let (Some(mut deploy), Some(protocols), Some(system)) =
+            (entry.deploy, entry.protocols, entry.system)
+        else {
+            return Err(Error::failed(format!(
+                "the evaluation of `{name}` lacks `deploy`, `protocols` or `system`"
+            )));
+        };
+        if deploy.addresses.is_empty() {
+            deploy.addresses.push(name.clone());
+        }
+        inventory.hosts.push(Host {
+            name,
+            deploy,
+            protocols,
+            system,
+            boot_check_timeout: entry
+                .boot_check_timeout
+                .unwrap_or(DEFAULT_BOOT_CHECK_TIMEOUT),
+        });
+    }
+    Ok(inventory)
+}
+
+/// The selected hosts in name order; every selector must match at least one host.
+pub fn select(inventory: &Inventory, selection: &Selection) -> Result<Vec<Host>> {
+    let eligible = || {
+        let names: Vec<&str> = inventory
+            .hosts
+            .iter()
+            .map(|host| host.name.as_str())
+            .collect();
+        names.join(", ")
+    };
+    if inventory.hosts.is_empty() && (selection.all || selection.selectors.is_empty()) {
+        return Err(Error::usage(
+            "no host configuration sets `belay.enable = true`",
+        ));
+    }
+    if selection.all {
+        return Ok(inventory.hosts.clone());
+    }
+    if selection.selectors.is_empty() {
+        return Err(Error::usage(format!(
+            "name the hosts (a name, a glob with `*`, or `@tag`) or pass --all; hosts: {}",
+            eligible()
+        )));
+    }
+    let matches = |selector: &Selector, host: &Host| match selector {
+        Selector::Name(name) => host.name == *name,
+        Selector::Glob(pattern) => glob_matches(pattern, &host.name),
+        Selector::Tag(tag) => host.deploy.tags.contains(tag),
+    };
+    for selector in &selection.selectors {
+        if inventory.hosts.iter().any(|host| matches(selector, host)) {
+            continue;
+        }
+        let (text, hint) = match selector {
+            Selector::Name(name) if inventory.disabled.contains(name) => {
+                (name.clone(), " (it does not set `belay.enable = true`)")
+            }
+            Selector::Name(name) | Selector::Glob(name) => (name.clone(), ""),
+            Selector::Tag(tag) => (format!("@{tag}"), ""),
+        };
+        return Err(Error::usage(format!(
+            "`{text}` matches no host with `belay.enable`{hint}; hosts: {}",
+            eligible()
+        )));
+    }
+    Ok(inventory
+        .hosts
+        .iter()
+        .filter(|host| {
+            selection
+                .selectors
+                .iter()
+                .any(|selector| matches(selector, host))
+        })
+        .cloned()
+        .collect())
+}
+
+/// Whether `name` matches `pattern`, where `*` matches any run of characters.
+pub fn glob_matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let middle: Vec<&str> = parts.collect();
+    let Some((last, middle)) = middle.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(index) => rest = &rest[index + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
+/// Refuses hosts whose engine does not speak this build's protocol.
+pub fn check_protocols(hosts: &[Host]) -> Result<()> {
+    let mismatched: Vec<String> = hosts
+        .iter()
+        .filter(|host| !host.protocols.contains(&PROTOCOL))
+        .map(|host| {
+            let spoken: Vec<String> = host.protocols.iter().map(u32::to_string).collect();
+            format!("`{}` speaks {}", host.name, spoken.join(", "))
+        })
+        .collect();
+    if mismatched.is_empty() {
+        return Ok(());
+    }
+    Err(Error::refused(format!(
+        "belay protocol mismatch: this belay speaks {PROTOCOL}, but {}; use a belay and engine \
+         from the same release",
+        mismatched.join("; ")
+    )))
+}
+
+/// Evaluates `source` and returns the hosts `selection` asks for.
+pub fn selected(source: &Source, selection: &Selection) -> Result<Vec<Host>> {
+    let names = selection.names_only();
+    select(&evaluate(source, names.as_deref())?, selection)
+}
+
+/// The hosts of every wave in turn ([`waves`]).
+pub fn in_wave_order(hosts: Vec<Host>) -> Vec<Host> {
+    waves(hosts)
+        .into_iter()
+        .flat_map(|wave| wave.hosts)
+        .collect()
+}
+
+/// Groups hosts by wave, lowest first; hosts keep their order within a wave.
+pub fn waves(hosts: Vec<Host>) -> Vec<Wave> {
+    let mut hosts = hosts;
+    hosts.sort_by_key(|host| host.deploy.wave);
+    let mut waves: Vec<Wave> = Vec::new();
+    for host in hosts {
+        match waves.last_mut() {
+            Some(wave) if wave.number == host.deploy.wave => wave.hosts.push(host),
+            _ => waves.push(Wave {
+                number: host.deploy.wave,
+                hosts: vec![host],
+            }),
+        }
+    }
+    waves
+}
+
+#[cfg(test)]
+mod tests;

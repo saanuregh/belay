@@ -1,0 +1,5 @@
+[Unit]
+RefuseManualStop=true
+
+[Service]
+ExecStart=/a/refuse

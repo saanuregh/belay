@@ -1,0 +1,96 @@
+# Boot protection
+
+A switch cannot try a new kernel, initrd, device tree, firmware or init. Those take effect at the
+next boot, and a kernel that does not boot leaves a host without a console unreachable. belay
+therefore never makes untried boot inputs the boot default: the new system is booted once, judged
+by the boot check, and only then committed.
+
+## When a restart is owed
+
+After a confirm, the engine compares the booted system with the new one. A restart is owed when
+any of these differ: kernel, initrd, kernel modules, kernel parameters, device trees, init
+interface, firmware, `etc/modprobe.d`, `fstab`, `crypttab`, a `system.switch.inhibitors` value, a
+`belay.restart.triggers` value, or a running service the switch left alone
+(`X-RestartIfChanged=false`) whose unit changed. A system kept for the next boot without being
+activated (`belay deploy --goal boot`, the shim's `boot`) owes a restart with the reason
+`not-activated`.
+
+The deploy command reports an owed restart with exit 0. `belay.deploy.restart.when` decides what
+happens next, and `belay deploy --restart` overrides it:
+
+| `when` | Effect |
+|---|---|
+| `ask` (default) | asks after the wave settles; without a terminal the restart stays owed |
+| `auto` | restarts, but only when the restart is protected or the host set `boot.protection = "none"` |
+| `never` | leaves it owed; `belay restart HOST` does it later |
+
+## Methods
+
+`belay.boot.protection` picks how the first boot of a new system is protected. `auto` resolves on
+the host at run time, in this order:
+
+| Method | Needs | How it protects |
+|---|---|---|
+| `counting` | systemd-boot with `boot.loader.systemd-boot.bootCounting.enable` | the new entry gets tries; a failed boot check marks it bad and reboots once |
+| `oneshot` | systemd-boot or Limine (UEFI), `boot.loader.efi.canTouchEfiVariables` | `LoaderEntryOneShot` boots the new entry once; the default stays old |
+| `grub-reboot` | GRUB, `/boot` a plain partition, no `boot.loader.grub.users` | GRUB's `next_entry` boots the new entry once; the default stays old |
+| `kexec` | only when chosen; no appended initrd secrets | loads the new kernel without touching `/boot` or the profile until the boot check passes |
+| `none` | | the new system becomes the default at confirm, as with plain NixOS |
+
+`kexec` is never picked by `auto`: it can fail with some drivers and under Secure Boot. Without
+`systemd.settings.Manager.RuntimeWatchdogSec` or a `panic=` kernel parameter, a kexec into a hung
+kernel keeps the host down, and evaluation warns about it.
+
+A method the host cannot use resolves to `none` with a warning that says why. On extlinux (U-Boot
+boards) there is no one-time entry, so `auto` gives `none`. The first deploy that adds belay is
+never protected, because the booted system has no boot check to come back to; it says "this
+restart is not protected yet".
+
+## Staging
+
+With `oneshot`, `grub-reboot` or `kexec`, a system is **staged** when it is confirmed with changed
+boot inputs, and whenever it is kept for the next boot without being activated (`--goal boot`, the
+shim's `boot`, a `switch` whose init interface changed), even with the same kernel. The default
+stays the old system. With `oneshot` and `grub-reboot` the new system is
+installed in the boot loader and the one-time entry is armed at once, so any reboot after that
+tries the new system once, whether it comes from `belay restart`, `system.autoUpgrade.allowReboot`,
+`colmena apply --reboot`, a person typing `reboot` or a power cut. With `kexec` nothing is
+installed until the boot check passes: only `belay restart` boots the new system, and any other
+reboot starts the old one.
+
+If the one-time entry cannot be armed (a full EFI variable store, a read-only `grubenv`), the
+system stays staged but unarmed: the default stays the old system, a warning says why, and
+`belay restart` tries to arm it again and refuses with exit 3 if it still cannot. `restart.when =
+"auto"` does not restart such a host.
+
+`belay-host status` and `belay status` show the staged system, whether the one-time entry is
+armed, and the proof lines (what the loader will start).
+
+## The boot check
+
+`belay-boot-check.service` judges every boot once, with the booted system's own engine. Until
+it has a verdict, `status` reports it `pending`; a later switch that starts the unit again changes
+nothing.
+
+1. It clears any one-time entry, so a failure cannot loop.
+2. If a trial is pending, it records `skipped`.
+3. It runs the host's `belay.checks` until they pass, or until `belay.bootCheck.timeout` (300 s by
+   default). Other failed units are logged, not fatal.
+4. If the booted system is the staged one and the checks pass, it commits it: profile, boot
+   default, and a readback of the loader configuration.
+5. If the checks fail on a boot belay made, it marks a counted entry bad and reboots once into the
+   old default.
+
+With `counting`, the unit is required by `boot-complete.target`, so systemd-boot's own
+bless-boot logic agrees with the verdict.
+
+`belay restart` waits for the host to answer with a new boot ID, then for the verdict. If the host
+comes back on any other system than the one it should boot (the staged system, else the boot
+default), it reports that the new system failed and exits 4.
+
+## A failing rollback
+
+If the rollback itself cannot activate the old system and `belay.rollbackFailure = "reboot"` (the
+default), the host reboots once into the boot default, which is still the old system during a
+trial. When a system is staged, the rollback first clears the one-time entry and checks that the
+default is the old system; if it cannot prove that, it does not reboot and says why.

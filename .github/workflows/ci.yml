@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: flake check (${{ matrix.nixpkgs }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - nixpkgs: unstable
+            override: ""
+          - nixpkgs: "26.11"
+            override: --override-input nixpkgs github:NixOS/nixpkgs/nixos-26.11
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Enable KVM for the VM tests
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          # The VM that builds a test's disk image sometimes hangs without output when several
+          # run at once; max-silent-time fails that build instead of waiting for the job limit.
+          extra_nix_config: |
+            system-features = nixos-test benchmark big-parallel kvm
+            max-silent-time = 900
+      - run: nix flake check -L ${{ matrix.override }}
+
+  aarch64:
+    name: aarch64 evaluation
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: nix eval --raw .#packages.aarch64-linux.default.drvPath

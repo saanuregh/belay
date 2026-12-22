@@ -1,0 +1,93 @@
+{
+  "web-2": {
+    "enable": true,
+    "deploy": {
+      "addresses": [],
+      "user": "deploy",
+      "tags": [
+        "web"
+      ],
+      "wave": 0,
+      "buildOn": "auto",
+      "checks": {},
+      "restart": {
+        "when": "ask",
+        "message": null,
+        "timeout": 300
+      }
+    },
+    "protocols": [
+      1
+    ],
+    "system": "x86_64-linux"
+  },
+  "web-1": {
+    "enable": true,
+    "deploy": {
+      "addresses": [],
+      "user": null,
+      "tags": [
+        "web",
+        "eu"
+      ],
+      "wave": 0,
+      "buildOn": "local",
+      "checks": {},
+      "restart": {
+        "when": "ask",
+        "message": null,
+        "timeout": 300
+      }
+    },
+    "protocols": [
+      1
+    ],
+    "system": "x86_64-linux"
+  },
+  "gw": {
+    "enable": true,
+    "deploy": {
+      "addresses": [
+        "gw.tail.example.net",
+        "192.168.1.1"
+      ],
+      "user": null,
+      "tags": [],
+      "wave": 900,
+      "buildOn": "target",
+      "checks": {},
+      "restart": {
+        "when": "never",
+        "message": null,
+        "timeout": 300
+      }
+    },
+    "protocols": [
+      1
+    ],
+    "system": "aarch64-linux"
+  },
+  "canary": {
+    "enable": true,
+    "deploy": {
+      "addresses": [],
+      "user": null,
+      "tags": [],
+      "wave": -1,
+      "buildOn": "auto",
+      "checks": {},
+      "restart": {
+        "when": "auto",
+        "message": null,
+        "timeout": 300
+      }
+    },
+    "protocols": [
+      1
+    ],
+    "system": "x86_64-linux"
+  },
+  "laptop": {
+    "enable": false
+  }
+}

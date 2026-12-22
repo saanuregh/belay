@@ -1,0 +1,284 @@
+use super::*;
+
+// The shape nix/engine.nix generates for a hook with `script` and `path`.
+const HOOK_UNIT: &str = "[Unit]\nDescription=belay beforeTrial hook snapshot\n\n[Service]\n\
+    Environment=\"LOCALE_ARCHIVE=/nix/store/l/locale-archive\"\n\
+    Environment=\"PATH=/nix/store/c/bin:/nix/store/c/sbin\"\n\
+    ExecStart=/nix/store/s-unit-script-belay-hook-beforeTrial-snapshot-start/bin/belay-hook-beforeTrial-snapshot-start\n\
+    TimeoutStartSec=300\nType=oneshot\n";
+
+#[test]
+fn a_generated_hook_unit_becomes_a_transient_unit_named_after_the_trial() {
+    let hook = hook(
+        "belay-hook-beforeTrial-snapshot.service",
+        HOOK_UNIT,
+        "20261221T101500Z",
+    )
+    .expect("hook");
+    assert_eq!(
+        hook,
+        Transient {
+            unit: "belay-hook-beforeTrial-snapshot-20261221T101500Z.service".into(),
+            properties: vec![
+                "Environment=\"LOCALE_ARCHIVE=/nix/store/l/locale-archive\"".into(),
+                "Environment=\"PATH=/nix/store/c/bin:/nix/store/c/sbin\"".into(),
+                "TimeoutStartSec=300".into(),
+            ],
+            argv: vec![
+                "/nix/store/s-unit-script-belay-hook-beforeTrial-snapshot-start/bin/belay-hook-beforeTrial-snapshot-start".into()
+            ],
+            timeout: Some(300),
+        }
+    );
+    let args = hook.systemd_run_args();
+    assert_eq!(
+        &args[..6],
+        [
+            "--quiet",
+            "--wait",
+            "--pipe",
+            "--collect",
+            "--unit=belay-hook-beforeTrial-snapshot-20261221T101500Z.service",
+            "--service-type=oneshot"
+        ]
+    );
+    assert_eq!(args[9], "--");
+}
+
+#[test]
+fn hook_units_without_a_plain_command_are_errors() {
+    let error = hook("h.service", "[Service]\nType=oneshot\n", "t").unwrap_err();
+    assert_eq!(error, "h.service has no ExecStart");
+    assert!(hook("h.service", "[Service]\nExecStart=-/bin/x\n", "t").is_err());
+    assert!(hook("h.service", "[Service]\nExecStart=/bin/sh -c 'x'\n", "t").is_err());
+    // Settings outside [Service] are not the command.
+    assert!(hook("h.service", "[Unit]\nExecStart=/bin/x\n", "t").is_err());
+}
+
+#[test]
+fn timers_start_the_one_rollback_service_and_unload_after_firing() {
+    let text = timer("T", TimerKind::Confirm, 180);
+    assert!(text.contains("\nOnActiveSec=180\n"), "{text}");
+    assert!(text.contains("\nAccuracySec=1s\n"), "{text}");
+    assert!(text.contains("\nRemainAfterElapse=no\n"), "{text}");
+    assert!(text.contains("\nUnit=belay-rollback-T.service\n"), "{text}");
+}
+
+fn rollback() -> Rollback {
+    Rollback {
+        id: "T".into(),
+        old: "/nix/store/old".into(),
+        old_switch: "/nix/store/old/bin/switch-to-configuration".into(),
+        tools: "/nix/store/old/sw/bin".into(),
+        restore_profile: false,
+        old_staged: false,
+        reboot_on_failure: true,
+        install_bootloader: None,
+        hooks: vec![],
+        activation_timeout: 300,
+    }
+}
+
+#[test]
+fn the_rollback_service_runs_the_old_systems_shell_on_the_script() {
+    let text = rollback_service(&rollback());
+    for line in [
+        "Type=oneshot",
+        "RemainAfterExit=yes",
+        "Environment=NIXOS_NO_CHECK=1",
+        "ExecCondition=/nix/store/old/sw/bin/sh /run/belay/T/rollback.sh claim",
+        "ExecStart=/nix/store/old/sw/bin/sh /run/belay/T/rollback.sh run",
+        "ExecStopPost=/nix/store/old/sw/bin/sh /run/belay/T/rollback.sh stop-post",
+        "TimeoutStartSec=480",
+    ] {
+        assert!(
+            text.lines().any(|l| l == line),
+            "{line} missing from\n{text}"
+        );
+    }
+}
+
+#[test]
+fn the_rollback_script_uses_only_the_old_system() {
+    let script = rollback_script(&rollback());
+    assert!(
+        script.contains("\nPATH='/nix/store/old/sw/bin'\n"),
+        "{script}"
+    );
+    assert!(script.contains("\nswitch='/nix/store/old/bin/switch-to-configuration'\n"));
+    assert!(script.contains("systemctl stop 'belay-trial-T.service'"));
+    assert!(script.contains("reboot=yes"));
+    assert!(!script.contains("restore_profile"));
+    for word in script.split(['\'', ' ', '"', '\n', '=']) {
+        if word.starts_with("/nix/store/") {
+            assert!(word.starts_with("/nix/store/old"), "{word}");
+        }
+    }
+    let mut plan = rollback();
+    plan.hooks = vec![hook("belay-hook-afterRollback-n.service", HOOK_UNIT, "T").unwrap()];
+    let script = rollback_script(&plan);
+    assert!(
+        script.contains("  systemd-run '--quiet' '--wait' '--pipe' '--collect' '--unit=belay-hook-afterRollback-n-T.service'"),
+        "{script}"
+    );
+}
+
+#[test]
+fn every_rollback_script_is_valid_sh() {
+    let mut plan = rollback();
+    plan.hooks = vec![hook("belay-hook-afterRollback-n.service", HOOK_UNIT, "T").unwrap()];
+    for restore_profile in [false, true] {
+        for reboot_on_failure in [false, true] {
+            for old_staged in [false, true] {
+                plan.restore_profile = restore_profile;
+                plan.reboot_on_failure = reboot_on_failure;
+                plan.old_staged = old_staged;
+                let output = std::process::Command::new("sh")
+                    .args(["-n", "-c", &rollback_script(&plan)])
+                    .output()
+                    .expect("run sh -n");
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_rollback_script_reads_the_staged_record_belay_host_writes() {
+    let staged = crate::boot::Staged {
+        system: "/nix/store/new".into(),
+        target: "/nix/store/new".into(),
+        default: "/nix/store/old".into(),
+        previous: "/nix/store/old".into(),
+        protection: belay_protocol::Protection::GrubReboot,
+        loader: crate::boot::LoaderKind::Grub,
+        armed: true,
+        staged_at: 1,
+    };
+    let record = serde_json::to_string(&staged).expect("serialize");
+    let output = std::process::Command::new("sh")
+        .args([
+            "-c",
+            &format!(
+                "{}\nstaged_field default \"$1\"; staged_field loader \"$1\"; \
+                 clear_oneshot extlinux && echo cleared",
+                part("clear-oneshot")
+            ),
+            "sh",
+            &record,
+        ])
+        .output()
+        .expect("run sh");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "/nix/store/old\ngrub\ncleared\n"
+    );
+}
+
+#[test]
+fn the_rollback_script_restores_the_profile_only_when_a_tool_had_moved_it() {
+    let mut plan = rollback();
+    plan.restore_profile = true;
+    plan.reboot_on_failure = false;
+    plan.install_bootloader = Some("1".into());
+    let script = rollback_script(&plan);
+    assert!(script.contains("restore_profile() {"));
+    assert!(script.contains("NIXOS_INSTALL_BOOTLOADER='1' \"$switch\" boot"));
+    assert!(!script.contains("reboot=yes"));
+}
+
+#[test]
+fn a_staged_old_system_gets_its_profile_back_but_not_its_boot() {
+    let mut plan = rollback();
+    plan.restore_profile = true;
+    let boots = rollback_script(&plan);
+    assert!(boots.contains("\nold_staged=no\n"), "{boots}");
+    plan.old_staged = true;
+    let staged = rollback_script(&plan);
+    assert!(staged.contains("\nold_staged=yes\n"), "{staged}");
+    // The choice is made in the script from the value, so both carry the same branch.
+    assert!(
+        staged.contains("if [ \"$old_staged\" = yes ]; then"),
+        "{staged}"
+    );
+    assert!(staged.contains("restore_profile; then"), "{staged}");
+}
+
+#[test]
+fn every_template_value_is_filled() {
+    let mut plan = rollback();
+    plan.restore_profile = true;
+    plan.install_bootloader = Some("1".into());
+    plan.hooks = vec![hook("belay-hook-afterRollback-n.service", HOOK_UNIT, "T").unwrap()];
+    let script = rollback_script(&plan);
+    for line in script.lines() {
+        assert!(
+            !line.contains('@') || line.contains("unit=belay-hook"),
+            "unfilled value in {line}"
+        );
+    }
+    assert!(!script.contains("#@"), "{script}");
+}
+
+#[test]
+fn quoting() {
+    assert_eq!(quote("a b"), "'a b'");
+    assert_eq!(quote("it's"), r"'it'\''s'");
+}
+
+#[test]
+fn a_clock_step_does_not_end_the_lock_retry_early() {
+    let scratch = std::env::temp_dir().join(format!("belay-retry-{}", std::process::id()));
+    let bin = scratch.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let write = |name: &str, text: &str| {
+        let path = bin.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::process::Command::new("chmod")
+            .args(["+x", &path.to_string_lossy()])
+            .status()
+            .unwrap();
+    };
+    // The wall clock jumps a day ahead after its first reading, as when NTP corrects it.
+    write(
+        "date",
+        &format!(
+            "#!/bin/sh\nif [ -e {0}/stepped ]; then echo 86400; else : >{0}/stepped; echo 0; fi\n",
+            scratch.display()
+        ),
+    );
+    write("sleep", "#!/bin/sh\n");
+    // The switch lock is held for the first attempt only.
+    write(
+        "switch",
+        &format!(
+            "#!/bin/sh\nif [ -e {0}/tried ]; then echo activated; exit 0; fi\n: >{0}/tried\n\
+             echo 'Could not acquire lock'; exit 1\n",
+            scratch.display()
+        ),
+    );
+    let script = format!(
+        "{}{}\nPATH={}:$PATH\ndir={}\nswitch={}/switch\nlock=unknown\nattempt() {{\n{}  echo \"lock=$lock status=$status\"\n}}\nattempt\n",
+        part("locked-out"),
+        part("uptime"),
+        bin.display(),
+        scratch.display(),
+        bin.display(),
+        fill(&part("activate"), &[("RETRY", "60")]),
+    );
+    let output = std::process::Command::new("sh")
+        .args(["-c", &script])
+        .output()
+        .expect("run sh");
+    std::fs::remove_dir_all(&scratch).unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.ends_with("lock=acquired status=0\n"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

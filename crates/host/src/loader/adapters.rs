@@ -1,0 +1,251 @@
+//! The loader adapters: reading each loader's default and entries back, arming and clearing its
+//! one-time entry, and loading a kexec image.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use belay_host::Error;
+use belay_host::boot::{LoaderKind, files};
+
+use super::GRUB_CFG;
+use crate::systemd;
+use crate::trial::profile_system;
+
+const ONESHOT_VAR: &str =
+    "/sys/firmware/efi/efivars/LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+const GRUBENV: &str = "/boot/grub/grubenv";
+/// Where NixOS puts the EFI system partition, most common first.
+const ESP_CANDIDATES: [&str; 3] = ["/boot", "/efi", "/boot/efi"];
+
+fn esp_file(relative: &str) -> Option<String> {
+    ESP_CANDIDATES
+        .iter()
+        .map(|esp| format!("{esp}/{relative}"))
+        .find(|path| Path::new(path).exists())
+}
+
+fn read(path: &str) -> Result<String, Error> {
+    fs::read_to_string(path).map_err(Error::io("read", Path::new(path)))
+}
+
+/// systemd-boot's entries: file name and content.
+fn systemd_boot_entries() -> Result<Vec<(String, String)>, Error> {
+    let Some(dir) = esp_file("loader/entries") else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&dir).map_err(Error::io("list", Path::new(&dir)))? {
+        let entry = entry.map_err(Error::io("list", Path::new(&dir)))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".conf") {
+            entries.push((name, read(&entry.path().to_string_lossy())?));
+        }
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+/// The system the loader starts by default, when this loader's files tell.
+pub fn default_system(kind: LoaderKind) -> Result<Option<String>, Error> {
+    Ok(match kind {
+        LoaderKind::SystemdBoot => {
+            let Some(conf) = esp_file("loader/loader.conf") else {
+                return Ok(None);
+            };
+            let Some(id) = files::systemd_boot_default_id(&read(&conf)?) else {
+                return Ok(None);
+            };
+            systemd_boot_entries()?
+                .into_iter()
+                .find(|(name, _)| files::systemd_boot_entry_id(name) == id)
+                .and_then(|(_, text)| files::systemd_boot_entry_system(&text))
+        }
+        LoaderKind::Limine => match esp_file("limine/limine.conf") {
+            Some(conf) => files::limine_entries(&read(&conf)?)
+                .into_iter()
+                .next()
+                .and_then(|entry| entry.system),
+            None => None,
+        },
+        LoaderKind::Grub if Path::new(GRUB_CFG).exists() => {
+            let cfg = read(GRUB_CFG)?;
+            let entries = files::grub_entries(&cfg);
+            files::grub_default(&cfg, &entries).and_then(|entry| entry.system.clone())
+        }
+        _ => None,
+    })
+}
+
+/// The one-time entry identifier that starts `system`, outside the default entry.
+pub(super) fn entry_for(kind: LoaderKind, system: &str) -> Result<Option<String>, Error> {
+    let starts = |found: &Option<String>| found.as_deref() == Some(system);
+    Ok(match kind {
+        LoaderKind::SystemdBoot => systemd_boot_entries()?
+            .into_iter()
+            .filter(|(_, text)| starts(&files::systemd_boot_entry_system(text)))
+            .max_by_key(|(_, text)| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix("version "))
+                    .and_then(|version| version.trim().parse::<u64>().ok())
+            })
+            .map(|(name, _)| files::systemd_boot_entry_id(&name)),
+        LoaderKind::Limine => match esp_file("limine/limine.conf") {
+            Some(conf) => files::limine_entries(&read(&conf)?)
+                .into_iter()
+                .skip(1)
+                .find(|entry| starts(&entry.system))
+                .map(|entry| entry.id),
+            None => None,
+        },
+        LoaderKind::Grub => files::grub_entries(&read(GRUB_CFG)?)
+            .into_iter()
+            .filter(|entry| starts(&entry.system))
+            .min_by_key(|entry| entry.top_index.is_some())
+            .map(|entry| entry.path),
+        _ => None,
+    })
+}
+
+/// A program of the running system that the engine's PATH may lack.
+fn tool(name: &str) -> String {
+    let path = format!("/run/current-system/sw/bin/{name}");
+    if Path::new(&path).exists() {
+        path
+    } else {
+        name.to_string()
+    }
+}
+
+pub(super) fn arm(kind: LoaderKind, entry: &str) -> Result<(), Error> {
+    match kind {
+        LoaderKind::SystemdBoot | LoaderKind::Limine => {
+            systemd::run("bootctl", &["set-oneshot", entry]).map(drop)
+        }
+        LoaderKind::Grub => {
+            let editenv = tool("grub-editenv");
+            if !Path::new(GRUBENV).exists() {
+                systemd::run(&editenv, &[GRUBENV, "create"])?;
+            }
+            systemd::run(&editenv, &[GRUBENV, "set", &format!("next_entry={entry}")]).map(drop)
+        }
+        _ => Err(Error::Command {
+            command: "arm".into(),
+            message: "this boot loader has no one-time entry".into(),
+        }),
+    }
+}
+
+/// The one-time entry set for the next boot, if any.
+pub fn armed(kind: LoaderKind) -> Result<Option<String>, Error> {
+    match kind {
+        LoaderKind::SystemdBoot | LoaderKind::Limine => {
+            let bytes = match fs::read(ONESHOT_VAR) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(Error::io("read", Path::new(ONESHOT_VAR))(error)),
+            };
+            let units: Vec<u16> = bytes
+                .get(4..)
+                .unwrap_or_default()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .take_while(|&unit| unit != 0)
+                .collect();
+            Ok(Some(String::from_utf16_lossy(&units)).filter(|id| !id.is_empty()))
+        }
+        LoaderKind::Grub if Path::new(GRUBENV).exists() => {
+            Ok(files::grubenv_value(&read(GRUBENV)?, "next_entry"))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Clears a one-time entry, so nothing but the default boots next.
+pub fn clear(kind: LoaderKind) -> Result<(), Error> {
+    if armed(kind)?.is_none() {
+        return Ok(());
+    }
+    match kind {
+        LoaderKind::SystemdBoot | LoaderKind::Limine => {
+            systemd::run("bootctl", &["set-oneshot", ""]).map(drop)
+        }
+        LoaderKind::Grub => {
+            systemd::run(&tool("grub-editenv"), &[GRUBENV, "unset", "next_entry"]).map(drop)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The systemd-boot entry of `system` when its name carries tries left.
+pub(super) fn counted_entry(system: &str) -> Result<Option<String>, Error> {
+    Ok(systemd_boot_entries()?
+        .into_iter()
+        .filter(|(_, text)| files::systemd_boot_entry_system(text).as_deref() == Some(system))
+        .map(|(name, _)| name)
+        .find(|name| files::systemd_boot_counters(name).is_some_and(|(left, _)| left > 0)))
+}
+
+/// Loads a system's kernel for `systemctl kexec`, as its boot entry would start it.
+pub fn load_kexec(system: &str) -> Result<String, Error> {
+    let root = Path::new(system);
+    let params = fs::read_to_string(root.join("kernel-params")).unwrap_or_default();
+    let ran = systemd::capture(Command::new(tool("kexec")).args([
+        "--load".to_string(),
+        root.join("kernel").to_string_lossy().into_owned(),
+        format!("--initrd={}", root.join("initrd").display()),
+        format!("--append=init={system}/init {}", params.trim()),
+    ]))?;
+    let loaded = fs::read_to_string("/sys/kernel/kexec_loaded").unwrap_or_default();
+    if ran.success() && loaded.trim() == "1" {
+        Ok(format!("the kexec image of {system} is loaded"))
+    } else {
+        Err(Error::Command {
+            command: "kexec --load".into(),
+            message: format!(
+                "exited with {} (kexec_loaded {}): {}",
+                systemd::status_text(ran.code),
+                loaded.trim(),
+                ran.output()
+            ),
+        })
+    }
+}
+
+/// Arms a staged system's one-time entry, unless it is armed already; the proof line.
+pub fn rearm(kind: LoaderKind, system: &str) -> Result<String, Error> {
+    let entry = entry_for(kind, system)?.ok_or_else(|| Error::Command {
+        command: "arm".into(),
+        message: format!("the boot loader has no entry for {system}"),
+    })?;
+    if armed(kind)?.as_deref() != Some(entry.as_str()) {
+        arm(kind, &entry)?;
+    }
+    match armed(kind)? {
+        Some(armed) if armed == entry => Ok(format!("the next boot tries {system} once ({entry})")),
+        other => Err(Error::Command {
+            command: "arm".into(),
+            message: format!("the one-time entry reads back as {other:?}, not {entry}"),
+        }),
+    }
+}
+
+/// A proof line that the loader starts `expected` by default, or why not.
+pub fn prove_default(kind: LoaderKind, expected: &str) -> Result<String, String> {
+    match default_system(kind) {
+        Ok(Some(default)) if default == expected => {
+            Ok(format!("the boot loader starts {expected} by default"))
+        }
+        Ok(Some(default)) => Err(format!(
+            "the boot loader starts {default} by default, not {expected}"
+        )),
+        Ok(None) if kind == LoaderKind::Other || kind == LoaderKind::Extlinux => Ok(format!(
+            "the boot loader's default cannot be read back; the system profile holds {}",
+            profile_system().unwrap_or_default()
+        )),
+        Ok(None) => Err("the boot loader's default cannot be read back".into()),
+        Err(error) => Err(error.to_string()),
+    }
+}

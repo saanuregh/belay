@@ -1,0 +1,154 @@
+"""End-to-end tests of `belay status`, `confirm`, `rollback`, `restart` and `exec` outside a
+deploy, against the stubs and a fake engine (harness.py)."""
+
+import json
+import unittest
+
+from harness import (
+    TRIAL_ID,
+    answer,
+    belay,
+    deploying,
+    engine_calls,
+    hosts,
+    inventory,
+    new,
+    rolled_back,
+    trial,
+)
+
+
+def pending(host, address=None):
+    """The fixture hosts, with a trial on `host` that awaits its confirm."""
+    fixture = deploying()
+    fixture[address or host]["engine"] = answer(
+        75, trial=trial(host, "awaiting-confirm")
+    )
+    return fixture
+
+
+def sudo_calls(run):
+    return [c for c in run.ssh() if c["command"][:1] == ["sudo"]]
+
+
+class Status(unittest.TestCase):
+    def test_reports_each_host_without_sudo(self):
+        fixture = pending("canary")
+        run = belay("status", "canary", "web-1", "gw", fixture=fixture)
+        self.assertEqual(run.code, 0, run.err)
+        lines = {line.split(":")[0]: line for line in run.out.splitlines()}
+        self.assertIn("awaiting-confirm", lines["canary"])
+        self.assertIn(TRIAL_ID, lines["canary"])
+        self.assertIn("not on belay", lines["web-1"])
+        self.assertIn("/nix/store/r", lines["gw"])
+        self.assertEqual(sudo_calls(run), [])
+        self.assertEqual(run.argv("pw"), [])
+        self.assertEqual(run.nix("copy"), [])
+
+    def test_json_lines_carry_the_engine_report(self):
+        run = belay("status", "canary", "--json", fixture=pending("canary"))
+        self.assertEqual(run.code, 0, run.err)
+        [line] = [json.loads(line) for line in run.out.splitlines()]
+        self.assertEqual(line["type"], "status")
+        self.assertEqual(line["host"], "canary")
+        self.assertEqual(line["report"]["trial"]["phase"], "awaiting-confirm")
+
+    def test_an_unreachable_host_fails_the_status(self):
+        run = belay("status", "web-2", fixture=hosts(web_2={"unreachable": True}))
+        self.assertEqual(run.code, 1, run.err)
+        self.assertIn("cannot reach web-2", run.err)
+
+
+class Confirm(unittest.TestCase):
+    def test_confirms_after_a_fresh_login_and_the_outside_in_checks(self):
+        checked = inventory(
+            web_1={"checks": {"http": {"command": ["check", "http", "{host}"]}}}
+        )
+        run = belay("confirm", "web-1", inventory=checked, fixture=pending("web-1"))
+        self.assertEqual(run.code, 0, run.err)
+        [(address, _, command, call)] = engine_calls(run, "confirm")
+        self.assertEqual(address, "web-1")
+        self.assertEqual(
+            command,
+            [f"{new('web-1')}/bin/belay-host", "confirm", "--id", TRIAL_ID, "--json"],
+        )
+        self.assertIn("ControlPath=none", call["options"])
+        self.assertEqual(call["stdin"], "pw-web-1\n")
+        checks = [c for c in run.calls if c["program"] == "check"]
+        self.assertEqual([c["argv"] for c in checks], [["http", "web-1"]])
+        self.assertLess(run.calls.index(checks[0]), run.calls.index(call))
+        self.assertIn("kept", run.out)
+
+    def test_a_failing_check_refuses_the_confirm(self):
+        checked = inventory(
+            web_1={"checks": {"http": {"command": ["check", "http", "{host}"]}}}
+        )
+        run = belay(
+            "confirm",
+            "web-1",
+            inventory=checked,
+            fixture=pending("web-1"),
+            env={"STUB_CHECK_FAIL": "web-1"},
+        )
+        self.assertEqual(run.code, 3, run.err)
+        self.assertEqual(engine_calls(run, "confirm"), [])
+        self.assertIn("does not answer from outside", run.err)
+
+    def test_the_address_option_picks_the_connection(self):
+        fixture = pending("gw", "gw.tail.example.net")
+        fixture["192.168.1.1"] = fixture["gw.tail.example.net"]
+        run = belay("confirm", "gw", "--address", "192.168.1.1", fixture=fixture)
+        self.assertEqual(run.code, 0, run.err)
+        self.assertEqual({c["address"] for c in run.ssh()}, {"192.168.1.1"})
+
+    def test_nothing_to_confirm_is_refused(self):
+        fixture = deploying()
+        fixture["web-1"]["engine"] = answer(0)
+        run = belay("confirm", "web-1", fixture=fixture)
+        self.assertEqual(run.code, 3, run.err)
+        self.assertIn("no trial", run.err)
+        self.assertEqual(engine_calls(run, "confirm"), [])
+
+
+class Rollback(unittest.TestCase):
+    def test_rolls_back_the_pending_trial(self):
+        run = belay("rollback", "web-1", fixture=pending("web-1"))
+        self.assertEqual(run.code, 0, run.err)
+        [(_, _, command, call)] = engine_calls(run, "rollback")
+        self.assertEqual(command[0], f"{new('web-1')}/bin/belay-host")
+        self.assertIn("ControlPath=none", call["options"])
+        self.assertIn("/nix/store/r", run.out)
+
+    def test_a_degraded_rollback_needs_a_human(self):
+        fixture = pending("web-1")
+        fixture["web-1"]["trial"]["rollback"] = rolled_back("web-1", clean=False)
+        run = belay("rollback", "web-1", fixture=fixture)
+        self.assertEqual(run.code, 4, run.err)
+
+
+class Exec(unittest.TestCase):
+    def test_runs_on_each_host_with_sudo(self):
+        run = belay(
+            "exec", "web-1", "gw", "--sudo", "--", "echo", "hi", fixture=hosts()
+        )
+        self.assertEqual(run.code, 0, run.err)
+        self.assertEqual(run.out, "hi\nhi\n")
+        [web] = [
+            c
+            for c in run.ssh()
+            if c["command"][-2:] == ["echo", "hi"] and c["address"] == "web-1"
+        ]
+        self.assertEqual(
+            web["command"][:7],
+            ["sudo", "-k", "--prompt=", "--stdin", "--", "env", "--"],
+        )
+        self.assertEqual(web["stdin"], "pw-web-1\n")
+        self.assertEqual(len(run.nix("eval")), 1)
+        self.assertEqual(run.nix("copy"), [])
+
+    def test_passes_the_exit_status_through_without_sudo(self):
+        run = belay("exec", "web-2", "--", "fail", "5", fixture=hosts())
+        self.assertEqual(run.code, 5, run.err)
+        self.assertEqual(sudo_calls(run), [])
+        self.assertEqual(run.argv("pw"), [])
+        self.assertIn("failing on purpose", run.err)

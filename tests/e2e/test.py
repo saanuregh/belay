@@ -1,0 +1,407 @@
+"""End-to-end tests of `belay plan`, `build` and the settings, against the stubs (harness.py).
+
+Nothing real is evaluated except the `--apply` function, which runs once with real Nix on a dummy
+store over fake configurations.
+"""
+
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from harness import (
+    CACHE_KEY,
+    CONFIGURED,
+    FIXTURES,
+    REAL_NIX,
+    SETTINGS_FILE,
+    TOPLEVELS,
+    awaiting_confirm,
+    belay,
+    hosts,
+    table,
+)
+
+
+class Plan(unittest.TestCase):
+    def test_orders_waves_and_defaults_addresses(self):
+        run = belay("plan", "--all")
+        self.assertEqual(run.code, 0, run.err)
+        rows = table(run.out)
+        self.assertEqual(rows[0][:4], ["wave", "host", "address", "build"])
+        self.assertEqual(
+            [row[:4] for row in rows[1:]],
+            [
+                ["-1", "canary", "canary", "local"],
+                ["0", "web-1", "web-1", "local"],
+                ["0", "web-2", "web-2", "local"],
+                ["900", "gw", "gw.tail.example.net", "target"],
+            ],
+        )
+        self.assertEqual(
+            [row[-1] for row in rows[1:]], ["oneshot", "unknown", "unknown", "none"]
+        )
+        self.assertNotIn("laptop", run.out)
+
+    def test_selectors(self):
+        cases = {
+            ("gw", "web-2"): ["web-2", "gw"],
+            ("web-*",): ["web-1", "web-2"],
+            ("@eu",): ["web-1"],
+            ("@web", "canary"): ["canary", "web-1", "web-2"],
+        }
+        for selectors, names in cases.items():
+            run = belay("plan", *selectors)
+            self.assertEqual(run.code, 0, run.err)
+            self.assertEqual([row[1] for row in table(run.out)[1:]], names, selectors)
+
+    def test_only_named_hosts_are_evaluated(self):
+        [argv] = belay("plan", "gw", "web-2").nix("eval")
+        self.assertIn(".#nixosConfigurations", argv)
+        apply = argv[argv.index("--apply") + 1]
+        self.assertIn("intersectAttrs", apply)
+        self.assertIn('"gw"', apply)
+        self.assertIn('"web-2"', apply)
+        for selectors in (["@web"], ["web-*"], ["--all"]):
+            [argv] = belay("plan", *selectors).nix("eval")
+            self.assertNotIn("intersectAttrs", argv[argv.index("--apply") + 1])
+
+    def test_sources(self):
+        [argv] = belay("plan", "gw", "--flake", "github:o/r").nix("eval")
+        self.assertIn("github:o/r#nixosConfigurations", argv)
+        [argv] = belay("--file", "hosts.nix", "--attr", "nodes", "plan", "gw").nix(
+            "eval"
+        )
+        index = argv.index("--file")
+        self.assertEqual(argv[index + 1 : index + 3], ["hosts.nix", "nodes"])
+
+    def test_json(self):
+        run = belay("plan", "gw", "--json")
+        self.assertEqual(run.code, 0, run.err)
+        [line] = run.out.splitlines()
+        plan = json.loads(line)
+        self.assertEqual(plan["type"], "plan")
+        [gw] = plan["hosts"]
+        self.assertEqual(gw["address"], "gw.tail.example.net")
+        self.assertEqual(gw["wave"], 900)
+        self.assertEqual(gw["build"], "target")
+        self.assertEqual(gw["protection"], "none")
+
+    def test_host_without_belay_enable(self):
+        run = belay("plan", "laptop")
+        self.assertEqual(run.code, 2)
+        self.assertIn("belay.enable", run.err)
+        self.assertEqual(run.out, "")
+
+    def test_no_selector_lists_hosts(self):
+        run = belay("plan")
+        self.assertEqual(run.code, 2)
+        self.assertIn("canary, gw, web-1, web-2", run.err)
+
+    def test_selector_matching_nothing(self):
+        for selector in ["nope", "db-*", "@db"]:
+            run = belay("plan", "gw", selector)
+            self.assertEqual(run.code, 2, selector)
+            self.assertIn(selector, run.err)
+
+    def test_protocol_mismatch(self):
+        run = belay("plan", "--all", inventory="inventory-old-engine.json")
+        self.assertEqual(run.code, 3)
+        self.assertIn("`gw` speaks 7, 8", run.err)
+        self.assertIn("this belay speaks 1", run.err)
+        self.assertEqual(run.out, "")
+        self.assertEqual(run.ssh(), [])
+        self.assertEqual(
+            belay("plan", "web-1", inventory="inventory-old-engine.json").code, 0
+        )
+
+    def test_failed_evaluation(self):
+        run = belay("plan", "gw", env={"STUB_NIX_EXIT": "1"})
+        self.assertEqual(run.code, 1)
+        self.assertIn("stub evaluation failed", run.err)
+        self.assertIn("nix eval", run.err)
+
+    def test_apply_reads_only_deploy_facts(self):
+        [argv] = belay("plan", "--all").nix("eval")
+        apply = argv[argv.index("--apply") + 1]
+        with tempfile.TemporaryDirectory() as scratch:
+            evaluated = subprocess.run(
+                [
+                    REAL_NIX,
+                    "--store",
+                    "dummy://",
+                    "--extra-experimental-features",
+                    "nix-command",
+                    "eval",
+                    "--impure",
+                    "--json",
+                    "--expr",
+                    f"({apply}) (import {FIXTURES / 'configurations.nix'})",
+                ],
+                check=False,
+                env={
+                    "HOME": scratch,
+                    "NIX_STATE_DIR": scratch,
+                    "NIX_CONF_DIR": scratch,
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(evaluated.returncode, 0, evaluated.stderr)
+            inventory = Path(scratch) / "inventory.json"
+            inventory.write_text(evaluated.stdout)
+            fixture = hosts()
+            fixture["gw-a"] = fixture["gw.tail.example.net"]
+            run = belay(
+                "plan",
+                "--all",
+                env={"STUB_NIX_OUTPUT": str(inventory)},
+                fixture=fixture,
+            )
+        self.assertEqual(run.code, 0, run.err)
+        self.assertEqual(
+            [row[:3] for row in table(run.out)[1:]],
+            [["0", "web-1", "web-1"], ["900", "gw", "gw-a"]],
+        )
+
+
+def plan_rows(run):
+    [line] = run.out.splitlines()
+    return {row["host"]: row for row in json.loads(line)["hosts"]}
+
+
+class Reach(unittest.TestCase):
+    def test_plan_reaches_every_host_over_a_fresh_connection(self):
+        run = belay("plan", "--all", "--json")
+        self.assertEqual(run.code, 0, run.err)
+        base = ["ConnectTimeout=10", "ServerAliveInterval=5", "ServerAliveCountMax=3"]
+        fresh = base + ["ControlMaster=no", "ControlPath=none"]
+        calls = run.ssh()
+        self.assertEqual(
+            [call["address"] for call in calls],
+            ["canary", "web-1", "web-2", "gw.tail.example.net"],
+        )
+        for call in calls:
+            self.assertEqual(call["options"], fresh)
+            self.assertEqual(call["command"][:2], ["sh", "-c"])
+        self.assertEqual([call["user"] for call in calls], [None, None, "deploy", None])
+        self.assertEqual(run.nix("build"), [])
+        self.assertEqual(run.nix("copy"), [])
+
+    def test_plan_shows_the_build_side_reason_and_protection(self):
+        rows = plan_rows(belay("plan", "--all", "--json"))
+        self.assertEqual(rows["canary"]["build"], "local")
+        self.assertIn("root", rows["canary"]["build_reason"])
+        self.assertEqual(rows["canary"]["protection"], "oneshot")
+        self.assertEqual(rows["web-1"]["build"], "local")
+        self.assertIn("buildOn = local", rows["web-1"]["build_reason"])
+        self.assertIsNone(rows["web-1"]["protection"])
+        self.assertIn("signing key", rows["web-2"]["build_reason"])
+        self.assertEqual(rows["gw"]["build"], "target")
+        self.assertIn("buildOn = target", rows["gw"]["build_reason"])
+        self.assertEqual(rows["gw"]["protection"], "none")
+
+    def test_trust_probe_decisions(self):
+        def side(fixture, **kwargs):
+            row = plan_rows(
+                belay("plan", "web-2", "--json", fixture=fixture, **kwargs)
+            )["web-2"]
+            return row["build"], row["build_reason"]
+
+        self.assertEqual(side(hosts(web_2={"uid": 0}))[0], "local")
+        build, reason = side(hosts(web_2={"trusted": True, "keys": []}))
+        self.assertEqual(build, "local")
+        self.assertIn("trusted user", reason)
+        build, reason = side(hosts(web_2={"keys": [CACHE_KEY]}))
+        self.assertEqual(build, "target")
+        self.assertIn("does not accept", reason)
+        build, reason = side(hosts(), settings={"schema": 1})
+        self.assertEqual(build, "target")
+        self.assertIn("does not accept", reason)
+        build, reason = side(hosts(), env={"STUB_NIX_SYSTEM": "aarch64-linux"})
+        self.assertEqual(build, "target")
+        self.assertIn("x86_64-linux", reason)
+
+    def test_the_trust_probe_asks_the_daemon_as_the_login_user(self):
+        run = belay("plan", "web-2", fixture=hosts(web_2={"keys": [CACHE_KEY]}))
+        [info] = run.nix("info")
+        self.assertIn("ssh-ng://deploy@web-2", info)
+        self.assertIn("--json", info)
+        [call] = [c for c in run.calls if c["program"] == "nix" and "info" in c["argv"]]
+        self.assertIn("ServerAliveInterval=5", call["env"]["NIX_SSHOPTS"])
+        self.assertEqual(belay("plan", "canary").nix("info"), [])
+
+    def test_a_pending_trial_refuses_before_any_build(self):
+        run = belay(
+            "build", "--all", fixture=hosts(canary={"engine": awaiting_confirm()})
+        )
+        self.assertEqual(run.code, 3, run.err)
+        self.assertIn("20261221T101500Z", run.err)
+        self.assertIn("belay confirm canary", run.err)
+        self.assertEqual(run.out, "")
+        self.assertEqual(run.nix("build"), [])
+        self.assertEqual(run.nix("copy"), [])
+        self.assertEqual(
+            belay(
+                "plan", "canary", fixture=hosts(canary={"engine": awaiting_confirm()})
+            ).code,
+            3,
+        )
+
+    def test_an_unreachable_host_refuses_before_any_build(self):
+        run = belay("build", "--all", fixture=hosts(web_1={"unreachable": True}))
+        self.assertEqual(run.code, 3, run.err)
+        self.assertIn("web-1", run.err)
+        self.assertIn("Connection refused", run.err)
+        self.assertEqual(run.nix("build"), [])
+        self.assertEqual(run.nix("eval")[1:], [])
+
+
+class Build(unittest.TestCase):
+    def test_builds_locally_once_and_copies_each_closure(self):
+        run = belay("build", "--all")
+        self.assertEqual(run.code, 0, run.err)
+        [build] = run.nix("build")
+        drvs = [word.removesuffix("^out") for word in build if word.endswith("^out")]
+        self.assertEqual(
+            sorted(drvs),
+            sorted(TOPLEVELS[host]["drv"] for host in ["canary", "web-1", "web-2"]),
+        )
+        self.assertIn("--no-link", build)
+        self.assertIn("--print-out-paths", build)
+        copies = {argv[argv.index("--to") + 1]: argv for argv in run.nix("copy")}
+        self.assertEqual(
+            sorted(copies),
+            [
+                "ssh-ng://canary",
+                "ssh-ng://deploy@web-2",
+                "ssh-ng://gw.tail.example.net",
+                "ssh-ng://web-1",
+            ],
+        )
+        for url in ["ssh-ng://canary", "ssh-ng://web-1"]:
+            self.assertIn("--no-check-sigs", copies[url])
+        self.assertNotIn("--no-check-sigs", copies["ssh-ng://deploy@web-2"])
+        for url in ["ssh-ng://canary", "ssh-ng://web-1", "ssh-ng://deploy@web-2"]:
+            self.assertIn("--substitute-on-destination", copies[url])
+        for host in TOPLEVELS:
+            self.assertIn(TOPLEVELS[host]["out"], run.out)
+        for call in run.calls:
+            if call["program"] == "nix" and "copy" in call["argv"]:
+                self.assertIn("ServerAliveCountMax=3", call["env"]["NIX_SSHOPTS"])
+
+    def test_the_target_lane_copies_the_derivation_and_builds_there(self):
+        run = belay("build", "gw")
+        self.assertEqual(run.code, 0, run.err)
+        [copy] = run.nix("copy")
+        self.assertIn("--derivation", copy)
+        self.assertEqual(copy[-1], TOPLEVELS["gw"]["drv"])
+        remote = run.ssh()[-1]
+        self.assertEqual(remote["address"], "gw.tail.example.net")
+        self.assertNotIn("ControlMaster=no", remote["options"])
+        self.assertEqual(remote["command"][0], "nix")
+        self.assertIn(TOPLEVELS["gw"]["drv"] + "^out", remote["command"])
+        self.assertIn("buildOn = target", run.err)
+        self.assertIn(TOPLEVELS["gw"]["out"], run.out)
+
+    def test_untrusted_host_is_built_on_the_target_with_the_reason(self):
+        run = belay("build", "web-2", fixture=hosts(web_2={"keys": [CACHE_KEY]}))
+        self.assertEqual(run.code, 0, run.err)
+        self.assertIn("web-2", run.err)
+        self.assertIn("does not accept", run.err)
+        self.assertEqual(run.nix("build"), [])
+        [copy] = run.nix("copy")
+        self.assertIn("--derivation", copy)
+
+    def test_signature_rejection_falls_back_to_a_target_build(self):
+        run = belay("build", "web-2", fixture=hosts(web_2={"rejects_signatures": True}))
+        self.assertEqual(run.code, 0, run.err)
+        self.assertIn("signature", run.err)
+        copies = run.nix("copy")
+        self.assertEqual(len(copies), 2)
+        self.assertNotIn("--derivation", copies[0])
+        self.assertIn("--derivation", copies[1])
+        remote = run.ssh()[-1]
+        self.assertIn(TOPLEVELS["web-2"]["drv"] + "^out", remote["command"])
+        self.assertIn(TOPLEVELS["web-2"]["out"], run.out)
+
+    def test_nothing_is_activated_and_no_password_is_asked(self):
+        password_log = None
+        with tempfile.TemporaryDirectory() as scratch:
+            password_log = Path(scratch) / "password-command-ran"
+            settings = {
+                "schema": 1,
+                "sudo": {"passwordCommand": ["touch", str(password_log)]},
+            }
+            run = belay("build", "--all", settings=settings)
+            self.assertEqual(run.code, 0, run.err)
+            self.assertFalse(password_log.exists())
+        for call in run.ssh():
+            words = " ".join(call["command"])
+            self.assertNotIn("sudo", words)
+            self.assertNotIn("belay-host start", words)
+            self.assertNotIn("switch-to-configuration", words)
+
+    def test_json(self):
+        run = belay("build", "gw", "web-1", "--json")
+        self.assertEqual(run.code, 0, run.err)
+        [line] = run.out.splitlines()
+        built = json.loads(line)
+        self.assertEqual(built["type"], "build")
+        by_host = {host["host"]: host for host in built["hosts"]}
+        self.assertEqual(by_host["gw"]["toplevel"], TOPLEVELS["gw"]["out"])
+        self.assertEqual(by_host["gw"]["build"], "target")
+        self.assertEqual(by_host["web-1"]["build"], "local")
+
+    def test_a_failed_build_exits_1(self):
+        run = belay("build", "web-1", env={"STUB_NIX_BUILD_EXIT": "1"})
+        self.assertEqual(run.code, 1, run.err)
+        self.assertIn("web-1", run.err)
+        self.assertEqual(run.nix("copy"), [])
+
+
+class Usage(unittest.TestCase):
+    def test_usage_errors_exit_2(self):
+        for args in [
+            [],
+            ["frobnicate"],
+            ["plan", "--bogus"],
+            ["plan", "--all", "gw"],
+            ["plan", "gw", "--flake", ".", "--file", "x.nix", "--attr", "a"],
+            ["deploy", "gw", "--restart", "sometimes"],
+            ["confirm"],
+            ["exec", "gw"],
+        ]:
+            run = belay(*args)
+            self.assertEqual(run.code, 2, (args, run.err))
+            self.assertIn("belay --help", run.err)
+            self.assertEqual(run.calls, [], args)
+
+    def test_help(self):
+        run = belay("--help")
+        self.assertEqual(run.code, 0)
+        self.assertIn("belay deploy", run.out)
+
+
+class Settings(unittest.TestCase):
+    def test_mk_deploy_bakes_the_settings(self):
+        wrapper = Path(CONFIGURED).read_text()
+        self.assertIn("BELAY_SETTINGS", wrapper)
+        self.assertIn(SETTINGS_FILE, wrapper)
+        settings = json.loads(Path(SETTINGS_FILE).read_text())
+        self.assertEqual(settings["schema"], 1)
+        self.assertEqual(settings["hooks"]["beforeRun"], {"clean": ["true"]})
+        self.assertEqual(settings["sudo"]["passwordCommand"], ["pw", "--batch"])
+        self.assertEqual(settings["build"]["signingPublicKeyFile"], "/etc/nix/key.pub")
+        run = belay("plan", "gw", program=CONFIGURED)
+        self.assertEqual(run.code, 0, run.err)
+
+    def test_unknown_schema_asks_to_update_belay(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            settings = Path(scratch) / "settings.json"
+            settings.write_text('{"schema": 99}')
+            run = belay("plan", "gw", env={"BELAY_SETTINGS": str(settings)})
+        self.assertEqual(run.code, 3)
+        self.assertIn("update belay", run.err)
+        self.assertEqual(run.calls, [])

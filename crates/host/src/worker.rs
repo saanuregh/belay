@@ -1,0 +1,293 @@
+//! The trial's worker (`belay-trial-<id>.service`): runs the `beforeTrial` hooks, activates the
+//! new system, arms the confirm timer, and then judges the checks every 2 seconds until the trial
+//! is decided.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use belay_host::Error;
+use belay_host::checks::{self, CheckKind, CheckSample, CheckState};
+use belay_host::config::{BelayConfig, CheckConfig, FailedUnits};
+use belay_host::decide::{Activation, Decision, Observations, decide, newly_failed, next_window};
+use belay_host::script::{self, Transient};
+use belay_host::state::TrialState;
+use belay_protocol::{ConfirmMode, DecisionLink, Goal, Phase, Refusal, RefusalReason, units};
+
+use crate::systemd;
+use crate::trial::{TrialDir, switch_command};
+
+const ROUND: Duration = Duration::from_secs(2);
+
+/// `/run/belay/<id>/activation`: the new system's `switch-to-configuration test` status, or
+/// `signal`, written once it ends, so the shim can return the real activation's status.
+pub const ACTIVATION_FILE: &str = "activation";
+
+/// The new system's hook units at one point, as transient units for this trial.
+pub fn hooks(new: &str, units: &[String], id: &str) -> Result<Vec<Transient>, Error> {
+    units
+        .iter()
+        .map(|unit| {
+            let path = Path::new(new).join("etc/systemd/system").join(unit);
+            let text = fs::read_to_string(&path).map_err(Error::io("read", &path))?;
+            script::hook(unit, &text, id).map_err(|message| Error::Invalid { path, message })
+        })
+        .collect()
+}
+
+/// Runs hooks in order; the first failure ends the run with what it printed.
+pub fn run_hooks(hooks: &[Transient]) -> Result<(), String> {
+    for hook in hooks {
+        let args = hook.systemd_run_args();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match systemd::capture(std::process::Command::new("systemd-run").args(&args)) {
+            Ok(ran) if ran.success() => {}
+            Ok(ran) => {
+                return Err(format!(
+                    "{} failed with {}:\n{}",
+                    hook.unit,
+                    systemd::status_text(ran.code),
+                    ran.output()
+                ));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
+/// `belay-host worker ID`.
+pub fn worker(id: &str) -> Result<i32, Error> {
+    let dir = TrialDir::new(id);
+    let mut state = dir.state()?;
+    let config = BelayConfig::read(Path::new(&state.new))?;
+    let activation = if state.skip_activation {
+        Activation::Exited(0)
+    } else {
+        let before = hooks(&state.new, &config.hooks.before_trial, id)?;
+        if let Err(output) = run_hooks(&before) {
+            return refuse(&dir, state, RefusalReason::BeforeTrialHook, output);
+        }
+        let status = switch_command(&state.new, "test", &state.environment)
+            .status()
+            .map_err(|source| Error::Command {
+                command: format!("{}/bin/switch-to-configuration test", state.new),
+                message: format!("cannot run: {source}"),
+            })?;
+        let path = dir.file(ACTIVATION_FILE);
+        let text = status
+            .code()
+            .map_or("signal".into(), |code| code.to_string());
+        fs::write(&path, text).map_err(Error::io("write", &path))?;
+        match status.code() {
+            Some(code) => Activation::Exited(code),
+            None => Activation::Killed,
+        }
+    };
+    if dir.decision()?.is_some() {
+        return Ok(0);
+    }
+    // The confirm timer is active before the activation timer stops, so a timer always runs.
+    systemd::systemctl(&["start", "--", &units::rollback_confirm_timer(id)])?;
+    systemd::stop(&[&units::rollback_activation_timer(id)])?;
+    state.phase = Phase::Checking;
+    dir.write_state(&state)?;
+
+    let mut acted = false;
+    while dir.decision()?.is_none() {
+        let round = Instant::now();
+        let (samples, outputs) = sample(&config.checks);
+        let failed = match systemd::failed_units() {
+            Ok(failed) => failed,
+            Err(error) => {
+                eprintln!("belay-host: {error}; judging this round without failed units");
+                Vec::new()
+            }
+        };
+        let new_failed = newly_failed(&state.failed_before, &failed);
+        let observations = Observations {
+            activation: activation.clone(),
+            checks: samples,
+            new_failed_units: new_failed.clone(),
+            now_mono: systemd::monotonic_now(),
+        };
+        let decision = decide(&state, &observations);
+        state.window = next_window(state.window.as_ref(), &observations);
+        state.checks = observations
+            .checks
+            .iter()
+            .map(CheckSample::report)
+            .collect();
+        write_outputs(&dir, &outputs)?;
+        if !acted {
+            state.message = (state.failed_units == FailedUnits::Warn && !new_failed.is_empty())
+                .then(|| format!("units failed during the trial: {}", new_failed.join(", ")));
+        }
+        match decision {
+            _ if acted => {}
+            Decision::Wait => state.phase = Phase::Checking,
+            Decision::Healthy if state.confirm == ConfirmMode::SelfConfirm => {
+                state.phase = Phase::Confirming;
+                dir.write_state(&state)?;
+                systemd::run("systemd-run", &confirm_unit_args(&state, false))?;
+                acted = true;
+            }
+            Decision::Healthy => state.phase = Phase::AwaitingConfirm,
+            Decision::RollBack(reason) => {
+                let mut message = reason;
+                if !new_failed.is_empty() && !message.contains("units failed") {
+                    message.push_str(&format!(
+                        "; units failed during the trial: {}",
+                        new_failed.join(", ")
+                    ));
+                }
+                eprintln!("belay-host: rolling back: {message}");
+                state.message = Some(message);
+                state.phase = Phase::RollingBack;
+                dir.write_state(&state)?;
+                systemd::start_no_block(&units::rollback_service(id))?;
+                acted = true;
+            }
+            Decision::Fail(reason) => {
+                return refuse(&dir, state, RefusalReason::InitInterface, reason);
+            }
+        }
+        dir.write_state(&state)?;
+        while round.elapsed() < ROUND && dir.decision()?.is_none() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Ok(0)
+}
+
+/// `systemd-run` arguments of the confirm unit; `wait` blocks until it ends and returns its status.
+pub fn confirm_unit_args(state: &TrialState, wait: bool) -> Vec<String> {
+    vec![
+        "--quiet".to_string(),
+        if wait { "--wait" } else { "--no-block" }.into(),
+        "--collect".into(),
+        format!("--unit={}", units::confirm_service(&state.id)),
+        format!("--description=belay: confirm trial {}", state.id),
+        "--service-type=oneshot".into(),
+        "--".into(),
+        format!("{}/bin/belay-host", state.new),
+        "confirm-unit".into(),
+        state.id.clone(),
+    ]
+}
+
+/// Ends a trial before anything was activated, or with nothing to undo: claims the decision so
+/// no timer rolls back, and records the refusal.
+fn refuse(
+    dir: &TrialDir,
+    mut state: TrialState,
+    reason: RefusalReason,
+    output: String,
+) -> Result<i32, Error> {
+    let id = &state.id;
+    systemd::stop(&[
+        &units::rollback_activation_timer(id),
+        &units::rollback_confirm_timer(id),
+    ])?;
+    if let Some(held) = dir.claim(DecisionLink::RollingBack)? {
+        eprintln!(
+            "belay-host: the trial was already decided ({held:?}); not recording the refusal"
+        );
+        return Ok(0);
+    }
+    eprintln!("belay-host: refused: {output}");
+    state.message = Some("nothing was activated".into());
+    // A `switch` whose init interface changed takes effect at the next boot: kept for it, staged
+    // behind a one-time entry when the protection defers, as `--goal boot` does.
+    if reason == RefusalReason::InitInterface && state.goal == Goal::Switch {
+        let target = state.parent.as_deref().unwrap_or(&state.new);
+        state.message = Some(
+            match crate::loader::keep(
+                &state.new,
+                target,
+                &state.environment,
+                crate::loader::Activated::No,
+            ) {
+                Ok(kept) if kept.boot.staged.is_some() => format!(
+                    "nothing was activated; {} is staged for the next boot",
+                    state.new
+                ),
+                Ok(_) => format!(
+                    "nothing was activated; {} is the boot default from the next boot",
+                    state.new
+                ),
+                Err(error) => format!(
+                    "nothing was activated, and {} could not be kept for the next boot: {error}",
+                    state.new
+                ),
+            },
+        );
+    }
+    state.refusal = Some(Refusal { reason, output });
+    state.phase = Phase::RolledBack;
+    dir.write_state(&state)?;
+    Ok(0)
+}
+
+/// One round of every check. A oneshot check is started again and its output kept.
+pub fn sample(checks: &[CheckConfig]) -> (Vec<CheckSample>, BTreeMap<String, String>) {
+    let mut samples = Vec::new();
+    let mut outputs = BTreeMap::new();
+    for check in checks {
+        let mut output = String::new();
+        let sampled = sample_one(check, &mut output);
+        samples.push(sampled.unwrap_or_else(|message| CheckSample {
+            name: check.name.clone(),
+            unit: check.unit.clone(),
+            kind: CheckKind::LongRunning,
+            state: CheckState::Pending(message),
+            n_restarts: 0,
+            active_enter_mono: 0,
+        }));
+        if !output.is_empty() {
+            outputs.insert(check.name.clone(), output);
+        }
+    }
+    (samples, outputs)
+}
+
+fn sample_one(check: &CheckConfig, output: &mut String) -> Result<CheckSample, String> {
+    let unit = check.unit.as_str();
+    let mut properties = systemd::show(unit, checks::PROPERTIES).map_err(|e| e.to_string())?;
+    if checks::kind(&properties) == CheckKind::Rerun {
+        // Clears the last round's failure and the start limit, so neither decides this round.
+        let _ = systemd::capture(std::process::Command::new("systemctl").args([
+            "reset-failed",
+            "--",
+            unit,
+        ]));
+        let cursor = systemd::journal_cursor();
+        let _ =
+            systemd::capture(std::process::Command::new("systemctl").args(["start", "--", unit]));
+        if let Some(cursor) = cursor {
+            *output = systemd::journal_since(unit, &cursor);
+        }
+        properties = systemd::show(unit, checks::PROPERTIES).map_err(|e| e.to_string())?;
+    }
+    checks::sample(&check.name, unit, &properties)
+}
+
+/// Check output stays readable by root only; `status` shows it to root.
+fn write_outputs(dir: &TrialDir, outputs: &BTreeMap<String, String>) -> Result<(), Error> {
+    let path = dir.file("check-output.json");
+    let temporary = dir.file("check-output.json.tmp");
+    let text = serde_json::to_vec(outputs).map_err(Error::json(&path))?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temporary)
+        .map_err(Error::io("create", &temporary))?;
+    file.write_all(&text)
+        .map_err(Error::io("write", &temporary))?;
+    fs::rename(&temporary, &path).map_err(Error::io("replace", &path))
+}

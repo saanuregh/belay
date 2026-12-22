@@ -1,0 +1,442 @@
+//! Driving one host's trial: start it, poll it, and when it awaits its confirm, prove a fresh
+//! login and the outside-in checks before confirming it over a new connection.
+//!
+//! On any failure the deployer does nothing and lets the host's timer roll the trial back; it
+//! sends `rollback` only when the run is interrupted.
+
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use belay_protocol::{CheckStatus, Phase, RefusalReason, Report, ResultKind, exit};
+
+use crate::cli::DeployGoal;
+use crate::engine::{self, Answer};
+use crate::interrupt;
+use crate::inventory::Host;
+use crate::report::{Outcome, word};
+use crate::session::Session;
+use crate::ssh::{self, Connection, Stderr};
+
+/// How often a trial is polled.
+pub const POLL: Duration = Duration::from_secs(3);
+/// The deployer starts no confirm when the confirm timer has less than this left, read again
+/// right before it, so it does not start one it may not finish. The decision link keeps the host
+/// safe either way: of a confirm and the rollback, the first to claim it wins.
+const CONFIRM_MARGIN: u64 = 30;
+/// How long past the trial's last known deadline the deployer keeps trying to reach a silent host.
+const CONTACT_GRACE: Duration = Duration::from_secs(120);
+
+/// How one host's trial ended.
+#[derive(Debug)]
+pub struct Driven {
+    pub outcome: Outcome,
+    /// The trial column: `kept`, `unchanged`, `rolled-back`, `refused`, `needs-human`,
+    /// `interrupted`.
+    pub trial: &'static str,
+    /// The engine's last report.
+    pub report: Option<Report>,
+    pub message: Option<String>,
+}
+
+impl Driven {
+    fn new(outcome: Outcome, trial: &'static str, report: Option<Report>, message: String) -> Self {
+        Driven {
+            outcome,
+            trial,
+            report,
+            message: Some(message),
+        }
+    }
+}
+
+/// Where and what a trial runs.
+pub struct Trial<'a> {
+    pub session: &'a Session,
+    pub host: &'a Host,
+    /// The address that starts the trial; it must also confirm it.
+    pub address: &'a str,
+    pub new: &'a str,
+}
+
+impl Trial<'_> {
+    fn name(&self) -> &str {
+        &self.host.name
+    }
+
+    fn see_status(&self) -> String {
+        format!("see `belay status {}`", self.name())
+    }
+
+    fn call(&self, connection: Connection, args: &[&str], root: bool) -> Option<Answer> {
+        match engine::call(self.session, self.name(), connection, self.new, args, root) {
+            Ok(answer) => Some(answer),
+            Err(error) => {
+                eprintln!("belay: {}: {error}", self.name());
+                None
+            }
+        }
+    }
+
+    /// Starts the trial and follows it until it is decided.
+    pub fn drive(&self, goal: DeployGoal) -> Driven {
+        let mut args = vec!["start", "--confirm", "remote"];
+        if goal == DeployGoal::Boot {
+            args.extend(["--goal", "boot"]);
+        }
+        let Some(start) = self.call(Connection::Shared, &args, true) else {
+            return Driven::new(
+                Outcome::Refused,
+                "refused",
+                None,
+                format!("could not run the engine's `start`; {}", self.see_status()),
+            );
+        };
+        // Ctrl-C while `start` ran: ssh let it finish, so a trial it started is rolled back now.
+        if interrupt::interrupted()
+            && start
+                .report
+                .as_ref()
+                .is_some_and(|report| report.trial.is_some())
+        {
+            return self.interrupted();
+        }
+        match (start.code(), start.report.as_ref()) {
+            (Some(exit::OK), Some(report)) if report.result == ResultKind::Unchanged => Driven {
+                outcome: Outcome::Done,
+                trial: "unchanged",
+                report: start.report,
+                message: None,
+            },
+            (Some(exit::OK), Some(report)) => match &report.trial {
+                Some(trial) => {
+                    eprintln!(
+                        "belay: {}: trial {} started ({}); waiting for its checks",
+                        self.name(),
+                        trial.id,
+                        word(&report.result)
+                    );
+                    let id = trial.id.clone();
+                    let left = trial.seconds_left;
+                    self.follow(&id, left)
+                }
+                // `--goal boot` activates nothing: the new system is staged or committed for the
+                // next boot.
+                None if goal == DeployGoal::Boot => self.for_next_boot(report.clone()),
+                None => self.needs_human(start.report, "the engine started no trial"),
+            },
+            (Some(exit::NEEDS_REBOOT), _) if goal == DeployGoal::Switch => {
+                eprintln!(
+                    "belay: {}: the new system takes effect only after a reboot; staging it \
+                     with `--goal boot`",
+                    self.name()
+                );
+                self.drive(DeployGoal::Boot)
+            }
+            // `start` without `--wait` never exits 1: that is sudo or the login refusing.
+            (Some(exit::FAILED | exit::REFUSED | exit::USAGE | exit::NEEDS_REBOOT), report) => {
+                let why = match report.and_then(|report| report.refusal.as_ref()) {
+                    Some(refusal) => {
+                        format!("{}: {}", word(&refusal.reason), refusal.output.trim())
+                    }
+                    None => start.why(),
+                };
+                Driven::new(
+                    Outcome::Refused,
+                    "refused",
+                    start.report.clone(),
+                    format!("the engine refused the trial ({why})"),
+                )
+            }
+            _ if start.output.unreachable() => self.needs_human(
+                None,
+                &format!(
+                    "the connection broke while starting the trial ({})",
+                    start.why()
+                ),
+            ),
+            _ => self.needs_human(
+                start.report.clone(),
+                &format!("`start` failed ({})", start.why()),
+            ),
+        }
+    }
+
+    fn needs_human(&self, report: Option<Report>, what: &str) -> Driven {
+        Driven::new(
+            Outcome::NeedsHuman,
+            "needs-human",
+            report,
+            format!(
+                "{what}; the host's timers decide the trial; {}",
+                self.see_status()
+            ),
+        )
+    }
+
+    /// Polls the trial until it is decided, confirming it once it awaits its confirm and every
+    /// outside-in proof passes.
+    fn follow(&self, id: &str, seconds_left: Option<u64>) -> Driven {
+        let mut deadline = Instant::now() + Duration::from_secs(seconds_left.unwrap_or(600));
+        let mut failure: Option<String> = None;
+        let mut giving_up = false;
+        loop {
+            if interrupt::interrupted() {
+                return self.interrupted();
+            }
+            let status = self.call(Connection::Fresh, &["status"], false);
+            let report = status.as_ref().and_then(|answer| answer.report.clone());
+            let Some(report) = report else {
+                if Instant::now() > deadline + CONTACT_GRACE {
+                    let why = status.map_or_else(|| "no answer".to_string(), |answer| answer.why());
+                    return self.needs_human(None, &format!("lost contact with the host ({why})"));
+                }
+                interrupt::sleep(POLL);
+                continue;
+            };
+            let Some(trial) = report.trial.as_ref().filter(|trial| trial.id == id) else {
+                return self
+                    .needs_human(Some(report), &format!("trial {id} is gone from the host"));
+            };
+            if let Some(left) = trial.seconds_left {
+                deadline = Instant::now() + Duration::from_secs(left);
+            }
+            match trial.phase {
+                Phase::Confirmed => return self.kept(report),
+                Phase::RolledBack => return self.rolled_back(report, failure),
+                Phase::AwaitingConfirm if !giving_up => {
+                    if trial.seconds_left.is_some_and(|left| left < CONFIRM_MARGIN) {
+                        giving_up = true;
+                        eprintln!(
+                            "belay: {}: not confirming with less than {CONFIRM_MARGIN} s left; \
+                             the host's timer rolls the trial back",
+                            self.name()
+                        );
+                    } else {
+                        match self.try_confirm(id) {
+                            Ok(driven) => return driven,
+                            Err(why) => failure = Some(why),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            interrupt::sleep(POLL);
+        }
+    }
+
+    /// A fresh login, the outside-in checks, then `confirm` over a new connection. `Err` says
+    /// why the trial was not confirmed this round.
+    pub fn try_confirm(&self, id: &str) -> Result<Driven, String> {
+        let login = self.session.run(
+            self.name(),
+            Connection::Fresh,
+            &["true".to_string()],
+            true,
+            Stderr::Capture,
+        );
+        match login {
+            Ok(output) if output.success() => {}
+            Ok(output) => {
+                let why = format!("a fresh login with sudo failed ({})", output.status());
+                eprintln!("belay: {}: {why}: {}", self.name(), output.stderr.trim());
+                return Err(why);
+            }
+            Err(error) => return Err(format!("a fresh login failed: {error}")),
+        }
+        outside_in(self.host, self.address)?;
+        interrupt::check().map_err(|error| error.to_string())?;
+        // The proofs take time and have no timeout of their own.
+        let left = self
+            .call(Connection::Fresh, &["status"], false)
+            .and_then(|answer| answer.report)
+            .and_then(|report| report.trial.filter(|trial| trial.id == id))
+            .and_then(|trial| trial.seconds_left);
+        if left.is_some_and(|left| left < CONFIRM_MARGIN) {
+            let why = format!("less than {CONFIRM_MARGIN} s were left after the proofs");
+            eprintln!("belay: {}: not confirming: {why}", self.name());
+            return Err(why);
+        }
+        let Some(confirm) = self.call(Connection::Fresh, &["confirm", "--id", id], true) else {
+            return Err("could not run the engine's `confirm`".to_string());
+        };
+        let failed = confirm.why();
+        match (confirm.code(), confirm.report) {
+            (Some(exit::OK), Some(report)) => Ok(self.kept(report)),
+            (Some(exit::FAILED), Some(report)) => Ok(self.rolled_back(report, None)),
+            (Some(exit::NEEDS_HUMAN), report) => {
+                let what = report
+                    .as_ref()
+                    .and_then(|report| report.trial.as_ref()?.message.clone())
+                    .unwrap_or_else(|| "the confirm did not finish cleanly".to_string());
+                Ok(self.needs_human(report, &what))
+            }
+            (code, _) => {
+                let why = match code {
+                    Some(exit::PENDING) => {
+                        "the engine says the trial is not healthy yet".to_string()
+                    }
+                    _ => format!("`confirm` failed ({failed})"),
+                };
+                eprintln!("belay: {}: {why}", self.name());
+                Err(why)
+            }
+        }
+    }
+
+    /// The trial is confirmed. A confirm whose keep failed (the new system runs but is not the
+    /// boot default) needs a human, with the engine's message.
+    fn kept(&self, report: Report) -> Driven {
+        let trial = report.trial.as_ref();
+        let message = trial.and_then(|trial| trial.message.clone());
+        if let Some(code) = trial
+            .and_then(|trial| trial.confirm_exit)
+            .filter(|code| *code != exit::OK)
+        {
+            let what =
+                message.unwrap_or_else(|| format!("the confirm ended with exit status {code}"));
+            return self.needs_human(Some(report), &what);
+        }
+        Driven {
+            outcome: Outcome::Done,
+            trial: "kept",
+            report: Some(report),
+            message,
+        }
+    }
+
+    /// The new system waits for the next boot: kept by `--goal boot`, or by a trial whose
+    /// switch found that it takes effect only after a reboot. The engine reports the restart it
+    /// owes; the restart policy decides next.
+    fn for_next_boot(&self, report: Report) -> Driven {
+        Driven {
+            outcome: Outcome::Done,
+            trial: "staged",
+            report: Some(report),
+            message: None,
+        }
+    }
+
+    fn rolled_back(&self, report: Report, failure: Option<String>) -> Driven {
+        let trial = report.trial.as_ref();
+        if report
+            .refusal
+            .as_ref()
+            .is_some_and(|refusal| refusal.reason == RefusalReason::InitInterface)
+        {
+            return self.for_next_boot(report);
+        }
+        if let Some(refusal) = &report.refusal {
+            let message = format!(
+                "refused before activation ({}: {})",
+                word(&refusal.reason),
+                refusal.output.trim()
+            );
+            return Driven::new(Outcome::Refused, "refused", Some(report), message);
+        }
+        let why = failure
+            .or_else(|| trial.and_then(|trial| trial.message.clone()))
+            .or_else(|| {
+                let failed: Vec<&str> = trial?
+                    .checks
+                    .iter()
+                    .filter(|check| check.state == CheckStatus::Failed)
+                    .map(|check| check.name.as_str())
+                    .collect();
+                (!failed.is_empty()).then(|| format!("checks failed: {}", failed.join(", ")))
+            })
+            .unwrap_or_else(|| "the trial failed".to_string());
+        let clean = trial
+            .and_then(|trial| trial.rollback.as_ref())
+            .is_some_and(|rollback| rollback.clean);
+        let where_ = runs_and_boots(&report);
+        if clean {
+            let message = format!(
+                "{why}; the host rolled back: {where_}; data changed during the trial stays; {}",
+                self.see_status()
+            );
+            Driven::new(Outcome::RolledBack, "rolled-back", Some(report), message)
+        } else {
+            let message = format!(
+                "{why}; the rollback did not finish cleanly: {where_}; {}",
+                self.see_status()
+            );
+            Driven::new(Outcome::NeedsHuman, "needs-human", Some(report), message)
+        }
+    }
+
+    /// Tells the host to roll the trial back because the run was interrupted.
+    fn interrupted(&self) -> Driven {
+        eprintln!(
+            "belay: {}: interrupted; telling the host to roll back",
+            self.name()
+        );
+        let answer = self.call(Connection::Fresh, &["rollback"], true);
+        let message = match answer.as_ref().and_then(|answer| answer.report.as_ref()) {
+            Some(report) => format!(
+                "interrupted; told the host to roll back: {}; {}",
+                runs_and_boots(report),
+                self.see_status()
+            ),
+            None => format!(
+                "interrupted; could not tell the host to roll back ({}); its timer rolls the \
+                 trial back; {}",
+                answer
+                    .as_ref()
+                    .map_or_else(|| "no answer".to_string(), Answer::why),
+                self.see_status()
+            ),
+        };
+        Driven::new(
+            Outcome::Interrupted,
+            "interrupted",
+            answer.and_then(|answer| answer.report),
+            message,
+        )
+    }
+}
+
+/// Runs the host's outside-in checks on this machine, in name order. `Err` names the first that
+/// failed; its output goes to stderr.
+pub fn outside_in(host: &Host, address: &str) -> Result<(), String> {
+    for (name, check) in &host.deploy.checks {
+        let argv: Vec<String> = check
+            .command
+            .iter()
+            .map(|word| {
+                word.replace("{host}", &host.name)
+                    .replace("{address}", address)
+            })
+            .collect();
+        let Some((program, arguments)) = argv.split_first() else {
+            return Err(format!(
+                "the outside-in check `{name}` has an empty command"
+            ));
+        };
+        let mut command = Command::new(program);
+        command.args(arguments);
+        let output = ssh::capture(command, program, None, Stderr::Capture)
+            .map_err(|error| format!("the outside-in check `{name}` could not run: {error}"))?;
+        if !output.success() {
+            for line in output.stdout.lines().chain(output.stderr.lines()) {
+                eprintln!("belay: {}: check {name}: {line}", host.name);
+            }
+            return Err(format!(
+                "the outside-in check `{name}` failed ({})",
+                output.status()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `runs …, boots …` from a report, for messages.
+pub fn runs_and_boots(report: &Report) -> String {
+    format!(
+        "runs {}, boots {}",
+        report.running,
+        report
+            .boot_default
+            .as_deref()
+            .unwrap_or("an unknown system")
+    )
+}

@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""Stub password command: reads host names on stdin and prints `host=password` for every host
+in STUB_HOSTS whose sudo needs one, except those in STUB_PW_MISSING (comma-separated)."""
+
+import json
+import os
+import sys
+
+stdin = sys.stdin.read()
+with open(os.environ["STUB_LOG"], "a") as log:
+    record = {"program": "pw", "argv": sys.argv[1:], "env": dict(os.environ), "stdin": stdin}
+    log.write(json.dumps(record) + "\n")
+with open(os.environ["STUB_HOSTS"]) as file:
+    hosts = json.load(file)
+missing = os.environ.get("STUB_PW_MISSING", "").split(",")
+for name in stdin.split():
+    sudo = hosts.get(name, {}).get("sudo")
+    if sudo and sudo != "nopasswd" and name not in missing:
+        print(f"{name}={sudo}")

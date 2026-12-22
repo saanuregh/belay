@@ -1,0 +1,223 @@
+# shellcheck shell=sh disable=SC2123
+#@ SC2123 (assigning PATH) is off because `PATH=@TOOLS@` is filled with the old system's sw/bin.
+#@ The rollback script belay-host writes for each trial, rendered by `script::rollback_script`.
+#@ Lines starting `#@` are notes for this file only. `#@section NAME` starts a part that the
+#@ engine copies into the script, some parts only when the trial needs them, with each `@NAME@`
+#@ replaced by a value. All parts together are one valid sh script, so shellcheck reads them as
+#@ the engine assembles them.
+#@section header
+# Rolls back belay trial @TRIAL@ with the old system's tools only. Written by belay-host.
+set -u
+PATH=@TOOLS@
+NIXOS_NO_CHECK=1
+export PATH NIXOS_NO_CHECK
+id=@ID@
+dir=@DIR@
+old=@OLD@
+switch=@SWITCH@
+old_staged=@OLD_STAGED@
+lock=unknown
+#@section claim
+
+# The decision link: whoever creates it first decides the trial.
+claim() {
+  if ln -s rolling-back "$dir/decision" 2>/dev/null; then
+    exit 0
+  fi
+  decision=$(readlink "$dir/decision")
+  if [ "$decision" = confirmed ]; then
+    echo "trial $id was confirmed; nothing to roll back"
+    exit 1
+  fi
+  echo "trial $id is already decided ($decision); not rolling back again" >&2
+  exit 255
+}
+#@section locked-out
+
+# switch-to-configuration refuses at once when another run holds its lock.
+locked_out() {
+  while IFS= read -r line; do
+    case $line in *"Could not acquire lock"*) return 0 ;; esac
+  done <"$1"
+  return 1
+}
+#@section uptime
+
+# Whole seconds since boot: unlike the wall clock, they never step.
+uptime_seconds() {
+  read -r seconds _ </proc/uptime
+  echo "${seconds%%.*}"
+}
+#@section held-system
+#@ Only when the script reads the system profile: to restore it, or before a reboot.
+
+# The system a profile entry holds: the entry itself, or the system inside a wrapper that links to
+# its files, which deploy-rs makes. Every NixOS system has `nixos-version` at its top.
+held_system() {
+  version=$(readlink -e "$1/nixos-version") || return 1
+  echo "${version%/nixos-version}"
+}
+#@section restore-profile
+#@ Only when the system profile held the new system when the trial started.
+
+# Points the system profile back at the newest generation that holds the old system.
+restore_profile() {
+  best=
+  best_number=0
+  for link in /nix/var/nix/profiles/system-*-link; do
+    number=${link##*/system-}
+    number=${number%-link}
+    case $number in '' | *[!0-9]*) continue ;; esac
+    [ "$(held_system "$link")" = "$old" ] || continue
+    if [ "$number" -gt "$best_number" ]; then
+      best=$link
+      best_number=$number
+    fi
+  done
+  if [ -z "$best" ]; then
+    echo "no generation of the system profile holds $old; the profile stays" >&2
+    return 1
+  fi
+  ln -sfn "${best##*/}" "/nix/var/nix/profiles/.system-belay-$id" &&
+    mv -T "/nix/var/nix/profiles/.system-belay-$id" /nix/var/nix/profiles/system
+}
+#@section clear-oneshot
+#@ Only with `rollbackFailure = "reboot"`: the one-time entry of the staged record's loader,
+#@ cleared with the old system's tools.
+
+# A string field of the staged record, which belay-host writes on one line.
+staged_field() {
+  printf '%s\n' "$2" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"
+}
+
+# Clears the loader's one-time boot entry and checks that none is left.
+clear_oneshot() {
+  case $1 in
+    systemd-boot | limine)
+      var=/sys/firmware/efi/efivars/LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+      if [ -e "$var" ]; then
+        bootctl set-oneshot '' || return 1
+      fi
+      [ ! -e "$var" ]
+      ;;
+    grub)
+      env=/boot/grub/grubenv
+      [ -e "$env" ] || return 0
+      grub-editenv "$env" unset next_entry || return 1
+      ! grub-editenv "$env" list | grep -q '^next_entry=.'
+      ;;
+    *) return 0 ;;
+  esac
+}
+#@section record-start
+
+record() {
+  [ -e "$dir/rollback" ] && return 0
+  hooks=ok
+#@section record-hook
+#@ Once per afterRollback hook.
+  systemd-run @ARGS@ || hooks=failed
+#@section record-no-reboot
+  reboot=no
+#@section reboot-decision
+#@ Only with `rollbackFailure = "reboot"`. A failed rollback reboots once, and only when the proof
+#@ holds that the boot default is the old system. While a system is staged, the staged record
+#@ names the default (read back when it was staged) and the loader, whose one-time entry is
+#@ cleared first, so the reboot cannot try the staged system.
+  case "$1:$lock" in
+    0:acquired | 4:acquired) ;;
+    *)
+      if [ -e "$dir/rebooted" ]; then
+        echo "already rebooted once for trial $id"
+      elif [ -e /var/lib/belay/staged.json ]; then
+        staged=$(cat /var/lib/belay/staged.json)
+        if [ "$(staged_field default "$staged")" != "$old" ]; then
+          echo "the rollback failed, and a staged system would boot instead of $old; not rebooting" >&2
+        elif ! clear_oneshot "$(staged_field loader "$staged")"; then
+          echo "the rollback failed, and the one-time boot entry could not be cleared; not rebooting" >&2
+        else
+          echo "cleared the one-time boot entry; the boot loader starts $old by default"
+          reboot=yes
+        fi
+      elif [ "$(held_system /nix/var/nix/profiles/system)" != "$old" ]; then
+        echo "the rollback failed, and the system profile does not hold $old; not rebooting" >&2
+      else
+        reboot=yes
+      fi
+      ;;
+  esac
+#@section write-record
+  {
+    echo "exit=$1"
+    echo "lock=$lock"
+    echo "hooks=$hooks"
+    systemctl list-units --state=failed --plain --no-legend --full | cut -d ' ' -f 1 |
+      while IFS= read -r unit; do echo "failed=$unit"; done
+    echo "reboot=$reboot"
+  } >"$dir/rollback.tmp"
+  mv "$dir/rollback.tmp" "$dir/rollback"
+  if [ "$reboot" = yes ]; then
+    : >"$dir/rebooted"
+    echo "the rollback failed; rebooting once into $old" >&2
+    systemctl reboot
+  fi
+}
+#@section run-start
+
+run() {
+  : >"$dir/rollback-started"
+  echo "rolling back trial $id to $old"
+  systemctl stop @TRIAL_SERVICE@ || echo "could not stop the trial's worker" >&2
+  systemctl stop @ACTIVATION_TIMER@ @CONFIRM_TIMER@ 2>/dev/null
+#@section activate
+  status=1
+  retry=@RETRY@
+  deadline=$(($(uptime_seconds) + retry))
+  while :; do
+    "$switch" test >"$dir/rollback.log" 2>&1
+    status=$?
+    cat "$dir/rollback.log"
+    if ! locked_out "$dir/rollback.log"; then
+      lock=acquired
+      break
+    fi
+    if [ "$(uptime_seconds)" -ge "$deadline" ]; then
+      lock=never
+      echo "the switch lock stayed held for $retry seconds" >&2
+      break
+    fi
+    sleep 1
+  done
+#@section restore-and-boot
+#@ Only when the profile is restored. @INSTALL@ is the caller's NIXOS_INSTALL_BOOTLOADER, if any.
+#@ An old system that is staged for the next boot and never booted keeps the loader as its stage
+#@ left it: its `boot` would make its untried kernel the default.
+  if [ "$lock" = acquired ] && restore_profile; then
+    if [ "$old_staged" = yes ]; then
+      echo "$old is staged for the next boot; the boot loader stays as its stage left it"
+    else
+      @INSTALL@"$switch" boot || echo "the old system's boot failed; the boot default may still be the new system" >&2
+    fi
+  fi
+#@section run-end
+  record "$status"
+  exit "$status"
+}
+#@section dispatch
+
+# A rollback killed before it recorded its result is recorded as failed.
+stop_post() {
+  [ -e "$dir/rollback-started" ] || exit 0
+  [ -e "$dir/rollback" ] && exit 0
+  record "${EXIT_STATUS:-killed}"
+}
+
+case ${1-} in
+  claim) claim ;;
+  run) run ;;
+  stop-post) stop_post ;;
+  *)
+    echo "usage: $0 claim|run|stop-post" >&2
+    exit 2
+    ;;
+esac

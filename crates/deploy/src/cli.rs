@@ -1,0 +1,308 @@
+//! Hand-written argument parsing. Global options go anywhere before `--`; every mistake is a
+//! usage error (exit 2).
+
+use std::collections::BTreeMap;
+
+use crate::error::{Error, Result};
+use crate::inventory::{BuildOn, RestartWhen, Selection, Selector, Source};
+
+pub const USAGE: &str = "\
+usage:
+  belay plan    SEL…|--all
+  belay build   SEL…|--all
+  belay deploy  SEL…|--all [--restart ask|auto|never] [--parallel N] [--keep-going]
+                [--build-on auto|local|target] [--address HOST=ADDR]… [--goal switch|boot]
+  belay status  SEL…|--all
+  belay restart SEL…
+  belay confirm HOST [--address ADDR]
+  belay rollback HOST
+  belay exec    SEL… [--sudo] -- CMD…
+
+SEL is a host name, a glob with `*`, or `@tag`.
+global options: --flake REF (default .) | --file PATH --attr A, --json, --non-interactive, -v
+";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cli {
+    pub global: Global,
+    pub command: Command,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Global {
+    pub source: Source,
+    /// Print NDJSON instead of tables.
+    pub json: bool,
+    /// Never prompt; what would need a prompt is refused (exit 3).
+    pub non_interactive: bool,
+    /// How many times `-v` was given.
+    pub verbose: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Plan(Selection),
+    Build(Selection),
+    Deploy(Selection, DeployOptions),
+    Status(Selection),
+    Restart(Selection),
+    Confirm {
+        host: String,
+        address: Option<String>,
+    },
+    Rollback {
+        host: String,
+    },
+    Exec {
+        selection: Selection,
+        sudo: bool,
+        argv: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeployOptions {
+    /// Overrides every host's `belay.deploy.restart.when`.
+    pub restart: Option<RestartWhen>,
+    pub parallel: u32,
+    pub keep_going: bool,
+    /// Overrides every host's `belay.deploy.buildOn`.
+    pub build_on: Option<BuildOn>,
+    /// `--address HOST=ADDR`: the address to use for a host instead of its list.
+    pub addresses: BTreeMap<String, String>,
+    pub goal: DeployGoal,
+}
+
+impl Default for DeployOptions {
+    fn default() -> Self {
+        DeployOptions {
+            restart: None,
+            parallel: 1,
+            keep_going: false,
+            build_on: None,
+            addresses: BTreeMap::new(),
+            goal: DeployGoal::Switch,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeployGoal {
+    Switch,
+    Boot,
+}
+
+/// Parses the arguments after the program name.
+pub fn parse(args: &[String]) -> Result<Cli> {
+    let mut global = Global::default();
+    let (mut flake, mut file, mut attr) = (None, None, None);
+    let mut help = false;
+    let mut words: Vec<String> = Vec::new();
+    let mut options: Vec<(String, Option<String>)> = Vec::new();
+    let mut after_separator: Option<Vec<String>> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        index += 1;
+        if arg == "--" {
+            after_separator = Some(args[index..].to_vec());
+            break;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            words.push(arg.clone());
+            continue;
+        }
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if arg.starts_with("--") => (flag, Some(value.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        let mut value = || -> Result<String> {
+            if let Some(value) = &inline {
+                return Ok(value.clone());
+            }
+            let value = args
+                .get(index)
+                .ok_or_else(|| Error::usage(format!("`{flag}` needs a value")))?;
+            index += 1;
+            Ok(value.clone())
+        };
+        match flag {
+            "-h" | "--help" => help = true,
+            "--flake" => flake = Some(value()?),
+            "--file" => file = Some(value()?),
+            "--attr" => attr = Some(value()?),
+            "--json" => global.json = true,
+            "--non-interactive" => global.non_interactive = true,
+            "-v" | "--verbose" => global.verbose = global.verbose.saturating_add(1),
+            "--all" | "--keep-going" | "--sudo" => options.push((flag.to_string(), None)),
+            "--restart" | "--parallel" | "--build-on" | "--address" | "--goal" => {
+                let value = value()?;
+                options.push((flag.to_string(), Some(value)));
+            }
+            _ => return Err(Error::usage(format!("unknown option `{arg}`"))),
+        }
+        if inline.is_some()
+            && matches!(
+                flag,
+                "--json" | "--non-interactive" | "--all" | "--keep-going" | "--sudo"
+            )
+        {
+            return Err(Error::usage(format!("`{flag}` takes no value")));
+        }
+    }
+    if help {
+        return Ok(Cli {
+            global,
+            command: Command::Help,
+        });
+    }
+    global.source = match (flake, file, attr) {
+        (None, None, None) => Source::default(),
+        (Some(reference), None, None) => Source::Flake(reference),
+        (None, Some(path), Some(attr)) => Source::File { path, attr },
+        (Some(_), _, _) => {
+            return Err(Error::usage(
+                "`--flake` and `--file`/`--attr` exclude each other",
+            ));
+        }
+        _ => return Err(Error::usage("`--file` and `--attr` go together")),
+    };
+    if words.is_empty() {
+        return Err(Error::usage(
+            "no command given; see the usage with `belay --help`",
+        ));
+    }
+    let name = words.remove(0);
+    let allowed: &[&str] = match name.as_str() {
+        "plan" | "build" | "status" => &["--all"],
+        "deploy" => &[
+            "--all",
+            "--restart",
+            "--parallel",
+            "--keep-going",
+            "--build-on",
+            "--address",
+            "--goal",
+        ],
+        "confirm" => &["--address"],
+        "exec" => &["--sudo"],
+        "restart" | "rollback" => &[],
+        _ => return Err(Error::usage(format!("unknown command `{name}`"))),
+    };
+    if let Some((flag, _)) = options
+        .iter()
+        .find(|(flag, _)| !allowed.contains(&flag.as_str()))
+    {
+        return Err(Error::usage(format!("`belay {name}` takes no `{flag}`")));
+    }
+    if name != "exec" && after_separator.is_some() {
+        return Err(Error::usage(format!(
+            "`belay {name}` takes nothing after `--`"
+        )));
+    }
+    let has = |wanted: &str| options.iter().any(|(flag, _)| flag == wanted);
+    let selection = Selection {
+        selectors: words.iter().map(|word| Selector::parse(word)).collect(),
+        all: has("--all"),
+    };
+    if selection.all && !selection.selectors.is_empty() {
+        return Err(Error::usage("`--all` excludes naming hosts"));
+    }
+    let command = match name.as_str() {
+        "plan" => Command::Plan(selection),
+        "build" => Command::Build(selection),
+        "status" => Command::Status(selection),
+        "restart" => Command::Restart(selection),
+        "deploy" => Command::Deploy(selection, deploy_options(&options)?),
+        "confirm" => Command::Confirm {
+            host: one_host(&name, words)?,
+            address: options.into_iter().find_map(|(_, value)| value),
+        },
+        "rollback" => Command::Rollback {
+            host: one_host(&name, words)?,
+        },
+        _ => {
+            let argv = after_separator.unwrap_or_default();
+            if argv.is_empty() {
+                return Err(Error::usage("`belay exec` needs a command after `--`"));
+            }
+            Command::Exec {
+                selection,
+                sudo: has("--sudo"),
+                argv,
+            }
+        }
+    };
+    Ok(Cli { global, command })
+}
+
+fn one_host(command: &str, words: Vec<String>) -> Result<String> {
+    match <[String; 1]>::try_from(words) {
+        Ok([host]) if matches!(Selector::parse(&host), Selector::Name(_)) => Ok(host),
+        _ => Err(Error::usage(format!(
+            "`belay {command}` takes exactly one host name"
+        ))),
+    }
+}
+
+fn deploy_options(options: &[(String, Option<String>)]) -> Result<DeployOptions> {
+    let mut deploy = DeployOptions::default();
+    for (flag, value) in options {
+        let value = value.as_deref().unwrap_or_default();
+        let invalid = || Error::usage(format!("`{flag}` does not take `{value}`"));
+        match flag.as_str() {
+            "--keep-going" => deploy.keep_going = true,
+            "--restart" => {
+                deploy.restart = Some(match value {
+                    "ask" => RestartWhen::Ask,
+                    "auto" => RestartWhen::Auto,
+                    "never" => RestartWhen::Never,
+                    _ => return Err(invalid()),
+                });
+            }
+            "--build-on" => {
+                deploy.build_on = Some(match value {
+                    "auto" => BuildOn::Auto,
+                    "local" => BuildOn::Local,
+                    "target" => BuildOn::Target,
+                    _ => return Err(invalid()),
+                });
+            }
+            "--goal" => {
+                deploy.goal = match value {
+                    "switch" => DeployGoal::Switch,
+                    "boot" => DeployGoal::Boot,
+                    _ => return Err(invalid()),
+                };
+            }
+            "--parallel" => {
+                deploy.parallel = value
+                    .parse()
+                    .ok()
+                    .filter(|count| *count > 0)
+                    .ok_or_else(invalid)?;
+            }
+            "--address" => {
+                let (host, address) = value
+                    .split_once('=')
+                    .filter(|(host, address)| !host.is_empty() && !address.is_empty())
+                    .ok_or_else(|| {
+                        Error::usage(format!("`--address` takes HOST=ADDR, not `{value}`"))
+                    })?;
+                if deploy
+                    .addresses
+                    .insert(host.to_string(), address.to_string())
+                    .is_some()
+                {
+                    return Err(Error::usage(format!("`--address` names `{host}` twice")));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(deploy)
+}
+
+#[cfg(test)]
+mod tests;

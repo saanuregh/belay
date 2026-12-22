@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Stub operator hook: `hook NAME [--fail POINT[:HOST]]... [--exec POINT:HOST]...
+[--exec-many N POINT:HOST]... [--sleep SECONDS]`.
+
+Records its input, environment, session state and when it ran in STUB_LOG, fails (exit 7) when
+a `--fail` spec matches its point and host, and for a matching `--exec` spec runs
+`$STUB_BELAY exec HOST --sudo -- echo from-NAME` and records what it printed. `--exec-many` runs
+N of them at once, the i-th echoing `from-NAME-i`. `--sleep` waits before it ends.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+
+started = time.time()
+name, rest = sys.argv[1], sys.argv[2:]
+text = sys.stdin.read()
+event = json.loads(text)
+point = event["point"]
+host = (event.get("host") or {}).get("name")
+print(f"{name} at {point}")
+print(f"{name} says hello on stderr", file=sys.stderr)
+
+
+def matches(spec):
+    wanted_point, _, wanted_host = spec.partition(":")
+    return wanted_point == point and wanted_host in ("", host)
+
+
+fail = any(matches(rest[i + 1]) for i, arg in enumerate(rest) if arg == "--fail")
+execs = []
+for i, arg in enumerate(rest):
+    if arg == "--exec" and matches(rest[i + 1].rsplit(":", 1)[0]):
+        target = rest[i + 1].rsplit(":", 1)[1]
+        ran = subprocess.run(
+            [os.environ["STUB_BELAY"], "exec", target, "--sudo", "--", "echo", f"from-{name}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            # Python closes inherited descriptors in children unless told to keep them.
+            pass_fds=[int(os.environ["BELAY_SESSION"])] if "BELAY_SESSION" in os.environ else [],
+        )
+        execs.append({"code": ran.returncode, "stdout": ran.stdout, "stderr": ran.stderr})
+for i, arg in enumerate(rest):
+    if arg == "--exec-many" and matches(rest[i + 2].rsplit(":", 1)[0]):
+        target = rest[i + 2].rsplit(":", 1)[1]
+        running = [
+            subprocess.Popen(
+                [os.environ["STUB_BELAY"], "exec", target, "--sudo", "--", "echo", f"from-{name}-{n}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                pass_fds=[int(os.environ["BELAY_SESSION"])],
+            )
+            for n in range(int(rest[i + 1]))
+        ]
+        for process in running:
+            try:
+                out, err = process.communicate(timeout=30)
+                execs.append({"code": process.returncode, "stdout": out, "stderr": err})
+            except subprocess.TimeoutExpired:
+                process.kill()
+                execs.append({"code": "timeout", "stdout": "", "stderr": ""})
+if "--sleep" in rest:
+    time.sleep(float(rest[rest.index("--sleep") + 1]))
+session = os.environ.get("BELAY_SESSION")
+session_open = False
+if session is not None:
+    try:
+        os.fstat(int(session))
+        session_open = True
+    except OSError:
+        pass
+run_dir = os.environ.get("BELAY_RUN_DIR")
+with open(os.environ["STUB_LOG"], "a") as log:
+    record = {
+        "program": "hook",
+        "name": name,
+        "point": point,
+        "host": host,
+        "input": event,
+        "stdin": text,
+        "env": dict(os.environ),
+        "session_open": session_open,
+        "run_dir_exists": bool(run_dir) and os.path.isdir(run_dir),
+        "exec": execs,
+        "started": started,
+        "ended": time.time(),
+    }
+    log.write(json.dumps(record) + "\n")
+sys.exit(7 if fail else 0)
