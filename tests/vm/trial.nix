@@ -39,11 +39,16 @@ let
     systemd.services.kiosk-stand-in = kiosk;
     # A running service the switch leaves alone: a new version applies only after a reboot.
     systemd.services.held-back = heldBack;
-    # A oneshot check, run again every round: fails as many more runs as the file says. Nothing
+    # A oneshot check, run again every round: fails as many more runs as the file says, and hangs,
+    # deaf to SIGTERM, while the other file exists. Nothing
     # starts it but the trial, because a unit that fails during the switch fails the activation.
     systemd.services.recheck-stand-in = {
       serviceConfig.Type = "oneshot";
       script = ''
+        if [ -e /run/recheck-hangs ]; then
+          trap "" TERM
+          sleep 1000
+        fi
         failures=$(cat /run/recheck-failures 2>/dev/null || echo 0)
         if [ "$failures" -gt 0 ]; then
           echo $((failures - 1)) >/run/recheck-failures

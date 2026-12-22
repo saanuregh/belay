@@ -7,7 +7,8 @@ First version.
 - Engine (`belay-host`, `belay.*` options): trial switches with two rollback timers armed before
   anything changes, health checks declared in Nix (units and scripts) judged over a stability
   window, host hooks, a rollback that needs neither the engine nor the new closure, and a reboot
-  when the rollback itself fails.
+  when the rollback itself fails. A oneshot check's unit is not left running or failed when a
+  trial, a boot check or `belay-host check` ends.
 - Boot protection: systemd-boot boot counting, one-time entries for systemd-boot, Limine and
   GRUB, opt-in kexec. A system with new boot inputs, or kept for the next boot, is staged and
   committed only after a boot check passes; if the one-time entry cannot be armed, the old default

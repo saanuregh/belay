@@ -26,6 +26,10 @@ const ROUND: Duration = Duration::from_secs(2);
 /// `signal`, written once it ends, so the shim can return the real activation's status.
 pub const ACTIVATION_FILE: &str = "activation";
 
+/// `/run/belay/<id>/running-check`: the unit of the oneshot check that runs now, so a rollback that
+/// interrupts it can end it (`rollback.sh`).
+const RUNNING_CHECK_FILE: &str = "running-check";
+
 /// The new system's hook units at one point, as transient units for this trial.
 pub fn hooks(new: &str, units: &[String], id: &str) -> Result<Vec<Transient>, Error> {
     units
@@ -99,7 +103,7 @@ pub fn worker(id: &str) -> Result<i32, Error> {
     let mut acted = false;
     while dir.decision()?.is_none() {
         let round = Instant::now();
-        let (samples, outputs) = sample(&config.checks);
+        let (samples, outputs) = sample(&config.checks, Some(&dir.file(RUNNING_CHECK_FILE)));
         let failed = match systemd::failed_units() {
             Ok(failed) => failed,
             Err(error) => {
@@ -232,13 +236,17 @@ fn refuse(
     Ok(0)
 }
 
-/// One round of every check. A oneshot check is started again and its output kept.
-pub fn sample(checks: &[CheckConfig]) -> (Vec<CheckSample>, BTreeMap<String, String>) {
+/// One round of every check. A oneshot check is started again and its output kept; while it runs,
+/// the file `running` names its unit.
+pub fn sample(
+    checks: &[CheckConfig],
+    running: Option<&Path>,
+) -> (Vec<CheckSample>, BTreeMap<String, String>) {
     let mut samples = Vec::new();
     let mut outputs = BTreeMap::new();
     for check in checks {
         let mut output = String::new();
-        let sampled = sample_one(check, &mut output);
+        let sampled = sample_one(check, running, &mut output);
         samples.push(sampled.unwrap_or_else(|message| CheckSample {
             name: check.name.clone(),
             unit: check.unit.clone(),
@@ -254,25 +262,43 @@ pub fn sample(checks: &[CheckConfig]) -> (Vec<CheckSample>, BTreeMap<String, Str
     (samples, outputs)
 }
 
-fn sample_one(check: &CheckConfig, output: &mut String) -> Result<CheckSample, String> {
+fn sample_one(
+    check: &CheckConfig,
+    running: Option<&Path>,
+    output: &mut String,
+) -> Result<CheckSample, String> {
     let unit = check.unit.as_str();
     let mut properties = systemd::show(unit, checks::PROPERTIES).map_err(|e| e.to_string())?;
     if checks::kind(&properties) == CheckKind::Rerun {
-        // Clears the last round's failure and the start limit, so neither decides this round.
-        let _ = systemd::capture(std::process::Command::new("systemctl").args([
-            "reset-failed",
-            "--",
-            unit,
-        ]));
+        // Clears an earlier failure and the start limit, so neither decides this round.
+        reset_failed(unit);
+        if let Some(file) = running {
+            fs::write(file, format!("{unit}\n"))
+                .map_err(|e| Error::io("write", file)(e).to_string())?;
+        }
         let cursor = systemd::journal_cursor();
         let _ =
             systemd::capture(std::process::Command::new("systemctl").args(["start", "--", unit]));
         if let Some(cursor) = cursor {
             *output = systemd::journal_since(unit, &cursor);
         }
-        properties = systemd::show(unit, checks::PROPERTIES).map_err(|e| e.to_string())?;
+        let shown = systemd::show(unit, checks::PROPERTIES);
+        // The verdict is read; a unit left failed would only look like a problem of its own.
+        reset_failed(unit);
+        if let Some(file) = running {
+            fs::remove_file(file).map_err(|e| Error::io("remove", file)(e).to_string())?;
+        }
+        properties = shown.map_err(|e| e.to_string())?;
     }
     checks::sample(&check.name, unit, &properties)
+}
+
+fn reset_failed(unit: &str) {
+    let _ = systemd::capture(std::process::Command::new("systemctl").args([
+        "reset-failed",
+        "--",
+        unit,
+    ]));
 }
 
 /// Check output stays readable by root only; `status` shows it to root.

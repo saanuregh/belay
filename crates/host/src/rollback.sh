@@ -169,6 +169,14 @@ run() {
   echo "rolling back trial $id to $old"
   systemctl stop @TRIAL_SERVICE@ || echo "could not stop the trial's worker" >&2
   systemctl stop @ACTIVATION_TIMER@ @CONFIRM_TIMER@ 2>/dev/null
+  # The oneshot check the worker was running outlives it. Killed and not waited for: a check that
+  # ignores SIGTERM must not hold up the rollback, nor fail while the old system is activated.
+  check=
+  [ -e "$dir/running-check" ] && read -r check <"$dir/running-check"
+  if [ -n "$check" ]; then
+    systemctl stop --no-block -- "$check"
+    systemctl kill --signal=KILL -- "$check" 2>/dev/null
+  fi
 #@section activate
   status=1
   retry=@RETRY@
@@ -200,6 +208,7 @@ run() {
     fi
   fi
 #@section run-end
+  [ -z "$check" ] || systemctl reset-failed -- "$check" 2>/dev/null
   record "$status"
   exit "$status"
 }

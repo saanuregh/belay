@@ -379,8 +379,8 @@ pub fn run_password_command(mut command: Command, label: &str, hosts: &[String])
     })
 }
 
-/// Reads `host=password` lines (split at the first `=`) for the `wanted` hosts. Warnings never
-/// quote a line, which may hold a password.
+/// Reads `host=password` lines (split at the first `=`) for the `wanted` hosts. Warnings name a
+/// line by its number only: any part of it may belong to a password that has a line break.
 pub fn parse_passwords(
     output: &Secret,
     wanted: &[String],
@@ -405,11 +405,6 @@ pub fn parse_passwords(
                 passwords.insert(name.clone(), Secret::copy_of(password));
             }
             Some(_) => {}
-            None if host_like(host) => warnings.push(format!(
-                "the password command printed a password for `{}`, which this run does not \
-                 need; it is ignored",
-                String::from_utf8_lossy(host)
-            )),
             None => warnings.push(format!(
                 "line {number} of the password command's output names no host of this run and \
                  is ignored"
@@ -417,15 +412,6 @@ pub fn parse_passwords(
         }
     }
     (passwords, warnings)
-}
-
-/// Whether `text` looks like a host name, so naming it cannot reveal a password.
-fn host_like(text: &[u8]) -> bool {
-    !text.is_empty()
-        && text.len() <= 253
-        && text
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(byte))
 }
 
 /// Settles one host's password: the candidate if `verify` accepts it, else up to three typed

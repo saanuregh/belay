@@ -30,8 +30,8 @@ let
             default = null;
             description = ''
               Run once per run when a host needs a sudo password. Reads host names, one per line,
-              on stdin and prints `host=password` lines. Inherits the terminal, so a password
-              manager can ask for its master password once.
+              on stdin and prints `host=password` lines, so a password has no line break. Inherits
+              the terminal, so a password manager can ask for its master password once.
             '';
           };
           build.signingPublicKeyFile = mkOption {

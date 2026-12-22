@@ -124,7 +124,7 @@ fn judge(config: &BelayConfig) -> (bool, Vec<CheckSample>) {
     let mut window = None;
     loop {
         let round = Instant::now();
-        let (samples, _) = worker::sample(&config.checks);
+        let (samples, _) = worker::sample(&config.checks, None);
         let observations = Observations {
             activation: Activation::Exited(0),
             checks: samples,

@@ -165,7 +165,7 @@ pub fn check() -> Result<(Report, i32, Vec<String>), Failure> {
         return Err(Failure::Refused("running the checks needs root".into()));
     }
     let config = BelayConfig::read(Path::new("/run/current-system"))?;
-    let (samples, outputs) = worker::sample(&config.checks);
+    let (samples, outputs) = worker::sample(&config.checks, None);
     let mut lines = Vec::new();
     let (mut failed, mut pending) = (false, false);
     for sample in &samples {

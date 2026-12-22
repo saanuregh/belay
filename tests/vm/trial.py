@@ -4,6 +4,7 @@ import json
 import shlex
 
 UNIT = "kiosk-stand-in.service"
+RECHECK = "recheck-stand-in.service"
 
 
 def belay(system, *arguments):
@@ -48,6 +49,10 @@ def settle(system, expected_status, phase):
 
 def boot_id():
     return machine.succeed("cat /proc/sys/kernel/random/boot_id").strip()
+
+
+def recheck_state():
+    return machine.succeed(f"systemctl show -P ActiveState {RECHECK}").strip()
 
 
 def reasons(report):
@@ -368,7 +373,27 @@ with subtest(
     wait_for_running(before)
     wait_until_settled()
     assert profile() == before, profile()
+    assert recheck_state() == "inactive", recheck_state()
+    status, report = call(base, "status")
+    assert RECHECK not in report["failed_units"], report
     machine.succeed("echo 0 >/run/recheck-failures")
+
+with subtest("a rollback ends the check it interrupts and leaves it not failed"):
+    machine.sleep(1)
+    before = current()
+    machine.succeed("touch /run/recheck-hangs")
+    start(base, "--confirm", "remote", "--timeout", "60")
+    machine.wait_until_succeeds(
+        f"systemctl show -P ActiveState {RECHECK} | grep -qx activating", timeout=60
+    )
+    status, report = call(base, "rollback")
+    assert status == 1, (status, report)
+    assert report["trial"]["rollback"]["clean"] is True, report
+    assert RECHECK not in report["trial"]["rollback"]["failed_units"], report
+    assert current() == before, current()
+    assert recheck_state() == "inactive", recheck_state()
+    machine.succeed("rm /run/recheck-hangs")
+    wait_until_settled()
 
 with subtest("a rechecked unit that fails twice and then passes is kept"):
     machine.sleep(1)
@@ -494,6 +519,7 @@ with subtest("a restart is noticed, and then the system and its health decide"):
     machine.succeed("echo 1 >/run/recheck-failures")
     status, report = call(base, "check")
     assert status == 75, (status, report)
+    assert recheck_state() == "inactive", recheck_state()
     status, report = call(base, "check")
     assert status == 0, (status, report)
 

@@ -97,10 +97,21 @@ fn password_lines_split_at_the_first_equals_sign() {
     assert!(!passwords.contains_key("web-2"));
     assert!(!passwords.contains_key("stranger"));
     let text = warnings.join("\n");
-    assert!(text.contains("stranger"), "{text}");
+    assert!(text.contains("line 4"), "{text}");
     assert!(text.contains("line 5"), "{text}");
+    assert!(!text.contains("stranger"), "{text}");
     assert!(!text.contains("no separator"), "{text}");
     assert!(!text.contains("plain"));
+}
+
+#[test]
+fn a_password_with_a_line_break_is_never_quoted() {
+    // The second half looks like a line for a host of its own.
+    let (passwords, warnings) = parse_passwords(&secret("gw=first\nhalf=1\n"), &names(&["gw"]));
+    assert_eq!(passwords.len(), 1);
+    let text = warnings.join("\n");
+    assert!(text.contains("line 2"), "{text}");
+    assert!(!text.contains("half"), "{text}");
 }
 
 #[test]
