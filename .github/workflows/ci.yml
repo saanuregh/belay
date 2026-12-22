@@ -29,21 +29,35 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
-          # Each test VM takes 2 GB, and the deploy test runs three: two builds at a time left the
-          # runner with 230 MB and GitHub cancelled the job, so builds run one at a time. The VM
-          # that builds a test's disk image sometimes hangs without output when several run at
-          # once; max-silent-time fails that build instead of waiting for the job limit.
+          # One build at a time keeps a single test's VMs on the runner (the deploy test's four
+          # take 5 GB). The VM that builds a test's disk image sometimes hangs without output when
+          # several run at once; max-silent-time fails that build instead of waiting for the job
+          # limit.
           extra_nix_config: |
             system-features = nixos-test benchmark big-parallel kvm
             max-jobs = 1
             max-silent-time = 900
-      - name: nix flake check
+      - name: Evaluate and build the checks
+        # `nix flake check` evaluates every check in one process, which peaks at 15 GB and keeps
+        # that memory while the VM tests run: the runner ran out and GitHub lost contact with it.
+        # Here each check is evaluated in its own process (at most 2.6 GB), and the builds start
+        # once all of them have exited. The overlay and the modules are evaluated through the
+        # checks that use them.
         run: |
           # Prints free disk and memory every 30 s, so a runner that is cancelled shows why.
           while sleep 30; do
             echo "resources: disk $(df -h --output=avail / | tail -n 1) free, memory $(free -m | awk '/^Mem:/ {print $7}') MB available"
           done &
-          nix flake check -L ${{ matrix.override }}
+          override=(${{ matrix.override }})
+          checks=$(nix eval --raw "${override[@]}" .#checks.x86_64-linux \
+            --apply 'checks: toString (map (name: "checks.x86_64-linux." + name) (builtins.attrNames checks))')
+          drvs=()
+          for attr in $checks devShells.x86_64-linux.default formatter.x86_64-linux; do
+            echo "evaluating $attr"
+            drv=$(nix eval --raw "${override[@]}" ".#$attr.drvPath")
+            drvs+=("$drv^*")
+          done
+          nix build -L --no-link "${drvs[@]}"
 
   aarch64:
     name: aarch64 evaluation
