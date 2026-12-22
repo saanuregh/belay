@@ -103,6 +103,9 @@ def git(repository, *arguments):
             "user.name=test",
             "-c",
             "user.email=test@example.invalid",
+            # A commit starts maintenance in the background, whose lock file breaks a copy.
+            "-c",
+            "maintenance.auto=false",
             "-C",
             str(repository),
             *arguments,
