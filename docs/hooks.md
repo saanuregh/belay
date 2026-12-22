@@ -131,6 +131,10 @@ built from. `hosts` are your own configurations, of which only `belay.*` and the
 and stdin, for example to prove that no secret reached an argument.
 
 - The test repository's `flake.nix` needs no inputs, or a committed lock file.
+- The build machine must allow unprivileged user namespaces, because commands on a fake host run in
+  bubblewrap. Ubuntu 24.04, which GitHub's runners use, blocks them (`setting up uid map: Permission
+  denied`) until you run
+  `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
 - Files on a fake host belong to one real user, so a login can read what only root could read on a
   real host: a forgotten `--sudo` is not caught.
 
