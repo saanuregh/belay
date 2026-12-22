@@ -4,10 +4,11 @@
 //! On any failure the deployer does nothing and lets the host's timer roll the trial back; it
 //! sends `rollback` only when the run is interrupted.
 
+use std::collections::BTreeSet;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use belay_protocol::{CheckStatus, Phase, RefusalReason, Report, ResultKind, exit};
+use belay_protocol::{CheckStatus, Phase, RefusalReason, Report, ResultKind, TrialReport, exit};
 
 use crate::cli::DeployGoal;
 use crate::engine::{self, Answer};
@@ -179,6 +180,8 @@ impl Trial<'_> {
         let mut deadline = Instant::now() + Duration::from_secs(seconds_left.unwrap_or(600));
         let mut failure: Option<String> = None;
         let mut giving_up = false;
+        let mut said = BTreeSet::new();
+        let mut not_passing = Vec::new();
         loop {
             if interrupt::interrupted() {
                 return self.interrupted();
@@ -200,9 +203,20 @@ impl Trial<'_> {
             if let Some(left) = trial.seconds_left {
                 deadline = Instant::now() + Duration::from_secs(left);
             }
+            // What the checks say, a warning from one that passes included, is shown once.
+            for check in &trial.checks {
+                if let Some(message) = &check.message
+                    && said.insert((check.name.clone(), message.clone()))
+                {
+                    eprintln!("belay: {}: check {}: {message}", self.name(), check.name);
+                }
+            }
+            if !trial.checks.is_empty() {
+                not_passing = not_passing_checks(trial);
+            }
             match trial.phase {
                 Phase::Confirmed => return self.kept(report),
-                Phase::RolledBack => return self.rolled_back(report, failure),
+                Phase::RolledBack => return self.rolled_back(report, failure, &not_passing),
                 Phase::AwaitingConfirm if !giving_up => {
                     if trial.seconds_left.is_some_and(|left| left < CONFIRM_MARGIN) {
                         giving_up = true;
@@ -262,7 +276,7 @@ impl Trial<'_> {
         let failed = confirm.why();
         match (confirm.code(), confirm.report) {
             (Some(exit::OK), Some(report)) => Ok(self.kept(report)),
-            (Some(exit::FAILED), Some(report)) => Ok(self.rolled_back(report, None)),
+            (Some(exit::FAILED), Some(report)) => Ok(self.rolled_back(report, None, &[])),
             (Some(exit::NEEDS_HUMAN), report) => {
                 let what = report
                     .as_ref()
@@ -316,7 +330,13 @@ impl Trial<'_> {
         }
     }
 
-    fn rolled_back(&self, report: Report, failure: Option<String>) -> Driven {
+    /// `not_passing` is what the last report with checks said about those that had not passed.
+    fn rolled_back(
+        &self,
+        report: Report,
+        failure: Option<String>,
+        not_passing: &[String],
+    ) -> Driven {
         let trial = report.trial.as_ref();
         if report
             .refusal
@@ -333,18 +353,23 @@ impl Trial<'_> {
             );
             return Driven::new(Outcome::Refused, "refused", Some(report), message);
         }
-        let why = failure
-            .or_else(|| trial.and_then(|trial| trial.message.clone()))
-            .or_else(|| {
-                let failed: Vec<&str> = trial?
-                    .checks
-                    .iter()
-                    .filter(|check| check.state == CheckStatus::Failed)
-                    .map(|check| check.name.as_str())
-                    .collect();
-                (!failed.is_empty()).then(|| format!("checks failed: {}", failed.join(", ")))
-            })
-            .unwrap_or_else(|| "the trial failed".to_string());
+        let checks = match trial.map(not_passing_checks) {
+            Some(now) if !now.is_empty() => now,
+            _ => not_passing.to_vec(),
+        };
+        let parts: Vec<String> = [
+            failure,
+            trial.and_then(|trial| trial.message.clone()),
+            (!checks.is_empty()).then(|| format!("checks not passing: {}", checks.join("; "))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let why = if parts.is_empty() {
+            "the trial failed".to_string()
+        } else {
+            parts.join("; ")
+        };
         let clean = trial
             .and_then(|trial| trial.rollback.as_ref())
             .is_some_and(|rollback| rollback.clean);
@@ -393,6 +418,19 @@ impl Trial<'_> {
             message,
         )
     }
+}
+
+/// The trial's checks that have not passed, each with what it said.
+fn not_passing_checks(trial: &TrialReport) -> Vec<String> {
+    trial
+        .checks
+        .iter()
+        .filter(|check| check.state != CheckStatus::Passed)
+        .map(|check| match &check.message {
+            Some(message) => format!("{}: {message}", check.name),
+            None => check.name.clone(),
+        })
+        .collect()
 }
 
 /// Runs the host's outside-in checks on this machine, in name order. `Err` names the first that

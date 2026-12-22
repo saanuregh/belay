@@ -173,9 +173,7 @@ pub fn reach_all(
     let mut reached = Vec::new();
     let mut refused = Vec::new();
     for host in hosts {
-        let address = addresses
-            .get(&host.name)
-            .unwrap_or(&host.deploy.addresses[0]);
+        let address = addresses.get(&host.name).map(String::as_str);
         let wanted = build_on.unwrap_or(host.deploy.build_on);
         match reach(host, address, wanted, operator) {
             Ok(host) => reached.push(host),
@@ -196,9 +194,28 @@ pub fn reach_all(
     }
 }
 
-/// Logs in to one host at `address` over a fresh connection and runs the probe: the login's uid,
-/// its Nix trust, and the current engine's status. Changes nothing.
-pub fn contact(host: &Host, address: &str) -> Result<(Target, Probe)> {
+/// Logs in to one host over a fresh connection and runs the probe: the login's uid, its Nix
+/// trust, and the current engine's status. Changes nothing. With `address` only there; otherwise
+/// at the host's addresses in order, going on to the next only when SSH cannot connect.
+pub fn contact(host: &Host, address: Option<&str>) -> Result<(Target, Probe)> {
+    let addresses: Vec<&str> = match address {
+        Some(address) => vec![address],
+        None => host.deploy.addresses.iter().map(String::as_str).collect(),
+    };
+    for address in &addresses {
+        if let Some(contacted) = contact_at(host, address)? {
+            return Ok(contacted);
+        }
+    }
+    Err(Error::refused(format!(
+        "cannot reach {} at {} over SSH; ssh's messages are above",
+        host.name,
+        addresses.join(" or ")
+    )))
+}
+
+/// The probe at one address, or `None` when SSH cannot connect there.
+fn contact_at(host: &Host, address: &str) -> Result<Option<(Target, Probe)>> {
     let name = &host.name;
     let target = Target {
         address: address.to_string(),
@@ -206,6 +223,9 @@ pub fn contact(host: &Host, address: &str) -> Result<(Target, Probe)> {
     };
     let script = ["sh", "-c", PROBE, "sh", ENGINE].map(str::to_string);
     let output = ssh::run(&target, Connection::Fresh, &script, None, Stderr::Inherit)?;
+    if output.unreachable() {
+        return Ok(None);
+    }
     if !output.success() {
         return Err(Error::refused(format!(
             "cannot reach {name} at {address} over SSH ({}); ssh's messages are above",
@@ -215,11 +235,16 @@ pub fn contact(host: &Host, address: &str) -> Result<(Target, Probe)> {
     let probe = parse_probe(&output.stdout).map_err(|error| {
         Error::refused(format!("cannot read what {name} answered")).with_source(error)
     })?;
-    Ok((target, probe))
+    Ok(Some((target, probe)))
 }
 
-/// Reaches one host at `address`.
-pub fn reach(host: &Host, address: &str, wanted: BuildOn, operator: &Operator) -> Result<Reached> {
+/// Reaches one host, at `address` when given (see [`contact`]).
+pub fn reach(
+    host: &Host,
+    address: Option<&str>,
+    wanted: BuildOn,
+    operator: &Operator,
+) -> Result<Reached> {
     let name = &host.name;
     let (target, probe) = contact(host, address)?;
     let (code, engine) = match probe.engine {

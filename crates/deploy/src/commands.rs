@@ -39,8 +39,8 @@ struct Reached {
     report: Report,
 }
 
-/// Reaches `host` at `address` and requires its engine.
-fn contact(host: &Host, address: &str) -> Result<(Target, u32, Report)> {
+/// Reaches `host`, at `address` when given, and requires its engine.
+fn contact(host: &Host, address: Option<&str>) -> Result<(Target, u32, Report)> {
     let (target, probe) = reach::contact(host, address)?;
     let Some((_, report)) = probe.engine else {
         return Err(Error::refused(format!(
@@ -88,8 +88,12 @@ pub fn status(global: &Global, selection: &Selection) -> Result<i32> {
     let mut code = exit::OK;
     for host in selected(global, selection)? {
         interrupt::check()?;
-        let address = &host.deploy.addresses[0];
-        let report = reach::contact(&host, address)
+        let contacted = reach::contact(&host, None);
+        let address = contacted.as_ref().map_or_else(
+            |_| host.deploy.addresses.join(" "),
+            |(target, _)| target.address.clone(),
+        );
+        let report = contacted
             .map(|(_, probe)| probe.engine.map(|(_, report)| report))
             .map_err(|error| {
                 eprintln!("belay: {error}");
@@ -99,7 +103,7 @@ pub fn status(global: &Global, selection: &Selection) -> Result<i32> {
         match (&report, global.json) {
             (report, true) => {
                 let report = report.as_ref().map(Option::as_ref).map_err(String::clone);
-                println!("{}", report::status_json(&host.name, address, report));
+                println!("{}", report::status_json(&host.name, &address, report));
             }
             (Ok(report), false) => {
                 println!("{}", report::render_status(&host.name, report.as_ref()))
@@ -120,7 +124,6 @@ pub fn confirm(
     address: Option<&str>,
 ) -> Result<i32> {
     let host = one(global, name)?;
-    let address = address.unwrap_or(&host.deploy.addresses[0]);
     let contacted = contact(&host, address)?;
     let trial = contacted
         .2
@@ -138,11 +141,13 @@ pub fn confirm(
         )));
     }
     let (id, new) = (trial.id.clone(), trial.new.clone());
+    // The outside-in checks and the confirm's fresh login use the address that answered.
+    let address = contacted.0.address.clone();
     let reached = with_root(global, settings, &host, contacted)?;
     let driver = Trial {
         session: &reached.session,
         host: &host,
-        address,
+        address: &address,
         new: &new,
     };
     let driven = driver
@@ -170,12 +175,7 @@ pub fn confirm(
 /// host is cleanly back.
 pub fn rollback(global: &Global, settings: &Settings, name: &str) -> Result<i32> {
     let host = one(global, name)?;
-    let reached = with_root(
-        global,
-        settings,
-        &host,
-        contact(&host, &host.deploy.addresses[0])?,
-    )?;
+    let reached = with_root(global, settings, &host, contact(&host, None)?)?;
     let answer = engine::call(
         &reached.session,
         name,
@@ -225,12 +225,7 @@ pub fn restart(global: &Global, settings: &Settings, selection: &Selection) -> R
     for host in selected(global, selection)? {
         interrupt::check()?;
         let name = &host.name;
-        let reached = with_root(
-            global,
-            settings,
-            &host,
-            contact(&host, &host.deploy.addresses[0])?,
-        )?;
+        let reached = with_root(global, settings, &host, contact(&host, None)?)?;
         let Some(owed) = engine::restart_owed(&reached.report) else {
             println!("{name}: no restart owed");
             continue;

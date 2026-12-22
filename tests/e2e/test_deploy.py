@@ -448,6 +448,55 @@ class Session(unittest.TestCase):
         )
 
 
+WARNING_CHECK = {
+    "name": "router",
+    "unit": "router-health.service",
+    "state": "passed",
+    "message": "warning: the smart devices' Wi-Fi is down",
+}
+STUCK_CHECK = {
+    "name": "router",
+    "unit": "router-health.service",
+    "state": "pending",
+    "message": "no IPv4 address on wan",
+}
+
+
+class CheckMessages(unittest.TestCase):
+    def test_a_kept_trial_shows_what_its_checks_said(self):
+        fake = engine(
+            "web-1",
+            statuses=[
+                answer(
+                    75, trial=trial("web-1", "awaiting-confirm", checks=[WARNING_CHECK])
+                )
+            ],
+        )
+        run = belay("deploy", "web-1", fixture=deploying(web_1=fake))
+        self.assertEqual(run.code, 0, run.err)
+        self.assertIn(
+            "web-1: check router: warning: the smart devices' Wi-Fi is down", run.err
+        )
+
+    def test_a_rollback_names_the_check_that_never_passed_and_why(self):
+        rollback = {"clean": True, "exit": 0, "failed_units": []}
+        fake = engine(
+            "web-1",
+            statuses=[
+                answer(75, trial=trial("web-1", "checking", checks=[STUCK_CHECK])),
+                answer(
+                    1,
+                    trial=trial(
+                        "web-1", "rolled-back", seconds_left=None, rollback=rollback
+                    ),
+                ),
+            ],
+        )
+        run = belay("deploy", "web-1", fixture=deploying(web_1=fake))
+        self.assertEqual(run.code, 1, run.err)
+        self.assertIn("router: no IPv4 address on wan", run.out + run.err)
+
+
 class Waves(unittest.TestCase):
     def test_a_failing_outside_in_check_leaves_the_rollback_to_the_host(self):
         failing = engine(

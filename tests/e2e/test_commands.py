@@ -53,6 +53,17 @@ class Status(unittest.TestCase):
         self.assertEqual(line["host"], "canary")
         self.assertEqual(line["report"]["trial"]["phase"], "awaiting-confirm")
 
+    def test_reads_the_status_at_the_next_address(self):
+        fixture = hosts()
+        fixture["192.168.1.1"] = fixture["gw.tail.example.net"]
+        fixture["gw.tail.example.net"] = {"unreachable": True}
+        run = belay("status", "gw", fixture=fixture)
+        self.assertEqual(run.code, 0, run.err)
+        self.assertEqual(
+            [call["address"] for call in run.ssh()],
+            ["gw.tail.example.net", "192.168.1.1"],
+        )
+
     def test_an_unreachable_host_fails_the_status(self):
         run = belay("status", "web-2", fixture=hosts(web_2={"unreachable": True}))
         self.assertEqual(run.code, 1, run.err)

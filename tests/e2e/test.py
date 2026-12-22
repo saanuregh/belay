@@ -249,6 +249,24 @@ class Reach(unittest.TestCase):
             3,
         )
 
+    def test_a_host_unreachable_at_its_first_address_is_reached_at_the_next(self):
+        fixture = hosts()
+        fixture["192.168.1.1"] = fixture["gw.tail.example.net"]
+        fixture["gw.tail.example.net"] = {"unreachable": True}
+        run = belay("build", "gw", fixture=fixture)
+        self.assertEqual(run.code, 0, run.err)
+        addresses = [call["address"] for call in run.ssh()]
+        self.assertEqual(addresses[0], "gw.tail.example.net")
+        self.assertEqual(set(addresses[1:]), {"192.168.1.1"})
+
+    def test_a_host_unreachable_at_every_address_names_them(self):
+        fixture = hosts()
+        fixture["gw.tail.example.net"] = {"unreachable": True}
+        run = belay("build", "gw", fixture=fixture)
+        self.assertEqual(run.code, 3, run.err)
+        self.assertIn("gw.tail.example.net", run.err)
+        self.assertIn("192.168.1.1", run.err)
+
     def test_an_unreachable_host_refuses_before_any_build(self):
         run = belay("build", "--all", fixture=hosts(web_1={"unreachable": True}))
         self.assertEqual(run.code, 3, run.err)

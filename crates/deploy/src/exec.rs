@@ -71,7 +71,7 @@ fn direct(
     let hosts = inventory::in_wave_order(inventory::selected(&global.source, selection)?);
     let mut contacts = Vec::new();
     for host in &hosts {
-        let (target, probe) = reach::contact(host, &host.deploy.addresses[0])?;
+        let (target, probe) = reach::contact(host, None)?;
         contacts.push((target, probe.uid == 0));
     }
     let session = Session::default();

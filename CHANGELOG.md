@@ -15,7 +15,9 @@ First version.
 - Deploy command (`belay`, `belay.deploy.*` options, `belay.lib.mkDeploy`): `plan`, `build`,
   `deploy`, `status`, `restart`, `confirm`, `rollback`, `exec`; waves, outside-in checks over a
   fresh login, sudo passwords on stdin only, operator hooks with `belay exec` through
-  `BELAY_SESSION`, NDJSON output.
+  `BELAY_SESSION`, NDJSON output. A host's addresses are tried in order until SSH connects. What
+  the health checks say, a passing check's warning included, is shown during the trial, and a
+  rollback names the checks that had not passed.
 - Shim (`belay.shim.enable`): `switch` and `test` from nixos-rebuild, nh, colmena, clan, comin,
   wire, deploy-rs (`activate.custom`, `autoRollback = false`) and `system.autoUpgrade` become
   trials. A system profile entry that wraps the system, as deploy-rs makes, counts as that
