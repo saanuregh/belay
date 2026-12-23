@@ -1,6 +1,8 @@
 {
   lib,
+  stdenv,
   rustPlatform,
+  installShellFiles,
   dix,
   rom,
 }:
@@ -22,11 +24,20 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ../Cargo.lock;
 
+  nativeBuildInputs = [ installShellFiles ];
+
   # What `belay switch` shows the package diff and the build tree with.
   env = {
     BELAY_DIX = lib.getExe dix;
     BELAY_ROM = lib.getExe rom;
   };
+
+  postInstall = lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
+    installShellCompletion --cmd belay \
+      --bash <($out/bin/belay completions bash) \
+      --zsh <($out/bin/belay completions zsh) \
+      --fish <($out/bin/belay completions fish)
+  '';
 
   # The tests need tests/fixtures, which this source leaves out; `checks.<system>.cargo-test` runs
   # them.

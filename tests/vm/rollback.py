@@ -117,3 +117,15 @@ with subtest("a generation without an engine is refused with the plain commands"
     assert status == 3, (status, output)
     assert f"--switch-generation {number}" in output, output
     expect_state(base, base)
+
+with subtest("generations lists system generations and check runs local checks"):
+    gens_out = machine.succeed(as_ops("belay generations"))
+    assert "running" in gens_out and "no belay" in gens_out, gens_out
+    gens_json = json.loads(machine.succeed(as_ops("belay generations --json")))
+    assert gens_json["type"] == "generations", gens_json
+    assert any(g["running"] for g in gens_json["generations"]), gens_json
+    assert any(not g["has_engine"] for g in gens_json["generations"]), gens_json
+    status, output = terminal(["check"], PASSWORD)
+    assert status == 0 and "machine" in output, (status, output)
+    check_json = json.loads(machine.succeed("belay check --json"))
+    assert check_json["type"] == "check" and check_json["exit"] == 0, check_json

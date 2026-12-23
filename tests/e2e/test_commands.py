@@ -216,3 +216,59 @@ class Exec(unittest.TestCase):
         self.assertEqual(sudo_calls(run), [])
         self.assertEqual(run.argv("pw"), [])
         self.assertIn("failing on purpose", run.err)
+
+
+class Check(unittest.TestCase):
+    def test_runs_checks_on_selected_hosts_and_supports_json(self):
+        fixture = deploying()
+        fixture["web-1"]["engine"] = answer(0)
+        fixture["web-2"]["engine"] = answer(0)
+        fixture["web-1"]["trial"]["check"] = answer(
+            0,
+            checks=[
+                {
+                    "name": "web",
+                    "unit": "nginx.service",
+                    "state": "passed",
+                }
+            ],
+        )
+        fixture["web-2"]["trial"]["check"] = answer(
+            75,
+            checks=[
+                {
+                    "name": "web",
+                    "unit": "nginx.service",
+                    "state": "passed",
+                },
+                {
+                    "name": "api",
+                    "unit": "belay-check-api.service",
+                    "state": "pending",
+                    "message": "503 Service Unavailable",
+                },
+            ],
+        )
+        run = belay("check", "web-1", "web-2", fixture=fixture)
+        self.assertEqual(run.code, 75, run.err)
+        self.assertIn("web-1  (1/1 passed)", run.out)
+        self.assertIn("web-2  (1/2 passed)", run.out)
+        self.assertIn("503 Service Unavailable", run.out)
+
+        as_json = belay("check", "web-1", "--json", fixture=fixture)
+        self.assertEqual(as_json.code, 0, as_json.err)
+        [line] = [json.loads(line) for line in as_json.out.splitlines()]
+        self.assertEqual(line["type"], "check")
+        self.assertEqual(line["host"], "web-1")
+        self.assertEqual(line["exit"], 0)
+        self.assertEqual(line["checks"][0]["name"], "web")
+
+    def test_refuses_host_without_engine(self):
+        run = belay("check", "web-1", fixture=deploying())
+        self.assertEqual(run.code, 3, run.err)
+        self.assertIn("not on belay yet", run.err)
+
+    def test_watch_and_json_exclude_each_other(self):
+        run = belay("status", "--watch", "--json")
+        self.assertEqual(run.code, 2)
+        self.assertIn("--watch", run.err)

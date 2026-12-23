@@ -447,6 +447,71 @@ class Usage(unittest.TestCase):
         run = belay("--help")
         self.assertEqual(run.code, 0)
         self.assertIn("belay deploy", run.out)
+        self.assertIn("belay generations", run.out)
+        self.assertIn("belay check", run.out)
+
+        for cmd in (
+            "deploy",
+            "switch",
+            "status",
+            "check",
+            "generations",
+            "completions",
+        ):
+            sub = belay(cmd, "--help")
+            self.assertEqual(sub.code, 0, (cmd, sub.err))
+            self.assertIn(f"belay {cmd}", sub.out)
+            via_help = belay("help", cmd)
+            self.assertEqual(via_help.code, 0, (cmd, via_help.err))
+            self.assertEqual(sub.out, via_help.out)
+
+    def test_version_and_completions(self):
+        ver = belay("--version")
+        self.assertEqual(ver.code, 0, ver.err)
+        self.assertRegex(ver.out.strip(), r"^belay \S+ \(protocol 1\)$")
+        self.assertEqual(belay("-V").out, ver.out)
+
+        for shell, marker in [
+            ("bash", "complete -F _belay belay"),
+            ("zsh", "#compdef belay"),
+            ("fish", "complete -c belay"),
+        ]:
+            comp = belay("completions", shell)
+            self.assertEqual(comp.code, 0, (shell, comp.err))
+            self.assertIn(marker, comp.out)
+            self.assertEqual(comp.calls, [])
+
+    def test_typo_hints_for_commands_options_and_hosts(self):
+        cmd_typo = belay("deply", "web-1")
+        self.assertEqual(cmd_typo.code, 2)
+        self.assertIn("did you mean `belay deploy`?", cmd_typo.err)
+
+        opt_typo = belay("deploy", "--parralel", "2", "web-1")
+        self.assertEqual(opt_typo.code, 2)
+        self.assertIn("did you mean `--parallel`?", opt_typo.err)
+
+        host_typo = belay("plan", "wbe-1")
+        self.assertEqual(host_typo.code, 2)
+        self.assertIn("did you mean `web-1`?", host_typo.err)
+
+        tag_typo = belay("plan", "@wbe")
+        self.assertEqual(tag_typo.code, 2)
+        self.assertIn("did you mean `@web`?", tag_typo.err)
+
+    def test_color_flag_controls_ansi_sequences(self):
+        plain = belay("status", "gw")
+        self.assertEqual(plain.code, 0, plain.err)
+        self.assertNotIn("\x1b[", plain.out)
+
+        forced = belay("--color", "always", "status", "gw")
+        self.assertEqual(forced.code, 0, forced.err)
+        self.assertIn("\x1b[", forced.out)
+
+        suppressed = belay(
+            "--color", "never", "status", "gw", env={"CLICOLOR_FORCE": "1"}
+        )
+        self.assertEqual(suppressed.code, 0, suppressed.err)
+        self.assertNotIn("\x1b[", suppressed.out)
 
 
 class Settings(unittest.TestCase):

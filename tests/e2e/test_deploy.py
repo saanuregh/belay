@@ -533,5 +533,19 @@ class Json(unittest.TestCase):
         self.assertEqual(lines[0]["new"], TOPLEVELS["canary"]["out"])
 
 
+class Ask(unittest.TestCase):
+    def test_ask_refuses_without_a_terminal_before_touching_anything(self):
+        run = belay("deploy", "canary", "--ask", fixture=deploying())
+        self.assertEqual(run.code, 3, run.err)
+        self.assertIn("--ask", run.err)
+        self.assertEqual(run.calls, [])
+
+    def test_ask_and_json_exclude_each_other(self):
+        run = belay("deploy", "canary", "--ask", "--json")
+        self.assertEqual(run.code, 2, run.err)
+        self.assertIn("--ask", run.err)
+        self.assertEqual(run.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()
