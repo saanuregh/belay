@@ -103,6 +103,23 @@ fn systemd_boot_entries_name_their_system() {
     assert_eq!(entry.version(), Some(2));
 }
 
+#[test]
+fn systemd_boot_starts_the_newest_generation_nixos_26_11_wrote() {
+    let entry = |file_name: &str, generation: u64| SystemdBootEntry {
+        file_name: file_name.into(),
+        text: format!(
+            "title NixOS\nversion Generation {generation} NixOS Zokor 26.11.20261121.2786a2a \
+             (Linux 7.1.13), built on 2026-11-24\nsort-key nixos"
+        ),
+    };
+    let entries = [entry("nixos-b.conf", 9), entry("nixos-a.conf", 10)];
+    let newest = systemd_boot_default("default nixos-*\n", &entries);
+    assert_eq!(
+        newest.map(SystemdBootEntry::id).as_deref(),
+        Some("nixos-a.conf")
+    );
+}
+
 // The shape of NixOS's limine-install.py output, with one generation with specialisations.
 const LIMINE: &str = "timeout: 0
 default_entry: 1

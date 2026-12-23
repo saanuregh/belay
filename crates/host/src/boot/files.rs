@@ -33,8 +33,12 @@ impl SystemdBootEntry {
         })
     }
 
+    /// The generation. NixOS up to 26.11 writes `version Generation 12 NixOS …`, later ones
+    /// `version 12`.
     pub fn version(&self) -> Option<u64> {
-        self.value("version")?.parse().ok()
+        let version = self.value("version")?;
+        let version = version.strip_prefix("Generation ").unwrap_or(version);
+        version.split_whitespace().next()?.parse().ok()
     }
 
     /// Whether boot counting gave up on the entry: every try is used, or it was marked bad.
