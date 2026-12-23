@@ -37,6 +37,17 @@ pub fn install() -> Result<()> {
     Ok(())
 }
 
+/// Gives SIGTERM its default back, for a switch of this machine: it ends belay, and the trial goes
+/// on. Only Ctrl-C undoes it.
+pub fn only_ctrl_c() -> Result<()> {
+    // SAFETY: restoring a default handler has no preconditions.
+    if unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL) } == libc::SIG_ERR {
+        return Err(Error::failed("cannot reset the handler of SIGTERM")
+            .with_source(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }

@@ -3,7 +3,9 @@
 
 mod boot_check;
 mod commit;
+mod journal;
 mod loader;
+mod local;
 mod report;
 mod shim;
 mod systemd;
@@ -48,6 +50,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(("shim", rest)) = args.split_first().map(|(c, r)| (c.as_str(), r)) {
         std::process::exit(shim::run(rest));
+    }
+    if let Some(("local", rest)) = args.split_first().map(|(c, r)| (c.as_str(), r)) {
+        std::process::exit(local::run(rest));
     }
     let json = args.iter().any(|arg| arg == "--json");
     let restart = args.first().map(String::as_str) == Some("restart");

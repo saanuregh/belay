@@ -310,3 +310,13 @@ fn a_newer_engine_is_read_tolerantly() {
     assert_eq!(refusal.reason, RefusalReason::Unknown);
     assert_eq!(refusal.output, "");
 }
+
+#[test]
+fn the_report_is_the_last_json_line() {
+    let stdout = "activating the configuration...\n{\"protocol\":1,\"engine\":\"1.0.0\",\
+        \"result\":\"ok\",\"boot_id\":\"b\",\"running\":\"/r\",\"booted\":\"/r\"}\n";
+    let report = Report::last_in(stdout).unwrap();
+    assert_eq!(report.running, "/r");
+    assert!(Report::last_in("no report\n").is_none());
+    assert!(Report::last_in("{not json\n").is_none());
+}

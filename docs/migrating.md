@@ -39,8 +39,25 @@ instead.
 | `--target-host user@host` | `belay.deploy.addresses`, `belay.deploy.user` |
 | `--use-remote-sudo` / `--ask-sudo-password` | a non-root `user`, and `sudo.passwordCommand` in `belaySettings` or a prompt |
 | `--build-host` | `belay.deploy.buildOn` |
-| `switch` | `belay deploy` |
-| `boot` | `belay deploy --goal boot` (tried once at the next boot when the protection allows) |
+| `switch` | `belay switch` for the machine you are on, `belay deploy` for others |
+| `build`, `--rollback` | `belay build`, `belay rollback` |
+| `boot` | `belay switch --goal boot` for the machine you are on, `belay deploy --goal boot` for others (tried once at the next boot when the protection allows) |
+
+## From nh
+
+| nh | belay |
+|---|---|
+| `nh os switch`, `nh os boot` | `belay switch`, `belay switch --goal boot` |
+| `nh os build` | `belay build` |
+| `--ask`, `--hostname` | `--ask`, `--host` |
+| `nh os rollback` | `belay rollback` |
+| `NH_FLAKE` | `BELAY_FLAKE` |
+| Nix's options | after `--` |
+| `nh os test`, `--specialisation` | `nixos-rebuild test`, with or without `--specialisation` |
+| `nh clean` | NixOS's `services.angrr` with `nix.gc.automatic` |
+
+nh leaves the new system running when one of its services fails to start; belay goes back to the old
+one.
 
 ## What changes in behaviour
 

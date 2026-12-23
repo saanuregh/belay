@@ -5,7 +5,7 @@
 let
   inherit (pkgs) lib;
 in
-{
+rec {
   # `candidates` are other systems for the same VM, each the machine plus one module; they are in
   # the machine's store, and the scripts find them in `values["candidates"]`. A machine whose
   # values come from its own config sets `system.build.belayTestValues`, merged into `values`.
@@ -140,5 +140,102 @@ in
           echo -n "belay-test 0" > $out/init-interface-version
         '';
       };
+    };
+
+  # A test of `belay switch` and its siblings on the machine itself, as a user with a sudo password on
+  # a pseudo-terminal (terminal.py). The new systems are specialisations of one VM; a flake without
+  # inputs names the one to build (local.py), so real Nix evaluates and builds it offline.
+  mkLocalTest =
+    name: script:
+    let
+      variant = name: { environment.etc."belay-variant".text = name; };
+
+      # Records who ran it where, asks on the terminal while the test wants it, and fails on "n".
+      beforeStep = pkgs.writeShellScriptBin "before-step" ''
+        echo "$(id -un) $PWD $(pwd -P) $*" >>/tmp/before-steps
+        if [ -e /tmp/before-asks ]; then
+          printf 'sync settings? '
+          read -r answer </dev/tty
+          [ "$answer" = y ]
+        fi
+      '';
+
+      # A unit whose start takes a while, so the test can act during the activation.
+      slow = {
+        systemd.services.slow-start = {
+          wantedBy = [ "multi-user.target" ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = "${pkgs.coreutils}/bin/sleep 6";
+          };
+        };
+      };
+
+      machine = {
+        # What the README recommends for a laptop.
+        belay = {
+          enable = true;
+          deploy.enable = false;
+          stableSeconds = 0;
+          failedUnits = "warn";
+          rollbackFailure = "stay";
+          boot.protection = "none";
+          activationTimeout = 90;
+          switch.before.settings.command = [
+            "before-step"
+            "two words"
+          ];
+        };
+
+        users.users.ops = {
+          isNormalUser = true;
+          extraGroups = [ "wheel" ];
+          password = "ops-sudo-secret";
+          # A switch reloads the user manager of every login; `su` ends the last one in the middle.
+          linger = true;
+        };
+        nix.settings.substituters = lib.mkForce [ ];
+        system.switch.inhibitors.critical = "a";
+        environment.systemPackages = [
+          beforeStep
+          (pkgs.python3.withPackages (python: [ python.pexpect ]))
+        ];
+
+        specialisation = {
+          one.configuration = variant "one";
+          two.configuration = variant "two";
+          slow.configuration = lib.mkMerge [
+            (variant "slow")
+            slow
+          ];
+          # Activation exits 4: a unit fails to start.
+          broken.configuration.systemd.services.always-fails = {
+            wantedBy = [ "multi-user.target" ];
+            serviceConfig = {
+              Type = "oneshot";
+              ExecStart = "${pkgs.coreutils}/bin/false";
+            };
+          };
+          no-engine.configuration.belay.enable = lib.mkForce false;
+          inhibited.configuration.system.switch.inhibitors.critical = lib.mkForce "b";
+          init-interface.configuration.system.systemBuilderCommands = lib.mkAfter ''
+            echo -n "systemd 0" > $out/init-interface-version
+          '';
+        };
+      };
+    in
+    mkTest {
+      inherit name;
+      machine.imports = [
+        ../../nix/deploy-options.nix
+        machine
+      ];
+      values.terminal = "${./terminal.py}";
+      script = [
+        ./switch-common.py
+        ./local.py
+        script
+      ];
     };
 }

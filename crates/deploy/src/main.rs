@@ -10,6 +10,7 @@ mod exec;
 mod hooks;
 mod interrupt;
 mod inventory;
+mod local;
 mod programs;
 mod reach;
 mod report;
@@ -23,6 +24,7 @@ mod snapshot;
 mod source;
 mod ssh;
 mod sudo;
+mod terminal;
 
 use std::collections::BTreeMap;
 
@@ -77,19 +79,34 @@ fn run() -> Result<i32> {
     // `belay exec` inside a hook goes through the running deploy and reads no flake.
     let in_session =
         matches!(command, Command::Exec { .. }) && std::env::var_os(exec::ENV).is_some();
-    if !source_given && !in_session {
+    let mut source_known = source_given;
+    if !source_given && !in_session && command != Command::StatusHere {
         let here = std::env::current_dir().ok();
-        let (source, note) = source::default_source(
+        let found = source::default_source(
             std::env::var_os(source::FLAKE_ENV).as_deref(),
             here.as_deref().and_then(source::flake_above),
-        )?;
-        if let Some(note) = note {
-            eprintln!("belay: {note}");
+        );
+        match (found, &command) {
+            (Ok((source, note)), _) => {
+                if let Some(note) = note {
+                    eprintln!("belay: {note}");
+                }
+                global.source = source;
+                source_known = true;
+            }
+            // Only the folder of its `belay.switch.before` steps comes from the flake.
+            (Err(_), Command::RollbackHere { .. }) => {}
+            (Err(error), _) => return Err(error),
         }
-        global.source = source;
     }
     match command {
         Command::Help => Ok(exit::OK),
+        Command::Switch(options) => local::switch(&global, &options),
+        Command::BuildHere(options) => local::build(&global, &options),
+        Command::StatusHere => local::show_status(&global),
+        Command::RollbackHere { to } => {
+            local::rollback(&global, source_known.then_some(&global.source), to)
+        }
         Command::Plan(selection) => plan(&global, &selection),
         Command::Build(selection) => build(&global, &selection),
         Command::Deploy(selection, options) => run::deploy(&global, &selection, &options),

@@ -1,4 +1,9 @@
-{ lib, rustPlatform }:
+{
+  lib,
+  rustPlatform,
+  dix,
+  rom,
+}:
 let
   workspace = lib.importTOML ../Cargo.toml;
 in
@@ -16,6 +21,12 @@ rustPlatform.buildRustPackage {
   };
 
   cargoLock.lockFile = ../Cargo.lock;
+
+  # What `belay switch` shows the package diff and the build tree with.
+  env = {
+    BELAY_DIX = lib.getExe dix;
+    BELAY_ROM = lib.getExe rom;
+  };
 
   # The tests need tests/fixtures, which this source leaves out; `checks.<system>.cargo-test` runs
   # them.

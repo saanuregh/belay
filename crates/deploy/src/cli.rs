@@ -7,7 +7,13 @@ use crate::error::{Error, Result};
 use crate::inventory::{BuildOn, RestartWhen, Selection, Selector, Source};
 
 pub const USAGE: &str = "\
-usage:
+usage, for the machine you are on:
+  belay switch   [--goal switch|boot] [--ask] [--host NAME] [-- NIX-OPTION…]
+  belay build    [--host NAME] [-- NIX-OPTION…]
+  belay status
+  belay rollback [--to GENERATION]
+
+usage, for other hosts:
   belay plan    SEL…|--all
   belay build   SEL…|--all
   belay deploy  SEL…|--all [--restart ask|auto|never] [--parallel N] [--keep-going]
@@ -52,6 +58,17 @@ pub enum Command {
     Deploy(Selection, DeployOptions),
     Status(Selection),
     Restart(Selection),
+    /// `switch` of this machine.
+    Switch(SwitchOptions),
+    /// `build` without a selector: this machine's system.
+    BuildHere(LocalBuild),
+    /// `status` without a selector: this machine.
+    StatusHere,
+    /// `rollback` without a host: this machine.
+    RollbackHere {
+        /// The generation to go to, instead of the previous system.
+        to: Option<u64>,
+    },
     Confirm {
         host: String,
         address: Option<String>,
@@ -64,6 +81,23 @@ pub enum Command {
         sudo: bool,
         argv: Vec<String>,
     },
+}
+
+/// Which of the flake's systems this machine builds, and how.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalBuild {
+    /// The configuration's name; the machine's host name by default.
+    pub host: Option<String>,
+    /// Passed to `nix build` unchanged.
+    pub nix_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchOptions {
+    pub build: LocalBuild,
+    pub goal: DeployGoal,
+    /// Ask after the diff, before anything changes.
+    pub ask: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,8 +174,11 @@ pub fn parse(args: &[String]) -> Result<Cli> {
             "--json" => global.json = true,
             "--non-interactive" => global.non_interactive = true,
             "-v" | "--verbose" => global.verbose = global.verbose.saturating_add(1),
-            "--all" | "--keep-going" | "--sudo" => options.push((flag.to_string(), None)),
-            "--restart" | "--parallel" | "--build-on" | "--address" | "--goal" => {
+            "--all" | "--keep-going" | "--sudo" | "--ask" => {
+                options.push((flag.to_string(), None));
+            }
+            "--restart" | "--parallel" | "--build-on" | "--address" | "--goal" | "--host"
+            | "--to" => {
                 let value = value()?;
                 options.push((flag.to_string(), Some(value)));
             }
@@ -150,7 +187,7 @@ pub fn parse(args: &[String]) -> Result<Cli> {
         if inline.is_some()
             && matches!(
                 flag,
-                "--json" | "--non-interactive" | "--all" | "--keep-going" | "--sudo"
+                "--json" | "--non-interactive" | "--all" | "--keep-going" | "--sudo" | "--ask"
             )
         {
             return Err(Error::usage(format!("`{flag}` takes no value")));
@@ -181,7 +218,23 @@ pub fn parse(args: &[String]) -> Result<Cli> {
         ));
     }
     let name = words.remove(0);
+    if name == "switch" && !words.is_empty() {
+        return Err(Error::usage(format!(
+            "`belay switch` switches the machine you are on; deploy another host with `belay \
+             deploy {0}`, or use the configuration of that name here with `--host {0}`",
+            words[0]
+        )));
+    }
+    let all = options.iter().any(|(flag, _)| flag == "--all");
+    let here = match name.as_str() {
+        "switch" => true,
+        "build" | "status" | "rollback" => words.is_empty() && !all,
+        _ => false,
+    };
     let allowed: &[&str] = match name.as_str() {
+        "switch" => &["--goal", "--ask", "--host"],
+        "build" if here => &["--host"],
+        "rollback" if here => &["--to"],
         "plan" | "build" | "status" => &["--all"],
         "deploy" => &[
             "--all",
@@ -203,10 +256,23 @@ pub fn parse(args: &[String]) -> Result<Cli> {
     {
         return Err(Error::usage(format!("`belay {name}` takes no `{flag}`")));
     }
-    if name != "exec" && after_separator.is_some() {
+    let takes_words = name == "exec" || (here && matches!(name.as_str(), "switch" | "build"));
+    if !takes_words && after_separator.is_some() {
         return Err(Error::usage(format!(
             "`belay {name}` takes nothing after `--`"
         )));
+    }
+    if here {
+        if global.json && name != "status" {
+            return Err(Error::usage(format!(
+                "`belay {name}` of this machine takes no `--json`"
+            )));
+        }
+        return Ok(Cli {
+            source_given,
+            global,
+            command: command_here(&name, &options, after_separator.unwrap_or_default())?,
+        });
     }
     let has = |wanted: &str| options.iter().any(|(flag, _)| flag == wanted);
     let selection = Selection {
@@ -248,6 +314,48 @@ pub fn parse(args: &[String]) -> Result<Cli> {
     })
 }
 
+/// A command for the machine belay runs on.
+fn command_here(
+    name: &str,
+    options: &[(String, Option<String>)],
+    nix_args: Vec<String>,
+) -> Result<Command> {
+    let value = |wanted: &str| {
+        let found = options.iter().rev().find(|(flag, _)| flag == wanted);
+        found.and_then(|(_, value)| value.clone())
+    };
+    let build = LocalBuild {
+        host: value("--host"),
+        nix_args,
+    };
+    Ok(match name {
+        "switch" => Command::Switch(SwitchOptions {
+            build,
+            goal: value("--goal").map_or(Ok(DeployGoal::Switch), |goal| deploy_goal(&goal))?,
+            ask: options.iter().any(|(flag, _)| flag == "--ask"),
+        }),
+        "build" => Command::BuildHere(build),
+        "status" => Command::StatusHere,
+        _ => Command::RollbackHere {
+            to: value("--to")
+                .map(|text| {
+                    text.parse().map_err(|_| {
+                        Error::usage(format!("`--to` takes a generation number, not `{text}`"))
+                    })
+                })
+                .transpose()?,
+        },
+    })
+}
+
+fn deploy_goal(text: &str) -> Result<DeployGoal> {
+    match text {
+        "switch" => Ok(DeployGoal::Switch),
+        "boot" => Ok(DeployGoal::Boot),
+        _ => Err(Error::usage(format!("`--goal` does not take `{text}`"))),
+    }
+}
+
 fn one_host(command: &str, words: Vec<String>) -> Result<String> {
     match <[String; 1]>::try_from(words) {
         Ok([host]) if matches!(Selector::parse(&host), Selector::Name(_)) => Ok(host),
@@ -280,13 +388,7 @@ fn deploy_options(options: &[(String, Option<String>)]) -> Result<DeployOptions>
                     _ => return Err(invalid()),
                 });
             }
-            "--goal" => {
-                deploy.goal = match value {
-                    "switch" => DeployGoal::Switch,
-                    "boot" => DeployGoal::Boot,
-                    _ => return Err(invalid()),
-                };
-            }
+            "--goal" => deploy.goal = deploy_goal(value)?,
             "--parallel" => {
                 deploy.parallel = value
                     .parse()

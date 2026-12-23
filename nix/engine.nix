@@ -197,6 +197,10 @@ let
     restartTriggers = cfg.restart.triggers;
     bootCheckTimeout = cfg.bootCheck.timeout;
     shimConfirm = cfg.shim.confirm;
+    switchBefore = lib.mapAttrsToList (name: step: {
+      inherit name;
+      inherit (step) command;
+    }) cfg.switch.before;
     inherit bootLoader;
   };
   configFile = pkgs.writeText "belay.json" (builtins.toJSON configValue);
@@ -329,6 +333,28 @@ in
       description = ''
         Seconds after boot in which the required checks must pass. The deploy command waits as long
         for the other checks once it kept a new system.
+      '';
+    };
+
+    switch.before = mkOption {
+      type = types.attrsOf (
+        types.submodule {
+          options.command = mkOption {
+            type = types.nonEmptyListOf types.str;
+            example = [
+              "sync-settings"
+              "--ask"
+            ];
+            description = "The program, found on the caller's PATH, and its arguments.";
+          };
+        }
+      );
+      default = { };
+      description = ''
+        Commands `belay switch` runs on this machine before it evaluates the new system, and
+        `belay rollback` before it goes back, in name order. They run as the calling user, on the
+        terminal and in the flake's folder. A failure stops the switch. The running system's
+        commands are used.
       '';
     };
 

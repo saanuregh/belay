@@ -112,6 +112,8 @@ pub struct Inventory {
     pub hosts: Vec<Host>,
     /// Evaluated configurations without `belay.enable`, named only in error messages.
     pub disabled: Vec<String>,
+    /// Those with `belay.enable` but `belay.deploy.enable = false`.
+    pub switch_themselves: Vec<String>,
 }
 
 /// One command-line host selector.
@@ -234,7 +236,8 @@ pub fn chosen(names: Option<&[String]>) -> String {
 }
 
 /// The `--apply` function: per host `{ enable; deploy; protocols; system; bootCheckTimeout;
-/// optionalChecks; }`, or only `{ enable = false; }` for a host without `belay.enable`.
+/// optionalChecks; }`, or only `{ enable = false; }` for a host without `belay.enable`, with
+/// `switchesItself = true` for one with `belay.deploy.enable = false`.
 pub fn apply_expression(names: Option<&[String]>) -> String {
     format!(
         "configurations: ({}) ({})",
@@ -294,12 +297,18 @@ pub fn parse(json: &str, source: &Source) -> Result<Inventory> {
         boot_check_timeout: Option<u64>,
         #[serde(rename = "optionalChecks", default)]
         optional_checks: bool,
+        #[serde(rename = "switchesItself", default)]
+        switches_itself: bool,
     }
     let entries: BTreeMap<String, Entry> = serde_json::from_str(json).map_err(|source| {
         Error::failed("cannot read the evaluated host configurations").with_source(source)
     })?;
     let mut inventory = Inventory::default();
     for (name, entry) in entries {
+        if entry.switches_itself {
+            inventory.switch_themselves.push(name);
+            continue;
+        }
         if !entry.enable {
             inventory.disabled.push(name);
             continue;
@@ -344,7 +353,7 @@ pub fn select(inventory: &Inventory, selection: &Selection) -> Result<Vec<Host>>
     };
     if inventory.hosts.is_empty() && (selection.all || selection.selectors.is_empty()) {
         return Err(Error::usage(
-            "no host configuration sets `belay.enable = true`",
+            "no host to deploy: none sets `belay.enable = true` and leaves `belay.deploy.enable` on",
         ));
     }
     if selection.all {
@@ -364,6 +373,13 @@ pub fn select(inventory: &Inventory, selection: &Selection) -> Result<Vec<Host>>
     for selector in &selection.selectors {
         if inventory.hosts.iter().any(|host| matches(selector, host)) {
             continue;
+        }
+        if let Selector::Name(name) = selector
+            && inventory.switch_themselves.contains(name)
+        {
+            return Err(Error::usage(format!(
+                "`{name}` is never deployed (`belay.deploy.enable = false`): run `belay switch` on it"
+            )));
         }
         let (text, hint) = match selector {
             Selector::Name(name) if inventory.disabled.contains(name) => {

@@ -35,6 +35,18 @@ pub struct Report {
     pub refusal: Option<Refusal>,
 }
 
+impl Report {
+    /// The report in what an engine call printed: the last line that is a JSON object.
+    pub fn last_in(stdout: &str) -> Option<Report> {
+        stdout
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| line.starts_with('{'))
+            .and_then(|line| serde_json::from_str(line).ok())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ResultKind {

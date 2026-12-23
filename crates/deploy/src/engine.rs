@@ -46,36 +46,11 @@ pub fn call(
     argv.extend(args.iter().map(|arg| arg.to_string()));
     argv.push("--json".to_string());
     let output = session.run(host, connection, &argv, root, Stderr::Capture)?;
-    let report = parse(&output.stdout);
+    let report = Report::last_in(&output.stdout);
     Ok(Answer { output, report })
-}
-
-/// The report: the last line of the output that is a JSON object.
-pub fn parse(stdout: &str) -> Option<Report> {
-    stdout
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| line.starts_with('{'))
-        .and_then(|line| serde_json::from_str(line).ok())
 }
 
 /// Whether the engine reports a restart the running system owes.
 pub fn restart_owed(report: &Report) -> Option<&RestartReport> {
     report.restart.as_ref().filter(|restart| restart.needed)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_report_is_the_last_json_line() {
-        let stdout = "activating the configuration...\n{\"protocol\":1,\"engine\":\"1.0.0\",\
-            \"result\":\"ok\",\"boot_id\":\"b\",\"running\":\"/r\",\"booted\":\"/r\"}\n";
-        let report = parse(stdout).unwrap();
-        assert_eq!(report.running, "/r");
-        assert!(parse("no report\n").is_none());
-        assert!(parse("{not json\n").is_none());
-    }
 }

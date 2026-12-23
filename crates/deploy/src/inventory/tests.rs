@@ -3,7 +3,8 @@ use belay_protocol::{PROTOCOL, exit};
 use super::*;
 
 /// The evaluation's JSON for a few hosts: `gw` has two addresses and wave 900, `web-1`/`web-2`
-/// are tagged `web`, `canary` is in wave -1, `laptop` has no `belay.enable`.
+/// are tagged `web`, `canary` is in wave -1, `laptop` has no `belay.enable`, and `desk` is never
+/// deployed.
 fn fixture() -> String {
     let deploy = |addresses: &str, tags: &str, wave: i64| {
         format!(
@@ -15,7 +16,8 @@ fn fixture() -> String {
         format!(r#"{{"enable":true,"deploy":{deploy},"protocols":[1],"system":"x86_64-linux"}}"#)
     };
     format!(
-        r#"{{"web-2":{},"gw":{},"web-1":{},"canary":{},"laptop":{{"enable":false}}}}"#,
+        r#"{{"web-2":{},"gw":{},"web-1":{},"canary":{},"laptop":{{"enable":false}},
+            "desk":{{"enable":false,"switchesItself":true}}}}"#,
         host(deploy("[]", r#"["web"]"#, 0)),
         host(deploy(r#"["gw-a","gw-b"]"#, "[]", 900)),
         host(deploy("[]", r#"["web","eu"]"#, 0)),
@@ -43,6 +45,7 @@ fn parse_keeps_enabled_hosts_in_name_order() {
     let inventory = inventory();
     assert_eq!(names(&inventory.hosts), ["canary", "gw", "web-1", "web-2"]);
     assert_eq!(inventory.disabled, ["laptop"]);
+    assert_eq!(inventory.switch_themselves, ["desk"]);
     let gw = &inventory.hosts[1];
     assert_eq!(gw.protocols, [1]);
     assert_eq!(gw.system, "x86_64-linux");
@@ -139,6 +142,17 @@ fn a_host_without_belay_enable_is_never_selected() {
 }
 
 #[test]
+fn a_host_that_is_never_deployed_says_how_to_switch_it() {
+    let error = select(&inventory(), &selection(&["gw", "desk"])).unwrap_err();
+    assert_eq!(error.exit, exit::USAGE);
+    let text = error.to_string();
+    assert!(text.contains("belay.deploy.enable"), "{text}");
+    assert!(text.contains("`belay switch` on it"), "{text}");
+    let everything = select(&inventory(), &selection(&["*"])).unwrap();
+    assert!(!names(&everything).contains(&"desk"));
+}
+
+#[test]
 fn no_enabled_host_at_all() {
     let empty = parse(r#"{"laptop":{"enable":false}}"#, &Source::default()).unwrap();
     let error = select(&empty, &selection(&[])).unwrap_err();
@@ -232,6 +246,7 @@ fn apply_reads_only_deploy_facts() {
     for path in [
         "config.belay.enable",
         "config.belay.deploy",
+        "deploy.enable",
         "config.belay.protocols",
         "pkgs.stdenv.hostPlatform.system",
     ] {

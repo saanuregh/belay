@@ -43,6 +43,10 @@ let
           required = false;
         };
         hooks.beforeTrial.snapshot.script = "true";
+        switch.before.settings.command = [
+          "sync-settings"
+          "--ask"
+        ];
       };
     }
   ];
@@ -58,7 +62,12 @@ let
           required = false;
         };
         hooks.beforeTrial.snapshot.script = "true";
+        switch.before.settings.command = [
+          "sync-settings"
+          "--ask"
+        ];
         deploy = {
+          enable = false;
           addresses = [
             "gw.example.net"
             "192.0.2.1"
@@ -111,6 +120,7 @@ let
     bootCheckTimeout = defaults.belay.bootCheck.timeout;
     shim = defaults.belay.shim;
     hooks = defaults.belay.hooks;
+    switchBefore = defaults.belay.switch.before;
   };
   deployDefaults = defaults.belay.deploy;
 
@@ -141,9 +151,11 @@ let
           afterConfirm = { };
           afterRollback = { };
         };
+        switchBefore = { };
       };
     "deploy option defaults" =
       deployDefaults == {
+        enable = true;
         addresses = [ ];
         user = null;
         tags = [ ];
@@ -201,6 +213,9 @@ let
         unit = "x.service";
         unixSocket = "/run/x.sock";
       };
+    });
+    "refuses an empty command before a switch" = refuses (enabledWith {
+      switch.before.x.command = [ ];
     });
     "refuses a unit without its suffix" = refuses (enabledWith {
       checks.x.unit = "nginx";
@@ -278,6 +293,7 @@ pkgs.runCommand "belay-options" { nativeBuildInputs = [ pkgs.jq ]; } ''
     and .bootCheckTimeout == 300 and .shimConfirm == "self" and .restartTriggers == {}
     and .checks == [{"name":"app","required":true,"unit":"app.service"},{"name":"site","required":false,"unit":"belay-check-site.service"},{"name":"wan","required":true,"unit":"belay-check-wan.service"}]
     and .hooks == {"beforeTrial":["belay-hook-beforeTrial-snapshot.service"],"afterConfirm":[],"afterRollback":[]}
+    and .switchBefore == [{"name":"settings","command":["sync-settings","--ask"]}]
   ' ${configFile} >/dev/null || { echo "FAIL: belay.json content"; cat ${configFile}; exit 1; }
   touch $out
 ''

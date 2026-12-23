@@ -1,0 +1,102 @@
+# The NixOS test driver defines `machine` and `subtest`; switch-common.py and local.py run first.
+# ruff: noqa: F821
+GO_BACK = "Go back to generation \\d+\\? \\[y/N\\]"
+
+with subtest("a system to go back to"):
+    status, output = switch(one, PASSWORD)
+    assert status == 0, (status, output)
+
+with subtest(
+    "a second switch is refused before it builds, and rollback undoes the first"
+):
+    status, output = switch(two, PASSWORD)
+    assert status == 0, (status, output)
+    build_next(slow)
+    machine.succeed(
+        f"systemd-run --quiet --unit=first --setenv=PATH=/run/current-system/sw/bin belay switch --flake {FLAKE} -- --impure"
+    )
+    machine.wait_until_succeeds(
+        'belay status --json | grep -q \'"phase":"activating"\'', timeout=20
+    )
+    status, output = switch(one)
+    assert status == 3 and "belay rollback" in output, (status, output)
+    status, output = terminal(["rollback", "--to", "1"])
+    assert status == 3 and "still runs" in output, (status, output)
+    status, output = terminal(["rollback"], PASSWORD)
+    assert status == 0 and f"undone: {two} runs again" in output, (status, output)
+    assert "[y/N]" not in output, output
+    wait_until_settled()
+    expect_state(two, two)
+
+with subtest("a third system"):
+    status, output = switch(slow, PASSWORD)
+    assert status == 0, (status, output)
+
+with subtest("rollback asks, goes back to the previous system, and returns"):
+    before = generation()
+    status, output = terminal(["rollback"], {"wait": GO_BACK, "send": "n\n"})
+    assert status == 3 and generation() == before, (status, output)
+    machine.succeed("rm -f /tmp/before-steps")
+    status, output = terminal(["rollback"], {"wait": GO_BACK, "send": "y\n"}, PASSWORD)
+    assert status == 0, (status, output)
+    expect_state(two, two)
+    machine.succeed("test -e /tmp/before-steps")
+    status, output = terminal(["rollback"], {"wait": GO_BACK, "send": "y\n"}, PASSWORD)
+    assert status == 0, (status, output)
+    expect_state(slow, slow)
+
+with subtest("rollback after an undone switch says that it was undone already"):
+    status, output = switch(broken, PASSWORD)
+    assert status == 1, (status, output)
+    wait_until_settled()
+    status, output = terminal(["rollback"], {"wait": GO_BACK, "send": "\n"})
+    assert status == 3 and "already undone" in output, (status, output)
+    expect_state(slow, slow)
+
+with subtest(
+    "--goal boot keeps the system for the next boot, and rollback takes it back"
+):
+    status, output = switch(one, PASSWORD, options=["--goal", "boot"])
+    assert status == 0 and "next boot" in output, (status, output)
+    expect_state(slow, one)
+    output = machine.succeed(as_ops("belay status"))
+    assert "restart owed" in output, output
+    status, output = terminal(["rollback"], {"wait": GO_BACK, "send": "y\n"}, PASSWORD)
+    assert status == 0, (status, output)
+    assert "boots next again" in output, output
+    expect_state(slow, slow)
+    assert "no restart needed" in machine.succeed(as_ops("belay status"))
+
+with subtest("rollback from a tested system goes to the profile's"):
+    machine.succeed(f"{broken}/bin/switch-to-configuration test || true")
+    assert current() == broken, current()
+    status, output = terminal(["rollback"], {"wait": GO_BACK, "send": "y\n"}, PASSWORD)
+    assert status == 0, (status, output)
+    expect_state(slow, slow)
+
+with subtest("a broken flake does not stop a rollback"):
+    machine.succeed("rm -f /tmp/before-steps", "install -d -o ops /home/ops/broken")
+    machine.succeed("echo '{' >/home/ops/broken/flake.nix")
+    status, output = terminal(
+        ["rollback", "--flake", "/home/ops/broken"],
+        {"wait": GO_BACK, "send": "y\n"},
+        PASSWORD,
+    )
+    assert status == 0 and "in this folder instead" in output, (status, output)
+    machine.succeed("test -e /tmp/before-steps")
+
+with subtest("--to names a generation and does not ask"):
+    status, output = terminal(["rollback", "--to", "1"], PASSWORD)
+    assert status == 0 and "[y/N]" not in output, (status, output)
+    expect_state(base, base)
+    status, output = terminal(["rollback", "--to", "999"])
+    assert status == 2 and "no generation 999" in output, (status, output)
+
+with subtest("a generation without an engine is refused with the plain commands"):
+    machine.succeed(f"nix-env -p {PROFILE} --set {no_engine}")
+    number = generation()
+    machine.succeed(f"nix-env -p {PROFILE} --set {base}")
+    status, output = terminal(["rollback"])
+    assert status == 3, (status, output)
+    assert f"--switch-generation {number}" in output, output
+    expect_state(base, base)

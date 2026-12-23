@@ -2,7 +2,8 @@
 
 belay is a safety-first deploy framework for NixOS: an on-host engine (`belay-host`, the
 `belay.*` NixOS options), a deploy command (`belay`, the `belay.deploy.*` options and
-the `belaySettings` flake output that `belay.lib.mkSettings` makes), and a shim for other deploy tools.
+the `belaySettings` flake output that `belay.lib.mkSettings` makes), `belay switch` for the machine it
+runs on (`crates/deploy/src/local.rs`), and a shim for other deploy tools.
 
 Docs: `README.md` (overview, options, commands), `docs/boot-protection.md`, `docs/hooks.md`,
 `docs/integrations.md`, `docs/migrating.md`. Update them in the same change as the behaviour.
@@ -24,6 +25,9 @@ A ```` ```nix module ```` block in any of them is evaluated by `checks.<system>.
   belay may be older than the flake: it rejects names it does not know, and takes an absent one for
   off, so `nix/mk-settings.nix` leaves out only off values. The structs of the settings and of
   `belay.deploy` all have `deny_unknown_fields`, for the same reason.
+- A local switch reads no `belaySettings` and drives the target's engine only through `start`,
+  `status` and `rollback` (`crates/host/src/local.rs`), so an older belay can install a newer one and
+  go back to an older engine.
 - belay never changes the operator's working tree, index, branches or lock file
   (`crates/deploy/src/snapshot.rs`).
 - No product logic: nothing knows about a particular secrets manager, VPN or host role. Setups

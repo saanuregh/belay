@@ -4,6 +4,7 @@ let
   deploy =
     overrides:
     {
+      enable = true;
       addresses = [ ];
       user = null;
       tags = [ ];
@@ -47,6 +48,15 @@ in
   off = host "x86_64-linux" {
     enable = false;
     deploy = throw "the inventory read a disabled host's deploy facts";
+  };
+  desk = host "x86_64-linux" {
+    enable = true;
+    protocols = throw "the inventory read more of a host that is never deployed";
+    checks = throw "the inventory read more of a host that is never deployed";
+    deploy = {
+      enable = false;
+      addresses = throw "the inventory read more of a host that is never deployed";
+    };
   };
   # A configuration without the belay modules at all.
   plain = {

@@ -3,8 +3,6 @@
 //! A restart waits for the host to answer with a new boot ID, then for its boot check, and fails
 //! when the host came back on another system than the new one.
 
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant};
 
 use belay_protocol::{BootCheckState, BootReport, Protection, Reason, Report, RestartReport, exit};
@@ -16,6 +14,7 @@ use crate::inventory::{Host, RestartWhen};
 use crate::report::word;
 use crate::session::Session;
 use crate::ssh::Connection;
+use crate::terminal;
 
 /// How long past `bootCheck.timeout` the deployer waits for the boot check's verdict.
 const BOOT_CHECK_GRACE: u64 = 30;
@@ -110,9 +109,6 @@ pub fn reasons(restart: &RestartReport) -> String {
 
 /// Asks on the terminal whether to restart `host` now. No terminal, or Ctrl-C, means no.
 pub fn ask(host: &Host, report: &Report) -> bool {
-    let Ok(mut tty) = OpenOptions::new().read(true).write(true).open("/dev/tty") else {
-        return false;
-    };
     let mut text = String::new();
     if let Some(message) = &host.deploy.restart.message {
         text.push_str(&format!("{message}\n"));
@@ -134,19 +130,7 @@ pub fn ask(host: &Host, report: &Report) -> bool {
             text.push_str(&format!("boot protection: {protection}\n"));
         }
     }
-    text.push_str(&format!("Restart {} now? [y/N] ", host.name));
-    if tty
-        .write_all(text.as_bytes())
-        .and_then(|()| tty.flush())
-        .is_err()
-    {
-        return false;
-    }
-    let mut answer = String::new();
-    if BufReader::new(&tty).read_line(&mut answer).is_err() || interrupt::interrupted() {
-        return false;
-    }
-    matches!(answer.trim(), "y" | "Y" | "yes")
+    terminal::yes(&format!("{text}Restart {} now?", host.name))
 }
 
 /// Restarts the host with `<system>/bin/belay-host restart`, then waits for a new boot ID and

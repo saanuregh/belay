@@ -12,12 +12,10 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::process::Command;
 
 use belay_host::Error;
 use belay_host::config::BelayConfig;
@@ -27,7 +25,7 @@ use belay_protocol::{Goal, Phase, RefusalReason, ResultKind, exit, units};
 
 use crate::trial::{self, StartOptions, TrialDir, read_optional};
 use crate::worker::ACTIVATION_FILE;
-use crate::{Failure, systemd};
+use crate::{Failure, journal, systemd};
 
 /// The real `switch-to-configuration`, moved aside by `nix/engine.nix`.
 const DIRECT: &str = "bin/switch-to-configuration-direct";
@@ -261,9 +259,9 @@ fn shim(args: &[String]) -> Result<i32, Failure> {
         crate::name(&started.confirm)
     );
     let dir = TrialDir::new(&started.id);
-    let relay = follow_journal(&started.id);
+    let relay = journal::follow(&started.id, false);
     let settled = dir.wait();
-    stop_following(relay);
+    journal::stop(relay);
     let (state, files) = settled?;
     let activation = read_optional(&dir.file(ACTIVATION_FILE))?;
     let code = exit_code(&state, &files, activation.as_deref());
@@ -290,7 +288,7 @@ fn next_boot(toplevel: &Path) -> Result<i32, Failure> {
 }
 
 /// systemd runs as PID 1 of this root: its runtime directory exists, and PID 1's root is ours.
-fn systemd_runs() -> bool {
+pub fn systemd_runs() -> bool {
     let same_root = match (fs::metadata("/proc/1/root"), fs::metadata("/")) {
         (Ok(pid1), Ok(ours)) => pid1.dev() == ours.dev() && pid1.ino() == ours.ino(),
         _ => false,
@@ -310,55 +308,6 @@ fn use_engine_path(caller_path: Option<&OsString>) {
     }
     // SAFETY: the shim has started no threads yet, so nothing reads the environment concurrently.
     unsafe { std::env::set_var("PATH", path) };
-}
-
-/// Relays the trial's units' journal (worker, hooks, confirm, rollback) to stderr, from its start.
-fn follow_journal(id: &str) -> Option<Child> {
-    let stderr = match std::io::stderr().as_fd().try_clone_to_owned() {
-        Ok(fd) => fd,
-        Err(error) => {
-            eprintln!("belay: cannot relay the trial's journal: {error}");
-            return None;
-        }
-    };
-    let spawned = Command::new("journalctl")
-        .args([
-            "--follow",
-            "--lines=all",
-            "--output=cat",
-            "--no-pager",
-            "--quiet",
-            &format!("--unit=belay-*{id}*"),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stderr))
-        .spawn();
-    match spawned {
-        Ok(child) => Some(child),
-        Err(error) => {
-            eprintln!("belay: cannot relay the trial's journal: journalctl: {error}");
-            None
-        }
-    }
-}
-
-/// Lets the relay catch up with what the units logged last, then ends it.
-fn stop_following(relay: Option<Child>) {
-    let Some(mut relay) = relay else {
-        return;
-    };
-    if let Err(error) = Command::new("journalctl")
-        .arg("--sync")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .status()
-    {
-        eprintln!("belay: journalctl --sync: {error}");
-    }
-    std::thread::sleep(Duration::from_millis(500));
-    // kill() fails only when journalctl already exited, which needs no action.
-    let _ = relay.kill();
-    let _ = relay.wait();
 }
 
 /// One line on how the trial ended, and what to do when it needs someone.

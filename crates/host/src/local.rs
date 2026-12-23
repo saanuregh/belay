@@ -1,0 +1,247 @@
+//! `belay-host local switch|undo`: the part of `belay switch` and `belay rollback` that needs root.
+//! The installed belay runs its own `belay-host` through sudo once, and this drives the engine of
+//! the system it switches to only through `start`, `status` and `rollback`. So it works with every
+//! engine that speaks the protocol, also the older one of an earlier generation.
+//!
+//! The trial runs in its own units, so this process may end at any moment and the trial still
+//! settles. Ctrl-C is the one signal that undoes it. A closed terminal and `kill` only end the
+//! waiting: a switch may restart the desktop, and with it the terminal belay runs in.
+
+use std::io::Write;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use belay_host::Error;
+use belay_protocol::{DecisionLink, Report, ResultKind, exit};
+
+use crate::systemd::{self, Ran};
+use crate::trial::TrialDir;
+use crate::{Failure, Options, journal, shim};
+
+/// Where the helper finds `journalctl`; the engines bring their own programs.
+const PATH: &str = "/run/current-system/sw/bin";
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static ENDED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_interrupt(_: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn on_end(_: libc::c_int) {
+    ENDED.store(true, Ordering::SeqCst);
+}
+
+/// Turns SIGINT, SIGHUP and SIGTERM into flags, so none of them ends this process while it arms a
+/// trial.
+fn hold_signals() -> Result<(), Error> {
+    let handlers: [(libc::c_int, extern "C" fn(libc::c_int)); 3] = [
+        (libc::SIGINT, on_interrupt),
+        (libc::SIGHUP, on_end),
+        (libc::SIGTERM, on_end),
+    ];
+    for (signal, handler) in handlers {
+        // SAFETY: the handlers only store to an atomic, which is async-signal-safe.
+        if unsafe { libc::signal(signal, handler as libc::sighandler_t) } == libc::SIG_ERR {
+            return Err(Error::Command {
+                command: "signal".into(),
+                message: std::io::Error::last_os_error().to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Prints a line for the user. The terminal may be gone, which must not end this process.
+fn say(text: &str) {
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
+
+/// `belay-host local …`; returns the exit status.
+pub fn run(args: &[String]) -> i32 {
+    let (message, code) = match local(args) {
+        Ok(code) => return code,
+        Err(Failure::Usage(message)) => (message, exit::USAGE),
+        Err(Failure::Refused(message) | Failure::RefusedWith(_, message)) => {
+            (message, exit::REFUSED)
+        }
+        Err(Failure::Error(error)) => (error.to_string(), exit::NEEDS_HUMAN),
+    };
+    say(&format!("belay: {message}"));
+    code
+}
+
+fn local(args: &[String]) -> Result<i32, Failure> {
+    let Some((action, rest)) = args.split_first() else {
+        return Err(Failure::Usage("local needs switch or undo".into()));
+    };
+    let mut options = Options::parse(rest)?;
+    if !systemd::is_root() {
+        return Err(Failure::Refused("switching this machine needs root".into()));
+    }
+    if !shim::systemd_runs() {
+        return Err(Failure::Refused(
+            "switching this machine needs systemd as PID 1".into(),
+        ));
+    }
+    // SAFETY: no thread has started yet, so nothing reads the environment concurrently.
+    unsafe { std::env::set_var("PATH", PATH) };
+    match action.as_str() {
+        "switch" => {
+            let system = options
+                .value("--system")?
+                .ok_or_else(|| Failure::Usage("local switch needs --system PATH".into()))?;
+            let goal = options
+                .value("--goal")?
+                .unwrap_or_else(|| "switch".to_string());
+            options.finish()?;
+            switch(&Engine::of(Path::new(&system))?, &goal)
+        }
+        "undo" => {
+            options.finish()?;
+            undo()
+        }
+        other => Err(Failure::Usage(format!("unknown local action {other}"))),
+    }
+}
+
+/// A system's own `bin/belay-host`.
+#[derive(Clone)]
+struct Engine {
+    program: PathBuf,
+}
+
+impl Engine {
+    fn of(system: &Path) -> Result<Engine, Failure> {
+        let program = system.join("bin/belay-host");
+        if !program.exists() {
+            return Err(Failure::Refused(format!(
+                "{} has no belay engine (belay.enable)",
+                system.display()
+            )));
+        }
+        Ok(Engine { program })
+    }
+
+    /// Runs the engine in a process group of its own, so Ctrl-C reaches only this process.
+    fn call(&self, args: &[&str]) -> Result<Ran, Error> {
+        systemd::capture(
+            Command::new(&self.program)
+                .args(args)
+                .arg("--json")
+                .process_group(0),
+        )
+    }
+}
+
+fn code(ran: &Ran) -> i32 {
+    ran.code.unwrap_or(exit::NEEDS_HUMAN)
+}
+
+/// Shows what an engine call told the user.
+fn relay_messages(ran: &Ran) {
+    let messages = ran.stderr.trim_end();
+    if !messages.is_empty() {
+        say(messages);
+    }
+}
+
+/// Passes an answer on: its messages to the user, its report to belay.
+fn pass_on(ran: &Ran) {
+    relay_messages(ran);
+    let _ = std::io::stdout().write_all(ran.stdout.as_bytes());
+}
+
+/// Runs a trial of the engine's system and waits until it settled. Prints the engine's last
+/// report; exits as the engine does, 100 when the new system waits for a reboot, and 130 after a
+/// Ctrl-C.
+fn switch(engine: &Engine, goal: &str) -> Result<i32, Failure> {
+    hold_signals()?;
+    let interrupted = || INTERRUPTED.load(Ordering::SeqCst);
+    let started = engine.call(&["start", "--confirm", "self", "--goal", goal])?;
+    let report = Report::last_in(&started.stdout);
+    let result = report.as_ref().map(|report| report.result);
+    let trial = match result {
+        Some(ResultKind::Started | ResultKind::Unconfirmed) => {
+            report.and_then(|report| report.trial)
+        }
+        // Nothing was changed yet.
+        Some(ResultKind::NeedsReboot) if interrupted() => return Ok(exit::INTERRUPTED),
+        Some(ResultKind::NeedsReboot) => {
+            // Nothing can activate it now, so it is kept for the next boot, as a deploy does.
+            let kept = engine.call(&["start", "--confirm", "self", "--goal", "boot"])?;
+            pass_on(&kept);
+            return Ok(match code(&kept) {
+                exit::OK => exit::NEEDS_REBOOT,
+                other => other,
+            });
+        }
+        _ => None,
+    };
+    let Some(trial) = trial else {
+        pass_on(&started);
+        // A system kept for the next boot is kept whole; belay says so.
+        return Ok(match code(&started) {
+            exit::OK if goal == "boot" && interrupted() => exit::INTERRUPTED,
+            other => other,
+        });
+    };
+    relay_messages(&started);
+    let relay = journal::follow(&trial.id, true);
+    // A system that ran before the trial leaves nothing to go back to: undoing would activate the
+    // boot default, which may never have run.
+    let undoes = result == Some(ResultKind::Started);
+    let settled = wait(engine, undoes);
+    journal::stop(relay);
+    let Some(settled) = settled? else {
+        return Ok(exit::PENDING);
+    };
+    pass_on(&settled);
+    Ok(if interrupted() {
+        exit::INTERRUPTED
+    } else {
+        code(&settled)
+    })
+}
+
+/// Waits until the trial settled, and rolls it back on Ctrl-C when it `undoes`. `None` when a signal ended the
+/// waiting; the trial goes on.
+fn wait(engine: &Engine, undoes: bool) -> Result<Option<Ran>, Error> {
+    let waiting = {
+        let engine = engine.clone();
+        std::thread::spawn(move || engine.call(&["status", "--wait"]))
+    };
+    let mut undoing = false;
+    while !waiting.is_finished() {
+        if ENDED.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        if undoes && !undoing && INTERRUPTED.load(Ordering::SeqCst) {
+            undoing = true;
+            say("belay: interrupted; going back to the old system");
+            // Refused when the trial was kept in the same moment, which its report then shows.
+            engine.call(&["rollback"])?;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    waiting
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        .map(Some)
+}
+
+/// Rolls back the trial that runs now, with the engine that started it.
+fn undo() -> Result<i32, Failure> {
+    let running = TrialDir::latest()?;
+    let running = match running {
+        Some(dir) if dir.decision()? != Some(DecisionLink::Confirmed) => dir,
+        _ => return Err(Failure::Refused("there is no trial to undo".into())),
+    };
+    hold_signals()?;
+    let answer = Engine::of(&running.file("new"))?.call(&["rollback"])?;
+    pass_on(&answer);
+    Ok(code(&answer))
+}

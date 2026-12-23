@@ -27,6 +27,10 @@ First version.
 - `requireCommitted` deploys exactly one commit, plus what `beforeBuild` hooks change under their
   `mayChange`.
 - `belay.lib.fakeHosts` tests hooks with the real belay against fake hosts.
+- Local switch: `belay switch`, and `build`, `status` and `rollback` without a host, act on the machine
+  belay runs on, without SSH or `belaySettings`. Ctrl-C undoes the trial; a closed terminal does not.
+  `belay.switch.before` commands run on the caller's terminal first, and `belay.deploy.enable = false`
+  keeps such a machine out of deploys.
 - Shim (`belay.shim.enable`): `switch` and `test` from nixos-rebuild, nh, colmena, clan, comin,
   wire, deploy-rs (`activate.custom`, `autoRollback = false`) and `system.autoUpgrade` become
   trials. A system profile entry that wraps the system, as deploy-rs makes, counts as that

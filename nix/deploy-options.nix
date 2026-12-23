@@ -6,6 +6,16 @@ let
 in
 {
   options.belay.deploy = {
+    enable = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        Whether the deploy command may reach this host. Turn it off on a machine that switches
+        itself with `belay switch`, such as a laptop: `--all` then leaves it out, and naming it is
+        an error.
+      '';
+    };
+
     addresses = mkOption {
       type = types.listOf types.str;
       default = [ ];

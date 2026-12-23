@@ -3,6 +3,9 @@
 The engine works under any deploy tool. Every NixOS deploy tool ends by running the new system's
 `bin/switch-to-configuration`, so that program is where belay hooks in.
 
+You need none of this on a machine you switch by hand: [`belay switch`](../README.md#switching-the-machine-you-are-on)
+runs the trial itself.
+
 ## The shim
 
 ```nix module

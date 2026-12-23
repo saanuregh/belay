@@ -175,3 +175,65 @@ fn exec_takes_the_command_after_the_separator() {
     usage_error("exec gw --");
     usage_error("plan gw -- x");
 }
+
+#[test]
+fn without_a_host_the_command_is_for_this_machine() {
+    let plain = SwitchOptions {
+        build: LocalBuild::default(),
+        goal: DeployGoal::Switch,
+        ask: false,
+    };
+    assert_eq!(run("switch").unwrap().command, Command::Switch(plain));
+    assert_eq!(
+        run("switch --ask --goal boot --host desk -- --show-trace --option cores 2")
+            .unwrap()
+            .command,
+        Command::Switch(SwitchOptions {
+            build: LocalBuild {
+                host: Some("desk".into()),
+                nix_args: ["--show-trace", "--option", "cores", "2"]
+                    .map(String::from)
+                    .to_vec(),
+            },
+            goal: DeployGoal::Boot,
+            ask: true,
+        })
+    );
+    assert_eq!(
+        run("build").unwrap().command,
+        Command::BuildHere(LocalBuild::default())
+    );
+    assert_eq!(run("status --json").unwrap().command, Command::StatusHere);
+    assert_eq!(
+        run("rollback").unwrap().command,
+        Command::RollbackHere { to: None }
+    );
+    assert_eq!(
+        run("rollback --to 12").unwrap().command,
+        Command::RollbackHere { to: Some(12) }
+    );
+}
+
+#[test]
+fn a_host_never_mixes_with_the_options_of_this_machine() {
+    let error = usage_error("switch gw");
+    assert!(error.contains("`belay deploy gw`"), "{error}");
+    assert!(error.contains("`--host gw`"), "{error}");
+    usage_error("switch --all");
+    usage_error("switch --goal test");
+    usage_error("switch --json");
+    usage_error("switch --ask=yes");
+    usage_error("build gw --host desk");
+    usage_error("build --all -- --show-trace");
+    usage_error("build gw -- --show-trace");
+    usage_error("status --host desk");
+    usage_error("status -- x");
+    usage_error("rollback gw --to 3");
+    usage_error("rollback --to newest");
+    usage_error("rollback -- x");
+    usage_error("deploy gw --ask");
+    assert_eq!(
+        run("rollback gw").unwrap().command,
+        Command::Rollback { host: "gw".into() }
+    );
+}

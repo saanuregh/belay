@@ -22,6 +22,7 @@ belay tries a new system before keeping it:
 | Layer | What you use | For |
 |---|---|---|
 | Engine | `belay.*` options (`nixosModules.engine`) | any host; works with any deploy tool |
+| Local switch | `belay switch` | the machine you sit at, with an automatic undo |
 | Deploy command | `belay` (`belay.deploy.*` options, a `belaySettings` flake output) | pushing from your machine or CI |
 | Shim | `belay.shim.enable` | nixos-rebuild, nh, colmena, clan, comin, wire, `system.autoUpgrade` unchanged; deploy-rs with [one profile change](docs/integrations.md#deploy-rs) |
 
@@ -45,6 +46,46 @@ nix run github:saanuregh/belay -- deploy box
 
 `box` is reached over SSH by its attribute name. Every `nixosConfigurations` host with
 `belay.enable` can be deployed; others are ignored.
+
+## Switching the machine you are on
+
+`belay switch` builds this machine's configuration, shows which packages change, asks sudo for your
+password, and switches in a trial. A switch that fails goes back to the old system by itself. No SSH
+is involved, uncommitted changes are fine, and `belaySettings` are not read.
+
+```nix module
+{
+  belay = {
+    enable = true;
+    # Never deployed: `belay deploy --all` leaves this machine out.
+    deploy.enable = false;
+    # Someone sits here: keep a system whose unrelated service failed, and never reboot by surprise.
+    failedUnits = "warn";
+    rollbackFailure = "stay";
+    # Without checks there is nothing to watch for a while.
+    stableSeconds = 0;
+    # A laptop that hibernates may use up a one-time boot entry when it wakes up.
+    boot.protection = "none";
+    # Commands that run before a switch, on your terminal; one that fails stops it.
+    switch.before.settings.command = [ "sync-settings" "--ask" ];
+  };
+}
+```
+
+- **Ctrl-C** goes back to the old system. With `--goal boot` it may come too late, which belay then says.
+  A closed terminal does not go back: the switch finishes or undoes itself, and `belay status` says
+  which. So a switch may restart your desktop.
+- **`--ask`** asks after the package diff. **`--goal boot`** uses the new system from the next boot on.
+- **`belay rollback`** shows both systems and asks, then goes back to the one before. Run it again to
+  return. While a switch runs, it undoes that switch.
+- **A service that cannot start undoes the whole switch.** To run the new system anyway, use the
+  `nixos-rebuild` command that belay prints; it does not go through belay.
+- **The configuration** is the one named like the machine; `--host NAME` picks another.
+- **Options for Nix** go after `--`: `belay switch -- --show-trace`.
+- `switch.before` commands are the running system's, so a new one runs from the next switch on.
+
+Exit codes: 0 switched, 1 undone or not built, 2 usage, 3 refused before any change, 4 needs a human,
+75 the switch goes on without belay, 100 the new system only starts at the next boot, 130 Ctrl-C.
 
 ## Declaring health and rollout
 
@@ -147,6 +188,17 @@ It needs a flake in Git. A repository whose files go through Git filters, such a
 refused, because Nix reads a commit without them.
 
 ## Commands
+
+For the machine you are on ([above](#switching-the-machine-you-are-on)):
+
+```text
+belay switch   [--goal switch|boot] [--ask]  build, show the changes, try, keep or undo
+belay build                                  build and show the changes, change nothing
+belay status                                 what runs, what boots next, whether a restart is needed
+belay rollback [--to GENERATION]             undo the running switch, or go back one system
+```
+
+For other hosts:
 
 ```text
 belay plan    SEL…|--all            what would happen, per wave

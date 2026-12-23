@@ -81,7 +81,7 @@ impl<'a> OnDemand<'a> {
 }
 
 /// The folder of a `--file` argument.
-fn folder_of(path: &str) -> PathBuf {
+pub fn folder_of(path: &str) -> PathBuf {
     let path = Path::new(path);
     if path.is_dir() {
         return path.to_path_buf();
