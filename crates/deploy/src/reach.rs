@@ -13,6 +13,7 @@ use belay_protocol::{Phase, Protection, Report, exit};
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
+use crate::interrupt;
 use crate::inventory::{BuildOn, Host};
 use crate::report::word;
 use crate::settings::Settings;
@@ -198,31 +199,53 @@ pub fn reach_all(
 /// trust, and the current engine's status. Changes nothing. With `address` only there; otherwise
 /// at the host's addresses in order, going on to the next only when SSH cannot connect.
 pub fn contact(host: &Host, address: Option<&str>) -> Result<(Target, Probe)> {
-    let addresses: Vec<&str> = match address {
-        Some(address) => vec![address],
-        None => host.deploy.addresses.iter().map(String::as_str).collect(),
-    };
-    for address in &addresses {
-        if let Some(contacted) = contact_at(host, address)? {
-            return Ok(contacted);
+    try_contact(host, address, Connection::Fresh)?.ok_or_else(|| unreachable(host, address))
+}
+
+/// [`contact`] over the given `connection`, or `None` when SSH cannot connect at any address.
+pub fn try_contact(
+    host: &Host,
+    address: Option<&str>,
+    connection: Connection,
+) -> Result<Option<(Target, Probe)>> {
+    for address in addresses(host, address) {
+        interrupt::check()?;
+        if let Some(contacted) = contact_at(host, address, connection)? {
+            return Ok(Some(contacted));
         }
     }
-    Err(Error::refused(format!(
+    Ok(None)
+}
+
+/// The refusal of a host that SSH cannot connect to.
+pub fn unreachable(host: &Host, address: Option<&str>) -> Error {
+    Error::refused(format!(
         "cannot reach {} at {} over SSH; ssh's messages are above",
         host.name,
-        addresses.join(" or ")
-    )))
+        addresses(host, address).join(" or ")
+    ))
+}
+
+fn addresses<'a>(host: &'a Host, address: Option<&'a str>) -> Vec<&'a str> {
+    match address {
+        Some(address) => vec![address],
+        None => host.deploy.addresses.iter().map(String::as_str).collect(),
+    }
 }
 
 /// The probe at one address, or `None` when SSH cannot connect there.
-fn contact_at(host: &Host, address: &str) -> Result<Option<(Target, Probe)>> {
+fn contact_at(
+    host: &Host,
+    address: &str,
+    connection: Connection,
+) -> Result<Option<(Target, Probe)>> {
     let name = &host.name;
     let target = Target {
         address: address.to_string(),
         user: host.deploy.user.clone(),
     };
     let script = ["sh", "-c", PROBE, "sh", ENGINE].map(str::to_string);
-    let output = ssh::run(&target, Connection::Fresh, &script, None, Stderr::Inherit)?;
+    let output = ssh::run(&target, connection, &script, None, Stderr::Inherit)?;
     if output.unreachable() {
         return Ok(None);
     }

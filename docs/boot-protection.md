@@ -5,24 +5,24 @@ next boot, and a kernel that does not boot leaves a host without a console unrea
 therefore never makes untried boot inputs the boot default: the new system is booted once, judged
 by the boot check, and only then committed.
 
-## When a restart is owed
+## When a restart is needed
 
-After a confirm, the engine compares the booted system with the new one. A restart is owed when
+After a confirm, the engine compares the booted system with the new one. A restart is needed when
 any of these differ: kernel, initrd, kernel modules, kernel parameters, device trees, init
 interface, firmware, `etc/modprobe.d`, `fstab`, `crypttab`, a `system.switch.inhibitors` value, a
 `belay.restart.triggers` value, or a running service the switch left alone
 (`X-RestartIfChanged=false`) whose unit changed. A system kept for the next boot without being
-activated (`belay deploy --goal boot`, the shim's `boot`) owes a restart with the reason
+activated (`belay deploy --goal boot`, the shim's `boot`) needs a restart with the reason
 `not-activated`.
 
-The deploy command reports an owed restart with exit 0. `belay.deploy.restart.when` decides what
+The deploy command reports a needed restart with exit 0. `belay.deploy.restart.when` decides what
 happens next, and `belay deploy --restart` overrides it:
 
 | `when` | Effect |
 |---|---|
-| `ask` (default) | asks after the wave settles; without a terminal the restart stays owed |
+| `ask` (default) | asks after the wave settles; without a terminal it only reports the restart |
 | `auto` | restarts, but only when the restart is protected or the host set `boot.protection = "none"` |
-| `never` | leaves it owed; `belay restart HOST` does it later |
+| `never` | only reports it; `belay restart HOST` does it later |
 
 ## Methods
 
@@ -63,7 +63,7 @@ system stays staged but unarmed: the default stays the old system, a warning say
 `belay restart` tries to arm it again and refuses with exit 3 if it still cannot. `restart.when =
 "auto"` does not restart such a host.
 
-`belay-host status` and `belay status` show the staged system, whether the one-time entry is
+`belay-host status` and `belay status -v` show the staged system, whether the one-time entry is
 armed, and the proof lines (what the loader will start).
 
 ## The boot check

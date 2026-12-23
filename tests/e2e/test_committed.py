@@ -28,9 +28,11 @@ def committed(**hooks):
 
 
 class Deploy:
-    """One deploy in a repository a test can prepare and look at."""
+    """One deploy, or another `command`, in a repository a test can prepare and look at."""
 
-    def __init__(self, *args, settings, prepare=None, env=None, cwd=None):
+    def __init__(
+        self, *args, settings, prepare=None, env=None, cwd=None, command="deploy"
+    ):
         with prepared(settings=settings, fixture=deploying(), env=env) as (
             environment,
             log,
@@ -43,7 +45,7 @@ class Deploy:
             self.head = git(self.root, "rev-parse", "HEAD").strip()
             cwd = (prepare(self.root) if prepare else None) or self.root
             process = subprocess.run(
-                [BELAY, "deploy", *args],
+                [BELAY, command, *args],
                 check=False,
                 env=environment,
                 cwd=cwd,
@@ -114,6 +116,22 @@ class Committed(unittest.TestCase):
             deploy, "canary, gw", " M secrets/gw.yaml", "?? a note", "belay build"
         )
         self.assertEqual(deploy.run.ssh(), [])
+
+    def test_a_plan_compares_with_the_last_commit(self):
+        def edit(root):
+            (root / "secrets/gw.yaml").write_text("edited\n")
+
+        def forget(root):
+            (root / "a note").write_text("x\n")
+
+        for prepare in (None, edit, forget):
+            plan = Deploy(
+                "canary", settings=committed(), prepare=prepare, command="plan"
+            )
+            self.assertEqual(plan.code, 0, plan.err)
+            self.assertEqual(plan.revision, plan.head)
+            said = "without the uncommitted changes" in plan.err
+            self.assertEqual(said, prepare is not None, plan.err)
 
     def test_a_subfolder_flake_and_a_worktree(self):
         def subfolder(root):

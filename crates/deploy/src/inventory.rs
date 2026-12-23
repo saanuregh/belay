@@ -136,6 +136,15 @@ impl Selector {
             Selector::Name(text.to_string())
         }
     }
+
+    /// Whether it names `name`, itself or as a pattern. A tag names no host.
+    pub fn matches_name(&self, name: &str) -> bool {
+        match self {
+            Selector::Name(wanted) => wanted == name,
+            Selector::Glob(pattern) => glob_matches(pattern, name),
+            Selector::Tag(_) => false,
+        }
+    }
 }
 
 /// The hosts a command was asked for.
@@ -366,9 +375,8 @@ pub fn select(inventory: &Inventory, selection: &Selection) -> Result<Vec<Host>>
         )));
     }
     let matches = |selector: &Selector, host: &Host| match selector {
-        Selector::Name(name) => host.name == *name,
-        Selector::Glob(pattern) => glob_matches(pattern, &host.name),
         Selector::Tag(tag) => host.deploy.tags.contains(tag),
+        named => named.matches_name(&host.name),
     };
     for selector in &selection.selectors {
         if inventory.hosts.iter().any(|host| matches(selector, host)) {
@@ -407,7 +415,7 @@ pub fn select(inventory: &Inventory, selection: &Selection) -> Result<Vec<Host>>
 }
 
 /// Whether `name` matches `pattern`, where `*` matches any run of characters.
-pub fn glob_matches(pattern: &str, name: &str) -> bool {
+fn glob_matches(pattern: &str, name: &str) -> bool {
     let mut parts = pattern.split('*');
     let first = parts.next().unwrap_or_default();
     let Some(mut rest) = name.strip_prefix(first) else {

@@ -1,19 +1,25 @@
 //! What the command prints: the plan table, a line per settled host, the summary table, the
 //! `--json` lines, and the run's exit code. Pure: callers print the returned text.
 
+pub mod status;
+
+use std::collections::BTreeMap;
+
 use belay_protocol::{Protection, Report, exit};
 use serde::Serialize;
 use serde_json::json;
 
+use crate::build::Toplevel;
 use crate::inventory::{BuildOn, RestartWhen};
 use crate::reach::Reached;
-use crate::restart;
 
 /// One row of `belay plan`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PlanRow {
     pub wave: i64,
     pub host: String,
+    /// `None` when the system a deploy would build is not known.
+    pub change: Option<Change>,
     /// The address that starts and confirms the trial.
     pub address: String,
     /// Where the system is built.
@@ -24,6 +30,15 @@ pub struct PlanRow {
     pub restart: RestartWhen,
     /// From the current engine's `status`; `None` on a host not yet on belay.
     pub protection: Option<Protection>,
+}
+
+/// Whether a deploy would change a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Change {
+    Yes,
+    /// The host runs that system, and the next boot starts it.
+    None,
 }
 
 /// One host's line of `belay build`.
@@ -59,6 +74,22 @@ pub enum Outcome {
     Interrupted,
 }
 
+/// What a deploy did about the restart a host needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestartStep {
+    /// The run did not get that far.
+    #[serde(rename = "-")]
+    Untried,
+    /// None is needed.
+    None,
+    /// Needed, and left to the operator.
+    Owed,
+    Done,
+    Failed,
+    Interrupted,
+}
+
 /// One host's result, as a line, a summary row and a `{"type":"host"}` JSON line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HostOutcome {
@@ -66,7 +97,7 @@ pub struct HostOutcome {
     pub outcome: Outcome,
     pub build: String,
     pub trial: String,
-    pub restart: String,
+    pub restart: RestartStep,
     /// What the host runs now.
     pub runs: String,
     /// What the host boots by default.
@@ -79,13 +110,17 @@ pub struct HostOutcome {
     pub message: Option<String>,
 }
 
-/// The plan table's rows, in the order the hosts were reached.
-pub fn plan_rows(reached: &[Reached]) -> Vec<PlanRow> {
+/// The plan table's rows, in the order the hosts were reached. `toplevels` are the systems a deploy
+/// would build, by host.
+pub fn plan_rows(reached: &[Reached], toplevels: &BTreeMap<String, Toplevel>) -> Vec<PlanRow> {
     reached
         .iter()
         .map(|reached| PlanRow {
             wave: reached.host.deploy.wave,
             host: reached.host.name.clone(),
+            change: toplevels
+                .get(&reached.host.name)
+                .map(|toplevel| change(reached.engine.as_ref(), &toplevel.out)),
             address: reached.target.address.clone(),
             build: reached.build.side.into(),
             build_reason: Some(reached.build.reason.clone()),
@@ -93,6 +128,16 @@ pub fn plan_rows(reached: &[Reached]) -> Vec<PlanRow> {
             protection: reached.protection(),
         })
         .collect()
+}
+
+/// Whether the engine would find `system` unchanged: it runs, and it is the staged system or, with
+/// nothing staged, the boot default.
+fn change(engine: Option<&Report>, system: &str) -> Change {
+    let unchanged = engine.is_some_and(|report| {
+        let staged = report.boot.as_ref().and_then(|boot| boot.staged.as_deref());
+        report.running == system && staged.or(report.boot_default.as_deref()) == Some(system)
+    });
+    if unchanged { Change::None } else { Change::Yes }
 }
 
 pub fn render_plan(rows: &[PlanRow]) -> String {
@@ -106,12 +151,11 @@ pub fn render_plan(rows: &[PlanRow]) -> String {
             vec![
                 row.wave.to_string(),
                 row.host.clone(),
+                word_or_unknown(row.change.as_ref()),
                 row.address.clone(),
                 build,
                 word(&row.restart),
-                row.protection
-                    .as_ref()
-                    .map_or_else(|| "unknown".to_string(), word),
+                word_or_unknown(row.protection.as_ref()),
             ]
         })
         .collect::<Vec<_>>();
@@ -119,6 +163,7 @@ pub fn render_plan(rows: &[PlanRow]) -> String {
         &[
             "wave",
             "host",
+            "change",
             "address",
             "build",
             "restart",
@@ -155,7 +200,7 @@ pub fn build_json(rows: &[BuildRow]) -> String {
 pub fn render_outcome(outcome: &HostOutcome) -> String {
     let what = match outcome.outcome {
         Outcome::Done => "done",
-        Outcome::RestartOwed => "done, restart owed",
+        Outcome::RestartOwed => "done, restart needed",
         Outcome::RolledBack => "failed, rolled back to the old system",
         Outcome::BuildFailed => "build failed, nothing changed",
         Outcome::Refused => "refused, nothing changed",
@@ -177,7 +222,10 @@ pub fn render_summary(outcomes: &[HostOutcome]) -> String {
                 outcome.host.clone(),
                 outcome.build.clone(),
                 outcome.trial.clone(),
-                outcome.restart.clone(),
+                match outcome.restart {
+                    RestartStep::Owed => "needed".to_string(),
+                    step => word(&step),
+                },
                 outcome.runs.clone(),
                 outcome.boots.clone(),
             ]
@@ -229,62 +277,16 @@ pub fn exit_code(outcomes: &[HostOutcome], interrupted: bool) -> i32 {
     }
 }
 
-/// One host's line of `belay status`; `None` for a host not yet on belay.
-pub fn render_status(host: &str, report: Option<&Report>) -> String {
-    let Some(report) = report else {
-        return format!("{host}: not on belay yet (no engine in its running system)");
-    };
-    let mut parts = vec![format!(
-        "runs {}, boots {}",
-        report.running,
-        report
-            .boot_default
-            .as_deref()
-            .unwrap_or("an unknown system")
-    )];
-    if let Some(trial) = &report.trial {
-        let left = trial
-            .seconds_left
-            .map_or_else(String::new, |left| format!(", {left} s left"));
-        parts.push(format!(
-            "trial {} {}{left}: {} -> {}",
-            trial.id,
-            word(&trial.phase),
-            trial.old,
-            trial.new
-        ));
-    }
-    if let Some(restart) = report.restart.as_ref().filter(|restart| restart.needed) {
-        parts.push(format!("restart owed: {}", restart::reasons(restart)));
-    }
-    if let Some(boot) = &report.boot {
-        parts.push(format!("boot protection {}", word(&boot.protection)));
-    }
-    if let Some(check) = &report.boot_check {
-        parts.push(format!("boot check {}", word(&check.state)));
-    }
-    if !report.failed_units.is_empty() {
-        parts.push(format!("failed units: {}", report.failed_units.join(", ")));
-    }
-    format!("{host}: {}", parts.join("; "))
-}
-
-/// `status --json`: one line per host with the engine's report, or why there is none.
-pub fn status_json(host: &str, address: &str, report: Result<Option<&Report>, String>) -> String {
-    let mut line = json!({"type": "status", "host": host, "address": address});
-    match report {
-        Ok(report) => line["report"] = json!(report),
-        Err(error) => line["error"] = json!(error),
-    }
-    line.to_string()
-}
-
 /// An enum's JSON name, e.g. `grub-reboot`.
 pub fn word(value: &impl Serialize) -> String {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(text)) => text,
         other => format!("{other:?}"),
     }
+}
+
+fn word_or_unknown(value: Option<&impl Serialize>) -> String {
+    value.map_or_else(|| "unknown".to_string(), word)
 }
 
 /// Left-aligned columns two spaces apart, a header line first, every line ending in `\n`.

@@ -194,24 +194,52 @@ For the machine you are on ([above](#switching-the-machine-you-are-on)):
 ```text
 belay switch   [--goal switch|boot] [--ask]  build, show the changes, try, keep or undo
 belay build                                  build and show the changes, change nothing
-belay status                                 what runs, what boots next, whether a restart is needed
 belay rollback [--to GENERATION]             undo the running switch, or go back one system
 ```
+
+`belay build` and `belay rollback` do the same with this machine's own name. belay knows it by its host
+name, so name it as its configuration in the flake.
+
+For every machine:
+
+```text
+belay status  [SEL…]                what runs and boots next, and what needs attention
+```
+
+```text
+$ belay status
+host         runs      next boot  restart  notes
+desk (here)  w3m3jqcx  same       no
+gw           k3lfqyzz  same       needed   kernel changed
+web-1        -         -          -        unreachable
+```
+
+- It shows the machine you are on first, read without SSH, when that runs belay, then every host belay
+  deploys. Other machines that switch themselves are missing, because belay does not reach them.
+- `runs` and `next boot` are the start of the system's store path. `-v` adds the full paths, the last
+  switch, the boot protection and the boot check.
+- Several hosts are read at once, so SSH cannot ask for a passphrase or a new host key: load your key
+  into an agent, or name one host.
+- Without a flake it shows only the machine you are on, and so with one that does not evaluate, but then it
+  exits 1, as it does when a machine cannot be read. Naming only this machine reads no flake.
 
 For other hosts:
 
 ```text
-belay plan    SEL…|--all            what would happen, per wave
+belay plan    SEL…|--all            what would happen, per wave, and which hosts would change
 belay build   SEL…|--all            build and copy, change nothing
 belay deploy  SEL…|--all            build, copy, try, confirm or roll back, wave by wave
-belay status  SEL…|--all            what each host runs, boots and owes
 belay restart SEL…                  a protected restart into a staged system
 belay confirm HOST / rollback HOST  settle a trial by hand
 belay exec    SEL… [--sudo] -- CMD  run a command on hosts
 ```
 
+`belay plan` says `none` under `change` when a deploy would find nothing to do on the host. It compares
+with the flake as it is, or with `requireCommitted` its last commit, without what `beforeBuild` hooks
+change. When it cannot tell, it says `unknown` and exits 1.
+
 `SEL` is a host name, a glob with `*`, or `@tag`. `--json` prints one JSON line per host, then a
-summary. Exit codes: 0 as wanted (an owed restart is reported, not a failure), 1 failed and
+summary. Exit codes: 0 as wanted (a needed restart is reported, not a failure), 1 failed and
 cleanly back, 2 usage, 3 refused before any change, 4 needs a human, 130 interrupted.
 
 On a host, `belay-host check` runs every check of the running system once, as root, for example

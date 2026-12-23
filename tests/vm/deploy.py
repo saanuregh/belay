@@ -99,7 +99,7 @@ with subtest("a second deploy finds the hosts unchanged"):
     assert {hosts[name]["trial"] for name in TARGETS} == {"unchanged"}, hosts
 
 with subtest("status reads every host without sudo"):
-    status, _ = deployer.execute(f"{BELAY} status --all --json >/tmp/out")
+    status, _ = deployer.execute(f"{BELAY} status --json >/tmp/out")
     assert status == 0
     reports = {
         line["host"]: line["report"]

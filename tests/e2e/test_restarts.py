@@ -26,7 +26,7 @@ class Deploy(unittest.TestCase):
             run = belay("deploy", "web-1", *args, fixture=fixture)
             self.assertEqual(run.code, 0, run.err)
             self.assertEqual(engine_calls(run, "restart"), [])
-            self.assertEqual(summary(run)["web-1"][3], "owed")
+            self.assertEqual(summary(run)["web-1"][3], "needed")
             self.assertIn("kernel", run.out)
 
     def test_auto_refuses_an_unprotected_restart(self):
@@ -35,7 +35,7 @@ class Deploy(unittest.TestCase):
         run = belay("deploy", "web-1", "--restart", "auto", fixture=fixture)
         self.assertEqual(run.code, 0, run.err)
         self.assertEqual(engine_calls(run, "restart"), [])
-        self.assertEqual(summary(run)["web-1"][3], "owed")
+        self.assertEqual(summary(run)["web-1"][3], "needed")
         self.assertIn("not protected", run.out)
 
     def test_auto_restarts_a_protected_host_and_waits_for_the_boot_check(self):
@@ -176,4 +176,4 @@ class Command(unittest.TestCase):
         run = belay("restart", "web-1", fixture=fixture)
         self.assertEqual(run.code, 0, run.err)
         self.assertEqual(engine_calls(run, "restart"), [])
-        self.assertIn("no restart owed", run.out)
+        self.assertIn("no restart needed", run.out)

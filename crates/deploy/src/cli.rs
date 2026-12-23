@@ -10,21 +10,23 @@ pub const USAGE: &str = "\
 usage, for the machine you are on:
   belay switch   [--goal switch|boot] [--ask] [--host NAME] [-- NIX-OPTION…]
   belay build    [--host NAME] [-- NIX-OPTION…]
-  belay status
   belay rollback [--to GENERATION]
+
+usage, for every machine:
+  belay status  [SEL…]
 
 usage, for other hosts:
   belay plan    SEL…|--all
   belay build   SEL…|--all
   belay deploy  SEL…|--all [--restart ask|auto|never] [--parallel N] [--keep-going]
                 [--build-on auto|local|target] [--address HOST=ADDR]… [--goal switch|boot]
-  belay status  SEL…|--all
   belay restart SEL…
   belay confirm HOST [--address ADDR]
   belay rollback HOST
   belay exec    SEL… [--sudo] -- CMD…
 
-SEL is a host name, a glob with `*`, or `@tag`.
+SEL is a host name, a glob with `*`, or `@tag`. `build` and `rollback` also take the name of the
+machine you are on. -v shows more in `status`.
 global options: --flake REF | --file PATH --attr A, --json, --non-interactive, -v
 
 Without --flake, belay uses the flake BELAY_FLAKE names (an absolute path or a flake URL), else
@@ -56,15 +58,14 @@ pub enum Command {
     Plan(Selection),
     Build(Selection),
     Deploy(Selection, DeployOptions),
+    /// Without a selector: every machine.
     Status(Selection),
     Restart(Selection),
     /// `switch` of this machine.
     Switch(SwitchOptions),
-    /// `build` without a selector: this machine's system.
+    /// `build` without a selector, or with this machine's name: this machine's system.
     BuildHere(LocalBuild),
-    /// `status` without a selector: this machine.
-    StatusHere,
-    /// `rollback` without a host: this machine.
+    /// `rollback` without a host, or with this machine's name.
     RollbackHere {
         /// The generation to go to, instead of the previous system.
         to: Option<u64>,
@@ -132,8 +133,8 @@ pub enum DeployGoal {
     Boot,
 }
 
-/// Parses the arguments after the program name.
-pub fn parse(args: &[String]) -> Result<Cli> {
+/// Parses the arguments after the program name. `here` is this machine's name when it is on belay.
+pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
     let mut global = Global::default();
     let (mut flake, mut file, mut attr) = (None, None, None);
     let mut help = false;
@@ -226,16 +227,24 @@ pub fn parse(args: &[String]) -> Result<Cli> {
         )));
     }
     let all = options.iter().any(|(flag, _)| flag == "--all");
-    let here = match name.as_str() {
+    // `--json` output is only made for other hosts, so there the name goes the long way.
+    if matches!(name.as_str(), "build" | "rollback")
+        && matches!(words.as_slice(), [only] if Some(only.as_str()) == here)
+        && !all
+        && !global.json
+    {
+        words.clear();
+    }
+    let for_this_machine = match name.as_str() {
         "switch" => true,
-        "build" | "status" | "rollback" => words.is_empty() && !all,
+        "build" | "rollback" => words.is_empty() && !all,
         _ => false,
     };
     let allowed: &[&str] = match name.as_str() {
         "switch" => &["--goal", "--ask", "--host"],
-        "build" if here => &["--host"],
-        "rollback" if here => &["--to"],
-        "plan" | "build" | "status" => &["--all"],
+        "build" if for_this_machine => &["--host"],
+        "rollback" if for_this_machine => &["--to"],
+        "plan" | "build" => &["--all"],
         "deploy" => &[
             "--all",
             "--restart",
@@ -247,7 +256,7 @@ pub fn parse(args: &[String]) -> Result<Cli> {
         ],
         "confirm" => &["--address"],
         "exec" => &["--sudo"],
-        "restart" | "rollback" => &[],
+        "status" | "restart" | "rollback" => &[],
         _ => return Err(Error::usage(format!("unknown command `{name}`"))),
     };
     if let Some((flag, _)) = options
@@ -256,14 +265,15 @@ pub fn parse(args: &[String]) -> Result<Cli> {
     {
         return Err(Error::usage(format!("`belay {name}` takes no `{flag}`")));
     }
-    let takes_words = name == "exec" || (here && matches!(name.as_str(), "switch" | "build"));
+    let takes_words =
+        name == "exec" || (for_this_machine && matches!(name.as_str(), "switch" | "build"));
     if !takes_words && after_separator.is_some() {
         return Err(Error::usage(format!(
             "`belay {name}` takes nothing after `--`"
         )));
     }
-    if here {
-        if global.json && name != "status" {
+    if for_this_machine {
+        if global.json {
             return Err(Error::usage(format!(
                 "`belay {name}` of this machine takes no `--json`"
             )));
@@ -335,7 +345,6 @@ fn command_here(
             ask: options.iter().any(|(flag, _)| flag == "--ask"),
         }),
         "build" => Command::BuildHere(build),
-        "status" => Command::StatusHere,
         _ => Command::RollbackHere {
             to: value("--to")
                 .map(|text| {

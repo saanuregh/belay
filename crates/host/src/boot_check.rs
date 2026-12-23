@@ -251,7 +251,7 @@ pub fn restart() -> Result<(Report, i32), Failure> {
     if staged.is_none() && !needed {
         return Err(Failure::RefusedWith(
             Box::new(report),
-            "nothing to restart into: no staged system and no restart owed".into(),
+            "nothing to restart into: no staged system and no restart needed".into(),
         ));
     }
     let running = crate::trial::running()?;

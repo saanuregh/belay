@@ -95,7 +95,7 @@ in
         default = "ask";
         description = ''
           What the deploy command does when the new system needs a restart. Without a terminal,
-          `ask` acts as `never` and the restart is reported as owed.
+          `ask` acts as `never` and the restart is only reported as needed.
         '';
       };
       message = mkOption {

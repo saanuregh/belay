@@ -23,6 +23,7 @@ const OPTIONS: [&str; 6] = [
     "ServerAliveCountMax=3",
 ];
 const FRESH: [&str; 4] = ["-o", "ControlMaster=no", "-o", "ControlPath=none"];
+const UNATTENDED: [&str; 2] = ["-o", "BatchMode=yes"];
 
 /// Where a host is reached: an address and the login user (`None` leaves it to the ssh config).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +39,9 @@ pub enum Connection {
     Shared,
     /// A new connection that neither uses nor offers a shared master.
     Fresh,
+    /// A fresh one that fails instead of asking for a passphrase or a host key: several at once
+    /// would ask on the same terminal.
+    Unattended,
 }
 
 /// Where a command's stderr goes.
@@ -81,8 +85,11 @@ impl Output {
 pub fn argv(target: &Target, connection: Connection, remote: &[String]) -> Vec<String> {
     let mut argv = vec!["ssh".to_string()];
     argv.extend(OPTIONS.map(str::to_string));
-    if connection == Connection::Fresh {
+    if connection != Connection::Shared {
         argv.extend(FRESH.map(str::to_string));
+    }
+    if connection == Connection::Unattended {
+        argv.extend(UNATTENDED.map(str::to_string));
     }
     if let Some(user) = &target.user {
         argv.extend(["-l".to_string(), user.clone()]);

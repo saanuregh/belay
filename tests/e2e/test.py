@@ -25,6 +25,7 @@ from harness import (
     hosts,
     inventory,
     prepared,
+    report,
     repository,
     table,
 )
@@ -44,20 +45,53 @@ class Plan(unittest.TestCase):
         run = belay("plan", "--all")
         self.assertEqual(run.code, 0, run.err)
         rows = table(run.out)
-        self.assertEqual(rows[0][:4], ["wave", "host", "address", "build"])
+        self.assertEqual(rows[0][:4], ["wave", "host", "change", "address"])
         self.assertEqual(
             [row[:4] for row in rows[1:]],
             [
-                ["-1", "canary", "canary", "local"],
-                ["0", "web-1", "web-1", "local"],
-                ["0", "web-2", "web-2", "local"],
-                ["900", "gw", "gw.tail.example.net", "target"],
+                ["-1", "canary", "yes", "canary"],
+                ["0", "web-1", "yes", "web-1"],
+                ["0", "web-2", "yes", "web-2"],
+                ["900", "gw", "yes", "gw.tail.example.net"],
             ],
         )
         self.assertEqual(
             [row[-1] for row in rows[1:]], ["oneshot", "unknown", "unknown", "none"]
         )
         self.assertNotIn("laptop", run.out)
+
+    def test_says_which_hosts_would_change(self):
+        def running(host, **more):
+            system = TOPLEVELS[host]["out"]
+            found = report(running=system, **{"boot_default": system, **more})
+            return {"engine": {"exit": 0, "report": found}}
+
+        fixture = hosts(
+            canary=running("canary"),
+            web_1=running("web-1", boot_default="/nix/store/old"),
+        )
+        rows = plan_rows(belay("plan", "--all", "--json", fixture=fixture))
+        self.assertEqual(
+            {name: row["change"] for name, row in rows.items()},
+            {"canary": "none", "web-1": "yes", "web-2": "yes", "gw": "yes"},
+        )
+
+    def test_a_host_the_last_commit_lacks_hides_no_other(self):
+        fixture = inventory()
+        fixture["new-1"] = fixture["web-1"]
+        known = {**hosts(), "new-1": hosts()["web-1"]}
+        run = belay(
+            "plan", "web-1", "new-1", "--json", inventory=fixture, fixture=known
+        )
+        self.assertEqual(run.code, 1, run.err)
+        changes = {name: row["change"] for name, row in plan_rows(run).items()}
+        self.assertEqual(changes, {"web-1": "yes", "new-1": None})
+
+    def test_systems_that_do_not_evaluate_leave_the_change_unknown(self):
+        run = belay("plan", "gw", env={"STUB_TOPLEVELS": "/dev/null"})
+        self.assertEqual(run.code, 1, run.err)
+        self.assertIn("cannot tell what would change", run.err)
+        self.assertEqual(table(run.out)[1][:3], ["900", "gw", "unknown"])
 
     def test_selectors(self):
         cases = {
@@ -72,22 +106,21 @@ class Plan(unittest.TestCase):
             self.assertEqual([row[1] for row in table(run.out)[1:]], names, selectors)
 
     def test_only_named_hosts_are_evaluated(self):
-        [argv] = belay("plan", "gw", "web-2").nix("eval")
+        [argv, _] = belay("plan", "gw", "web-2").nix("eval")
         self.assertIn(".#nixosConfigurations", argv)
         apply = argv[argv.index("--apply") + 1]
         self.assertIn("intersectAttrs", apply)
         self.assertIn('"gw"', apply)
         self.assertIn('"web-2"', apply)
         for selectors in (["@web"], ["web-*"], ["--all"]):
-            [argv] = belay("plan", *selectors).nix("eval")
+            [argv, _] = belay("plan", *selectors).nix("eval")
             self.assertNotIn("intersectAttrs", argv[argv.index("--apply") + 1])
 
     def test_sources(self):
         [argv] = belay("plan", "gw", "--flake", "github:o/r").nix("eval")
         self.assertIn("github:o/r#nixosConfigurations", argv)
-        [argv] = belay("--file", "hosts.nix", "--attr", "nodes", "plan", "gw").nix(
-            "eval"
-        )
+        run = belay("--file", "hosts.nix", "--attr", "nodes", "plan", "gw")
+        [argv, _] = run.nix("eval")
         index = argv.index("--file")
         self.assertEqual(argv[index + 1 : index + 3], ["hosts.nix", "nodes"])
 
@@ -138,7 +171,7 @@ class Plan(unittest.TestCase):
         self.assertIn("nix eval", run.err)
 
     def test_apply_reads_only_deploy_facts(self):
-        [argv] = belay("plan", "--all").nix("eval")
+        [argv, _] = belay("plan", "--all").nix("eval")
         apply = argv[argv.index("--apply") + 1]
         with tempfile.TemporaryDirectory() as scratch:
             evaluated = subprocess.run(
@@ -176,7 +209,7 @@ class Plan(unittest.TestCase):
             )
         self.assertEqual(run.code, 0, run.err)
         self.assertEqual(
-            [row[:3] for row in table(run.out)[1:]],
+            [[row[0], row[1], row[3]] for row in table(run.out)[1:]],
             [["0", "web-1", "web-1"], ["900", "gw", "gw-a"]],
         )
 

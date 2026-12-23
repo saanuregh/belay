@@ -6,7 +6,7 @@ use crate::cli::DeployGoal;
 use crate::drive::not_passing;
 use crate::engine::restart_owed;
 use crate::error::{Error, Result};
-use crate::restart::reasons;
+use crate::restart::why;
 
 /// What was tried, and how to do the same without belay.
 pub struct Attempt<'a> {
@@ -164,7 +164,7 @@ fn undone(trial: &TrialReport) -> String {
 
 fn owed(report: &Report) -> String {
     match restart_owed(report) {
-        Some(owed) => format!("restart needed: {} changed", reasons(owed)),
+        Some(owed) => format!("restart needed: {}", why(owed)),
         None => "no restart needed".into(),
     }
 }

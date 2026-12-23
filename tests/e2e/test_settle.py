@@ -103,7 +103,7 @@ class Deploy(unittest.TestCase):
             inventory=waiting("web-1", timeout=1),
         )
         self.assertEqual(run.code, 0, run.err)
-        self.assertEqual(summary(run)["web-1"][3], "owed")
+        self.assertEqual(summary(run)["web-1"][3], "needed")
         self.assertIn("not passing after 1 s: drive", run.out)
 
     def test_a_system_kept_for_the_next_boot_is_not_waited_for(self):

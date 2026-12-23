@@ -2,7 +2,7 @@
 # ruff: noqa: F821
 with subtest("build shows the diff and changes nothing"):
     build_next(one)
-    status, output = terminal(["build", "--flake", FLAKE, *IMPURE])
+    status, output = terminal(["build", "machine", "--flake", FLAKE, *IMPURE])
     assert status == 0 and one in output, (status, output)
     assert "password" not in output, output
     expect_state(base, base)

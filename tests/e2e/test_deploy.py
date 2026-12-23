@@ -275,7 +275,7 @@ class RunOrder(unittest.TestCase):
         self.assertEqual(len(starts), 2)
         self.assertEqual(starts[1][2][starts[1][2].index("--goal") + 1], "boot")
         self.assertEqual(run.code, 0, run.err)
-        self.assertEqual(summary(run)["canary"][3], "owed")
+        self.assertEqual(summary(run)["canary"][3], "needed")
         self.assertEqual(engine_calls(run, "confirm"), [])
 
     def test_a_trial_that_needs_a_reboot_is_staged_for_the_next_boot(self):
@@ -290,7 +290,7 @@ class RunOrder(unittest.TestCase):
             "deploy", "canary", "--restart", "never", fixture=deploying(canary=fake)
         )
         self.assertEqual(run.code, 0, run.err)
-        self.assertEqual(summary(run)["canary"][3], "owed")
+        self.assertEqual(summary(run)["canary"][3], "needed")
         self.assertEqual(engine_calls(run, "confirm"), [])
 
     def test_goal_boot_owes_the_restart_the_engine_reports(self):
@@ -306,8 +306,8 @@ class RunOrder(unittest.TestCase):
             "deploy", "canary", "--goal", "boot", fixture=deploying(canary=fake)
         )
         self.assertEqual(run.code, 0, run.err)
-        self.assertEqual(summary(run)["canary"][3], "owed")
-        self.assertIn("not-activated", run.out)
+        self.assertEqual(summary(run)["canary"][3], "needed")
+        self.assertIn("restart needed (the next system never ran)", run.out)
 
 
 def staged_fields(host):

@@ -60,12 +60,14 @@ with subtest(
     assert status == 0 and "next boot" in output, (status, output)
     expect_state(slow, one)
     output = machine.succeed(as_ops("belay status"))
-    assert "restart owed" in output, output
+    [_, row] = output.splitlines()
+    assert row.split()[:2] == ["machine", "(here)"] and " needed " in row, output
     status, output = terminal(["rollback"], {"wait": GO_BACK, "send": "y\n"}, PASSWORD)
     assert status == 0, (status, output)
     assert "boots next again" in output, output
     expect_state(slow, slow)
-    assert "no restart needed" in machine.succeed(as_ops("belay status"))
+    [_, row] = machine.succeed(as_ops("belay status")).splitlines()
+    assert row.split()[3:5] == ["same", "no"], row
 
 with subtest("rollback from a tested system goes to the profile's"):
     machine.succeed(f"{broken}/bin/switch-to-configuration test || true")
@@ -85,8 +87,23 @@ with subtest("a broken flake does not stop a rollback"):
     assert status == 0 and "in this folder instead" in output, (status, output)
     machine.succeed("test -e /tmp/before-steps")
 
+with subtest(
+    "status shows this machine also with a broken flake, or named and with none"
+):
+    status, output = terminal(["status", "--flake", "/home/ops/broken"])
+    assert status == 1 and "showing only this machine" in output, (status, output)
+    assert "machine (here)" in output, output
+    status, output = terminal(["status"])
+    assert status == 0 and "no flake.nix" in output, (status, output)
+    status, output = machine.execute(as_ops("BELAY_FLAKE=config belay status 2>&1"))
+    assert status == 2 and "absolute path" in output, (status, output)
+    status, output = terminal(["status", "machine", "--flake", "/home/ops/broken"])
+    assert status == 0 and "error" not in output, (status, output)
+    status, output = terminal(["status", "--flake", FLAKE])
+    assert status == 0 and "showing only" not in output, (status, output)
+
 with subtest("--to names a generation and does not ask"):
-    status, output = terminal(["rollback", "--to", "1"], PASSWORD)
+    status, output = terminal(["rollback", "machine", "--to", "1"], PASSWORD)
     assert status == 0 and "[y/N]" not in output, (status, output)
     expect_state(base, base)
     status, output = terminal(["rollback", "--to", "999"])

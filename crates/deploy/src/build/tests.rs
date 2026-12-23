@@ -35,14 +35,15 @@ fn toplevel_evaluation_reads_drv_and_out_of_the_named_hosts() {
 }
 
 #[test]
-fn parse_toplevels_needs_every_requested_host() {
+fn a_build_needs_the_system_of_every_requested_host() {
     let json = r#"{"gw":{"drv":"/nix/store/g.drv","out":"/nix/store/g"},
                    "web-1":{"drv":"/nix/store/w.drv","out":"/nix/store/w"}}"#;
-    let parsed = parse_toplevels(json, &["gw".to_string()]).unwrap();
+    let evaluated = parse_toplevels(json).unwrap();
+    let parsed = all_of(evaluated.clone(), &["gw".to_string()]).unwrap();
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed["gw"].drv, "/nix/store/g.drv");
     assert_eq!(parsed["gw"].out, "/nix/store/g");
-    let error = parse_toplevels(json, &["nope".to_string()]).unwrap_err();
+    let error = all_of(evaluated, &["nope".to_string()]).unwrap_err();
     assert!(error.message.contains("nope"));
 }
 

@@ -1,4 +1,4 @@
-//! `belay switch`, and `build`, `status` and `rollback` without a host: the machine belay runs on.
+//! `belay switch`, and `build` and `rollback` without a host: the machine belay runs on.
 //!
 //! No SSH and no `belaySettings`: a switch of one's own machine needs neither, and an installed
 //! belay that is older than the flake can still install the newer one. The trial itself is the
@@ -16,12 +16,12 @@ use belay_protocol::{Phase, Report, exit};
 use serde::Deserialize;
 
 use crate::cli::{DeployGoal, Global, LocalBuild, SwitchOptions};
-use crate::engine::restart_owed;
 use crate::error::{Error, Result};
 use crate::hooks::{self, RunDir};
 use crate::inventory::Source;
+use crate::reach::ENGINE;
 use crate::source::{Flake, Place};
-use crate::{interrupt, report, setup, terminal};
+use crate::{interrupt, setup, terminal};
 
 use generations::Generation;
 use outcome::Attempt;
@@ -77,21 +77,18 @@ pub fn build(global: &Global, options: &LocalBuild) -> Result<i32> {
     Ok(exit::OK)
 }
 
-/// `belay status` of this machine. Needs no root and no flake.
-pub fn show_status(global: &Global) -> Result<i32> {
-    let found = status(&helper()?)?;
-    let name = this_host()?;
-    if global.json {
-        println!("{}", report::status_json(&name, &name, Ok(Some(&found))));
-        return Ok(exit::OK);
-    }
-    let owed = if restart_owed(&found).is_none() {
-        "; no restart needed"
+/// This machine's name when its running system is on belay, so its commands reach it without SSH.
+pub fn here() -> Result<Option<String>> {
+    if Path::new(ENGINE).exists() {
+        this_host().map(Some)
     } else {
-        ""
-    };
-    println!("{}{owed}", report::render_status(&name, Some(&found)));
-    Ok(exit::OK)
+        Ok(None)
+    }
+}
+
+/// This machine's state, from its running system's engine as on every other host. Needs no root.
+pub fn own_report() -> Result<Report> {
+    status(Path::new(ENGINE))
 }
 
 /// `belay rollback` of this machine: undoes the trial that runs, or goes back to the system

@@ -27,8 +27,10 @@ First version.
 - `requireCommitted` deploys exactly one commit, plus what `beforeBuild` hooks change under their
   `mayChange`.
 - `belay.lib.fakeHosts` tests hooks with the real belay against fake hosts.
-- Local switch: `belay switch`, and `build`, `status` and `rollback` without a host, act on the machine
-  belay runs on, without SSH or `belaySettings`. Ctrl-C undoes the trial; a closed terminal does not.
+- `belay status` shows every machine in one table, the one belay runs on included; `belay plan` says which
+  hosts a deploy would change.
+- Local switch: `belay switch`, and `build` and `rollback` without a host or with its own name, act on the
+  machine belay runs on, without SSH or `belaySettings`. Ctrl-C undoes the trial; a closed terminal does not.
   `belay.switch.before` commands run on the caller's terminal first, and `belay.deploy.enable = false`
   keeps such a machine out of deploys.
 - Shim (`belay.shim.enable`): `switch` and `test` from nixos-rebuild, nh, colmena, clan, comin,

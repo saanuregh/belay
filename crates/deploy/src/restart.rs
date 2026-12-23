@@ -88,8 +88,17 @@ pub fn unprotected(boot: Option<&BootReport>) -> Option<String> {
     }
 }
 
+/// Why the restart is needed, e.g. `kernel, unit held.service changed`.
+pub fn why(restart: &RestartReport) -> String {
+    // The engine gives this reason only on its own.
+    if restart.reasons == [Reason::NotActivated] {
+        return "the next system never ran".to_string();
+    }
+    format!("{} changed", reasons(restart))
+}
+
 /// The restart reasons in words, e.g. `kernel, unit held.service`.
-pub fn reasons(restart: &RestartReport) -> String {
+fn reasons(restart: &RestartReport) -> String {
     let words: Vec<String> = restart
         .reasons
         .iter()
@@ -115,9 +124,9 @@ pub fn ask(host: &Host, report: &Report) -> bool {
     }
     if let Some(restart) = engine::restart_owed(report) {
         text.push_str(&format!(
-            "{} owes a restart: {}\n",
+            "{}: restart needed: {}\n",
             host.name,
-            reasons(restart)
+            why(restart)
         ));
     }
     match unprotected(report.boot.as_ref()) {

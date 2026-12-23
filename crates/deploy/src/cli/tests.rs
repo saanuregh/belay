@@ -4,7 +4,13 @@ use super::*;
 
 fn run(args: &str) -> Result<Cli> {
     let args: Vec<String> = args.split_whitespace().map(str::to_string).collect();
-    parse(&args)
+    parse(&args, None)
+}
+
+/// On the machine `desk`, which is on belay.
+fn run_on_desk(args: &str) -> Result<Cli> {
+    let args: Vec<String> = args.split_whitespace().map(str::to_string).collect();
+    parse(&args, Some("desk"))
 }
 
 fn usage_error(args: &str) -> String {
@@ -203,7 +209,6 @@ fn without_a_host_the_command_is_for_this_machine() {
         run("build").unwrap().command,
         Command::BuildHere(LocalBuild::default())
     );
-    assert_eq!(run("status --json").unwrap().command, Command::StatusHere);
     assert_eq!(
         run("rollback").unwrap().command,
         Command::RollbackHere { to: None }
@@ -212,6 +217,40 @@ fn without_a_host_the_command_is_for_this_machine() {
         run("rollback --to 12").unwrap().command,
         Command::RollbackHere { to: Some(12) }
     );
+}
+
+#[test]
+fn this_machines_name_is_the_same_as_no_name() {
+    for (named, plain) in [
+        ("build desk", "build"),
+        ("build desk -- --show-trace", "build -- --show-trace"),
+        ("rollback desk", "rollback"),
+        ("rollback desk --to 3", "rollback --to 3"),
+    ] {
+        assert_eq!(run_on_desk(named).unwrap(), run(plain).unwrap(), "{named}");
+    }
+    assert_eq!(
+        run_on_desk("build desk gw").unwrap().command,
+        Command::Build(names(&["desk", "gw"]))
+    );
+    assert_eq!(
+        run_on_desk("deploy desk").unwrap().command,
+        Command::Deploy(names(&["desk"]), DeployOptions::default())
+    );
+    for mistake in ["build desk --all", "rollback desk --all"] {
+        assert_eq!(run_on_desk(mistake).unwrap_err().exit, exit::USAGE);
+    }
+    // A deployed host that names itself still gets its `--json` line.
+    assert_eq!(
+        run_on_desk("build desk --json").unwrap().command,
+        Command::Build(names(&["desk"]))
+    );
+}
+
+#[test]
+fn status_without_a_selector_is_every_machine() {
+    assert_eq!(run("status").unwrap().command, Command::Status(names(&[])));
+    assert!(usage_error("status --all").contains("--all"));
 }
 
 #[test]

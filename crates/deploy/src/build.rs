@@ -67,9 +67,16 @@ pub fn toplevels_command(source: &Source, names: &[String]) -> Vec<String> {
     )
 }
 
-pub fn parse_toplevels(json: &str, names: &[String]) -> Result<BTreeMap<String, Toplevel>> {
-    let mut all: BTreeMap<String, Toplevel> = serde_json::from_str(json)
-        .map_err(|source| Error::failed("cannot read the evaluated systems").with_source(source))?;
+pub fn parse_toplevels(json: &str) -> Result<BTreeMap<String, Toplevel>> {
+    serde_json::from_str(json)
+        .map_err(|source| Error::failed("cannot read the evaluated systems").with_source(source))
+}
+
+/// The named hosts' systems; each must have one.
+pub fn all_of(
+    mut all: BTreeMap<String, Toplevel>,
+    names: &[String],
+) -> Result<BTreeMap<String, Toplevel>> {
     names
         .iter()
         .map(|name| {
@@ -85,6 +92,11 @@ pub fn parse_toplevels(json: &str, names: &[String]) -> Result<BTreeMap<String, 
 /// Evaluates the named hosts' systems. Runs after the `beforeBuild` hooks, which may change what
 /// they evaluate to.
 pub fn evaluate(source: &Source, names: &[String]) -> Result<BTreeMap<String, Toplevel>> {
+    all_of(evaluate_known(source, names)?, names)
+}
+
+/// Evaluates the systems of the named hosts that `source` has.
+pub fn evaluate_known(source: &Source, names: &[String]) -> Result<BTreeMap<String, Toplevel>> {
     let argv = toplevels_command(source, names);
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
@@ -96,7 +108,7 @@ pub fn evaluate(source: &Source, names: &[String]) -> Result<BTreeMap<String, To
             output.status()
         )));
     }
-    parse_toplevels(&output.stdout, names)
+    parse_toplevels(&output.stdout)
 }
 
 /// One `nix build` of the derivations, each once.

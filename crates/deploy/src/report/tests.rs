@@ -11,7 +11,7 @@ fn outcome(host: &str, outcome: Outcome) -> HostOutcome {
         outcome,
         build: "local".to_string(),
         trial: "kept".to_string(),
-        restart: "-".to_string(),
+        restart: RestartStep::Untried,
         runs: "new".to_string(),
         boots: "new".to_string(),
         new: None,
@@ -24,6 +24,7 @@ fn rows() -> Vec<PlanRow> {
         PlanRow {
             wave: 0,
             host: "web-1".into(),
+            change: None,
             address: "web-1".into(),
             build: BuildOn::Auto,
             build_reason: None,
@@ -33,6 +34,7 @@ fn rows() -> Vec<PlanRow> {
         PlanRow {
             wave: 900,
             host: "gw".into(),
+            change: Some(Change::None),
             address: "gw.tail.example.net".into(),
             build: BuildOn::Target,
             build_reason: Some("aarch64-linux".into()),
@@ -71,7 +73,8 @@ fn plan_rows_show_the_reached_address_build_side_and_protection() {
             check_sigs: true,
         },
     };
-    let rows = plan_rows(&[reached(Some(engine)), reached(None)]);
+    let rows = plan_rows(&[reached(Some(engine)), reached(None)], &BTreeMap::new());
+    assert_eq!(rows[0].change, None);
     assert_eq!(
         (
             rows[0].wave,
@@ -88,13 +91,33 @@ fn plan_rows_show_the_reached_address_build_side_and_protection() {
 }
 
 #[test]
+fn a_host_changes_unless_the_system_runs_and_boots_next() {
+    let report = |rest: &str| -> Report {
+        serde_json::from_str(&format!(
+            r#"{{"protocol":1,"engine":"1.0.0","result":"ok","boot_id":"b","running":"/new",
+                "booted":"/old"{rest}}}"#
+        ))
+        .unwrap()
+    };
+    let staged =
+        r#","boot_default":"/old","boot":{"protection":"oneshot","armed":true,"staged":"/new"}"#;
+    let kept = report(r#","boot_default":"/new""#);
+    assert_eq!(change(Some(&kept), "/new"), Change::None);
+    assert_eq!(change(Some(&kept), "/newer"), Change::Yes);
+    assert_eq!(change(Some(&report(staged)), "/new"), Change::None);
+    let only_runs = report(r#","boot_default":"/old""#);
+    assert_eq!(change(Some(&only_runs), "/new"), Change::Yes);
+    assert_eq!(change(None, "/new"), Change::Yes);
+}
+
+#[test]
 fn plan_table() {
     assert_eq!(
         render_plan(&rows()),
         "\
-wave  host   address              build                   restart  boot protection
-0     web-1  web-1                auto                    ask      unknown
-900   gw     gw.tail.example.net  target (aarch64-linux)  never    grub-reboot
+wave  host   change   address              build                   restart  boot protection
+0     web-1  unknown  web-1                auto                    ask      unknown
+900   gw     none     gw.tail.example.net  target (aarch64-linux)  never    grub-reboot
 "
     );
 }
@@ -107,6 +130,8 @@ fn plan_json_line() {
     assert_eq!(value["type"], "plan");
     assert_eq!(value["hosts"][0]["host"], "web-1");
     assert_eq!(value["hosts"][0]["protection"], serde_json::Value::Null);
+    assert_eq!(value["hosts"][0]["change"], serde_json::Value::Null);
+    assert_eq!(value["hosts"][1]["change"], "none");
     assert_eq!(value["hosts"][1]["protection"], "grub-reboot");
     assert_eq!(value["hosts"][1]["build"], "target");
     assert_eq!(value["hosts"][1]["restart"], "never");
@@ -119,7 +144,7 @@ fn outcome_lines() {
     owed.message = Some("restart with `belay restart gw`".into());
     assert_eq!(
         render_outcome(&owed),
-        "gw: done, restart owed; restart with `belay restart gw`"
+        "gw: done, restart needed; restart with `belay restart gw`"
     );
     assert_eq!(
         render_outcome(&outcome("gw", Outcome::NeedsHuman)),
@@ -134,12 +159,12 @@ fn summary_table() {
     back.runs = "old".into();
     back.boots = "old".into();
     let mut owed = outcome("gw", Outcome::RestartOwed);
-    owed.restart = "owed".into();
+    owed.restart = RestartStep::Owed;
     assert_eq!(
         render_summary(&[owed, back]),
         "\
 host   build  trial        restart  runs  boots
-gw     local  kept         owed     new   new
+gw     local  kept         needed   new   new
 web-1  local  rolled back  -        old   old
 "
     );
@@ -147,12 +172,15 @@ web-1  local  rolled back  -        old   old
 
 #[test]
 fn ndjson_lines() {
-    let line = host_json(&outcome("gw", Outcome::RestartOwed));
+    let mut owed = outcome("gw", Outcome::RestartOwed);
+    owed.restart = RestartStep::Owed;
+    let line = host_json(&owed);
     assert!(!line.contains('\n'));
     let value: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(value["type"], "host");
     assert_eq!(value["host"], "gw");
     assert_eq!(value["outcome"], "restart-owed");
+    assert_eq!(value["restart"], "owed");
     assert_eq!(value["runs"], "new");
 
     let outcomes = [outcome("a", Outcome::Done), outcome("b", Outcome::Skipped)];

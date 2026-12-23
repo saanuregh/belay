@@ -36,14 +36,48 @@ class Status(unittest.TestCase):
         fixture = pending("canary")
         run = belay("status", "canary", "web-1", "gw", fixture=fixture)
         self.assertEqual(run.code, 0, run.err)
-        lines = {line.split(":")[0]: line for line in run.out.splitlines()}
-        self.assertIn("awaiting-confirm", lines["canary"])
-        self.assertIn(TRIAL_ID, lines["canary"])
-        self.assertIn("not on belay", lines["web-1"])
-        self.assertIn("/nix/store/r", lines["gw"])
+        lines = run.out.splitlines()
+        self.assertEqual(lines[0], "host    runs          next boot  restart  notes")
+        self.assertEqual(
+            [line.split()[0] for line in lines[1:]], ["canary", "web-1", "gw"]
+        )
+        self.assertIn("switch in progress: awaiting-confirm, 120 s left", lines[1])
+        self.assertIn("not on belay yet", lines[2])
+        self.assertNotIn(TRIAL_ID, run.out)
         self.assertEqual(sudo_calls(run), [])
         self.assertEqual(run.argv("pw"), [])
         self.assertEqual(run.nix("copy"), [])
+
+    def test_without_a_host_it_shows_every_one_in_wave_order(self):
+        run = belay("status", "--json")
+        self.assertEqual(run.code, 0, run.err)
+        hosts_shown = [json.loads(line)["host"] for line in run.out.splitlines()]
+        self.assertEqual(hosts_shown, ["canary", "web-1", "web-2", "gw"])
+        for selector in ("web-*", "@web"):
+            run = belay("status", selector)
+            names = [line.split()[0] for line in run.out.splitlines()[1:]]
+            self.assertEqual(names, ["web-1", "web-2"], run.err)
+
+    def test_only_one_host_at_a_time_may_ask(self):
+        def unattended(*args):
+            calls = belay("status", *args).ssh()
+            return {"BatchMode=yes" in call["options"] for call in calls}
+
+        self.assertEqual(unattended(), {True})
+        self.assertEqual(unattended("gw"), {False})
+
+    def test_verbose_adds_the_trial_and_the_boot_protection(self):
+        run = belay("status", "canary", "-v", fixture=pending("canary"))
+        self.assertIn(TRIAL_ID, run.out)
+        self.assertIn(new("canary"), run.out)
+        run = belay("status", "canary", "-v")
+        self.assertRegex(run.out, "boot protection +oneshot")
+
+    def test_a_failed_evaluation_fails_without_this_machine(self):
+        run = belay("status", env={"STUB_NIX_EXIT": "1"})
+        self.assertEqual(run.code, 1, run.err)
+        self.assertIn("stub evaluation failed", run.err)
+        self.assertEqual(run.out, "")
 
     def test_json_lines_carry_the_engine_report(self):
         run = belay("status", "canary", "--json", fixture=pending("canary"))
@@ -64,10 +98,13 @@ class Status(unittest.TestCase):
             ["gw.tail.example.net", "192.168.1.1"],
         )
 
-    def test_an_unreachable_host_fails_the_status(self):
-        run = belay("status", "web-2", fixture=hosts(web_2={"unreachable": True}))
+    def test_an_unreachable_host_fails_the_status_and_hides_no_other(self):
+        run = belay("status", fixture=hosts(web_2={"unreachable": True}))
         self.assertEqual(run.code, 1, run.err)
         self.assertIn("cannot reach web-2", run.err)
+        lines = {line.split()[0]: line for line in run.out.splitlines()}
+        self.assertTrue(lines["web-2"].endswith("unreachable"), run.out)
+        self.assertIn("gw", lines)
 
 
 class Confirm(unittest.TestCase):

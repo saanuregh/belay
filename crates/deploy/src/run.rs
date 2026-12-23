@@ -6,7 +6,7 @@
 //! `--keep-going`. Ctrl-C tells every trial in flight to roll back, skips what has not started,
 //! and ends the run with 130.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::build;
@@ -17,8 +17,9 @@ use crate::error::{Error, Result};
 use crate::hooks::{self, HookHost, Point, RunDir, Runner};
 use crate::interrupt;
 use crate::inventory::{self, BuildOn, Selection};
+use crate::parallel;
 use crate::reach::{self, Reached};
-use crate::report::{self, HostOutcome, Outcome};
+use crate::report::{self, HostOutcome, Outcome, RestartStep};
 use crate::restart::{self, Plan, Restarted};
 use crate::session::Session;
 use crate::settle;
@@ -36,8 +37,7 @@ struct HostRun {
     new: Option<String>,
     /// How it ended, once it did.
     settled: Option<Driven>,
-    /// The restart column: `none`, `owed`, `done`, `failed`, or `-`.
-    restart: String,
+    restart: RestartStep,
 }
 
 impl HostRun {
@@ -99,7 +99,7 @@ impl HostRun {
             trial: settled
                 .map_or("skipped", |settled| settled.trial)
                 .to_string(),
-            restart: self.restart.clone(),
+            restart: self.restart,
             runs: runs.to_string(),
             boots: boots.to_string(),
             new: self.new.clone(),
@@ -182,7 +182,7 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
             build: "-".to_string(),
             new: None,
             settled: None,
-            restart: "-".to_string(),
+            restart: RestartStep::Untried,
         })
         .collect();
     for host in &mut runs {
@@ -323,20 +323,9 @@ fn drive_wave(options: &DeployOptions, session: &Session, runner: &Runner, hosts
         .iter_mut()
         .filter(|host| host.settled.is_none())
         .collect();
-    let workers = usize::try_from(options.parallel)
-        .unwrap_or(1)
-        .clamp(1, ready.len().max(1));
-    let queue = Mutex::new(ready.into_iter());
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
-                    let Some(host) = next else { break };
-                    activate(options, session, runner, host);
-                }
-            });
-        }
+    let workers = usize::try_from(options.parallel).unwrap_or(1);
+    parallel::map(ready, workers, |host| {
+        activate(options, session, runner, host);
     });
 }
 
@@ -404,33 +393,33 @@ fn restart_host(global: &Global, options: &DeployOptions, session: &Session, hos
         let reasons = report
             .restart
             .as_ref()
-            .map(restart::reasons)
+            .map(restart::why)
             .unwrap_or_default();
         settled.outcome = Outcome::RestartOwed;
         add_message(
             settled,
             &format!(
-                "restart owed ({reasons}): {why}; restart with `belay restart {}`",
+                "restart needed ({reasons}): {why}; restart with `belay restart {}`",
                 config.name
             ),
         );
     };
     host.restart = match decision {
-        None => "none".to_string(),
+        None => RestartStep::None,
         Some(Err(why)) => {
             owed(settled, &why);
-            "owed".to_string()
+            RestartStep::Owed
         }
         Some(Ok(())) => {
             let system = host.new.as_deref().unwrap_or(engine::CURRENT);
             match restart::restart(session, config, system, &report) {
                 Restarted::Done(after) => {
                     settled.report = Some(after);
-                    "done".to_string()
+                    RestartStep::Done
                 }
                 Restarted::Refused(why) => {
                     owed(settled, &why);
-                    "owed".to_string()
+                    RestartStep::Owed
                 }
                 Restarted::NeedsHuman(after, why) => {
                     settled.outcome = Outcome::NeedsHuman;
@@ -439,7 +428,7 @@ fn restart_host(global: &Global, options: &DeployOptions, session: &Session, hos
                         settled,
                         &format!("{why}; see `belay status {}`", config.name),
                     );
-                    "failed".to_string()
+                    RestartStep::Failed
                 }
                 Restarted::Interrupted(why) => {
                     settled.outcome = Outcome::Interrupted;
@@ -447,7 +436,7 @@ fn restart_host(global: &Global, options: &DeployOptions, session: &Session, hos
                         settled,
                         &format!("{why}; see `belay status {}`", config.name),
                     );
-                    "interrupted".to_string()
+                    RestartStep::Interrupted
                 }
             }
         }
@@ -457,7 +446,7 @@ fn restart_host(global: &Global, options: &DeployOptions, session: &Session, hos
 /// Waits for the checks that do not decide, on a host where this run activated or booted the new
 /// system.
 fn settle_host(session: &Session, host: &mut HostRun, since: Instant) {
-    let restarted = host.restart == "done";
+    let restarted = host.restart == RestartStep::Done;
     let Some(settled) = host.settled.as_mut() else {
         return;
     };

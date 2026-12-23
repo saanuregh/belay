@@ -1,5 +1,5 @@
-//! `belay status`, `confirm`, `rollback` and `restart`: one engine command per host, for hosts
-//! outside a deploy, such as a trial whose deployer went away or a restart left owed.
+//! `belay confirm`, `rollback` and `restart`: one engine command per host, for hosts outside a
+//! deploy, such as a trial whose deployer went away or a restart left owed.
 
 use std::time::Instant;
 
@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::interrupt;
 use crate::inventory::{self, Host, Selection, Selector};
 use crate::reach;
-use crate::report::{self, Outcome, word};
+use crate::report::{Outcome, word};
 use crate::restart::{self, Restarted};
 use crate::session::Session;
 use crate::settle;
@@ -92,38 +92,6 @@ fn owner(report: &Report) -> &str {
         .trial
         .as_ref()
         .map_or(engine::CURRENT, |trial| trial.new.as_str())
-}
-
-/// `belay status`: what each host runs and boots, its trial, owed restart and boot check. Needs
-/// no sudo. Exit 1 when a host could not be read.
-pub fn status(global: &Global, selection: &Selection) -> Result<i32> {
-    let mut code = exit::OK;
-    for host in selected(global, selection)? {
-        interrupt::check()?;
-        let contacted = reach::contact(&host, None);
-        let address = contacted.as_ref().map_or_else(
-            |_| host.deploy.addresses.join(" "),
-            |(target, _)| target.address.clone(),
-        );
-        let report = contacted
-            .map(|(_, probe)| probe.engine.map(|(_, report)| report))
-            .map_err(|error| {
-                eprintln!("belay: {error}");
-                code = exit::FAILED;
-                error.to_string()
-            });
-        match (&report, global.json) {
-            (report, true) => {
-                let report = report.as_ref().map(Option::as_ref).map_err(String::clone);
-                println!("{}", report::status_json(&host.name, &address, report));
-            }
-            (Ok(report), false) => {
-                println!("{}", report::render_status(&host.name, report.as_ref()))
-            }
-            (Err(_), false) => {}
-        }
-    }
-    Ok(code)
 }
 
 /// `belay confirm HOST`: confirms the trial that awaits its confirm, after the same fresh login
@@ -239,10 +207,10 @@ pub fn restart(global: &Global, selection: &Selection) -> Result<i32> {
         let name = &host.name;
         let reached = with_root(global, &on_demand, false, &host, contact(&host, None)?)?;
         let Some(owed) = engine::restart_owed(&reached.report) else {
-            println!("{name}: no restart owed");
+            println!("{name}: no restart needed");
             continue;
         };
-        eprintln!("belay: {name}: owes a restart: {}", restart::reasons(owed));
+        eprintln!("belay: {name}: restart needed: {}", restart::why(owed));
         if let Some(why) = restart::unprotected(reached.report.boot.as_ref()) {
             eprintln!("belay: {name}: warning: {why}");
         }
@@ -255,7 +223,7 @@ pub fn restart(global: &Global, selection: &Selection) -> Result<i32> {
                 exit::OK
             }
             Restarted::Refused(why) => {
-                println!("{name}: {why}; the restart is still owed");
+                println!("{name}: {why}; the restart is still needed");
                 exit::REFUSED
             }
             Restarted::NeedsHuman(_, why) => {

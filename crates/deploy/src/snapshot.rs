@@ -56,14 +56,7 @@ pub fn pin(flake: Option<&Flake>, source: &Source, hosts: &str, run_dir: &Path) 
         _ => return Err(no_revision()),
     };
     let git = Git { root, index: None };
-    let changes = status_lines(&git.read(&[
-        "--no-optional-locks",
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        "--ignore-submodules=none",
-    ])?);
+    let changes = git.changes()?;
     if !changes.is_empty() {
         return Err(Error::refused(format!(
             "not deploying {hosts}: belaySettings has requireCommitted, and {} has uncommitted \
@@ -103,6 +96,26 @@ pub fn pin(flake: Option<&Flake>, source: &Source, hosts: &str, run_dir: &Path) 
         index,
         changed: Mutex::default(),
     }))
+}
+
+/// The commit [`pin`] fixes once nothing is uncommitted, and says what it leaves out until then.
+/// `None` for a flake without commits.
+pub fn last_commit(flake: &Flake) -> Result<Option<Source>> {
+    let root = match (&flake.place, &flake.revision) {
+        (Place::Checkout { root, .. }, _) => root,
+        (Place::Remote { .. }, Some(_)) => return Ok(Some(Source::Commit(flake.url.clone()))),
+        _ => return Ok(None),
+    };
+    let git = Git { root, index: None };
+    let head = git.read(&["rev-parse", "HEAD"])?;
+    let head = head.trim();
+    if !git.changes()?.is_empty() {
+        eprintln!(
+            "belay: comparing with commit {}, without the uncommitted changes",
+            &head[..head.len().min(8)]
+        );
+    }
+    Ok(Some(flake.at(head)))
 }
 
 impl Pinned {
@@ -235,6 +248,18 @@ struct Git<'a> {
 }
 
 impl Git<'_> {
+    /// Every uncommitted change and untracked file, as `git status` prints them.
+    fn changes(&self) -> Result<Vec<String>> {
+        Ok(status_lines(&self.read(&[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ])?))
+    }
+
     fn run(&self, arguments: &[&str], stdin: Option<&[u8]>) -> Result<Output> {
         let mut command = Command::new("git");
         command.arg("-C").arg(self.root).args(arguments);

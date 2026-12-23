@@ -67,4 +67,5 @@ one.
 - One host at a time by default, wave by wave; a failed host stops later waves unless
   `--keep-going`.
 - A new kernel is not the boot default after the deploy. It is staged and committed after its
-  first successful boot; `belay status` shows what each host runs, boots and owes.
+  first successful boot; `belay status` shows what each host runs and boots next, and whether it
+  needs a restart.
