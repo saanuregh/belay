@@ -65,8 +65,9 @@ system stays staged but unarmed: the default stays the old system, a warning say
 `belay restart` tries to arm it again and refuses with exit 3 if it still cannot. `restart.when =
 "auto"` does not restart such a host.
 
-`belay-host status` and `belay status -v` show the staged system, whether the one-time entry is
-armed, and the proof lines (what the loader will start).
+`belay-host status` and `belay status -v` show the running and booted systems, the staged system,
+whether the one-time entry is armed, the proof lines (what the loader will start), boot warnings,
+the boot check state, and the next command to run.
 
 ## The boot check
 

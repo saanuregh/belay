@@ -77,7 +77,8 @@ is involved, uncommitted changes are fine, and `belaySettings` are not read.
   which. So a switch may restart your desktop.
 - **`--ask`** asks after the package diff. **`--goal boot`** uses the new system from the next boot on.
 - **`belay rollback`** shows both systems and asks, then goes back to the one before. Run it again to
-  return. While a switch runs, it undoes that switch.
+  return. While a switch runs, it undoes that switch. Inspect available generations with
+  **`belay generations`**, or jump directly with **`belay rollback --to GENERATION`**.
 - **A service that cannot start undoes the whole switch.** To run the new system anyway, use the
   `nixos-rebuild` command that belay prints; it does not go through belay.
 - **The configuration** is the one named like the machine; `--host NAME` picks another.
@@ -160,8 +161,9 @@ The settings name programs that belay runs on your machine, so `belay --flake RE
 
 ### Installing the command
 
-Add `belay.packages.<system>.default` to your machine's packages. To use it from any folder, name
-your flake once:
+Add `belay.packages.<system>.default` to your machine's packages (bash, zsh, and fish completions
+are installed automatically, or print them with `belay completions bash|zsh|fish`). To use it from
+any folder, name your flake once:
 
 ```nix
 environment.variables.BELAY_FLAKE = "/home/me/infra";
@@ -192,18 +194,21 @@ refused, because Nix reads a commit without them.
 For the machine you are on ([above](#switching-the-machine-you-are-on)):
 
 ```text
-belay switch   [--goal switch|boot] [--ask]  build, show the changes, try, keep or undo
-belay build                                  build and show the changes, change nothing
-belay rollback [--to GENERATION]             undo the running switch, or go back one system
+belay switch      [--goal switch|boot] [--ask]  build, show the changes, try, keep or undo
+belay build                                     build and show the changes, change nothing
+belay rollback    [--to GENERATION]             undo the running switch, or go back one system
+belay generations [--json]                      list system generations with versions and markers
+belay check       [--json]                      run this machine's declared health checks once
 ```
 
-`belay build` and `belay rollback` do the same with this machine's own name. belay knows it by its host
-name, so name it as its configuration in the flake.
+`belay build`, `belay rollback` and `belay check` do the same with this machine's own name. belay
+knows it by its host name, so name it as its configuration in the flake.
 
 For every machine:
 
 ```text
-belay status  [SEL…]                what runs and boots next, and what needs attention
+belay status  [SEL…] [-v] [-w|--watch]  what runs and boots next, and what needs attention
+belay check   [SEL…|--all] [--json]     run declared health checks on this machine or remote hosts
 ```
 
 ```text
@@ -216,8 +221,10 @@ web-1        -         -          -        unreachable
 
 - It shows the machine you are on first, read without SSH, when that runs belay, then every host belay
   deploys. Other machines that switch themselves are missing, because belay does not reach them.
-- `runs` and `next boot` are the start of the system's store path. `-v` adds the full paths, the last
-  switch, the boot protection and the boot check.
+- `runs` and `next boot` are the start of the system's store path. `-v` adds the full paths (including
+  `booted` when it differs from `running`), the last switch and its check results, the boot protection,
+  the boot check, and the next action to run.
+- `-w` / `--watch` refreshes the status table every 3 seconds until Ctrl-C.
 - Several hosts are read at once, so SSH cannot ask for a passphrase or a new host key: load your key
   into an agent, or name one host.
 - Without a flake it shows only the machine you are on, and so with one that does not evaluate, but then it
@@ -228,11 +235,26 @@ For other hosts:
 ```text
 belay plan    SEL…|--all            what would happen, per wave, and which hosts would change
 belay build   SEL…|--all            build and copy, change nothing
-belay deploy  SEL…|--all            build, copy, try, confirm or roll back, wave by wave
+belay deploy  SEL…|--all [--ask]    build, copy, try, confirm or roll back, wave by wave
 belay restart SEL…                  a protected restart into a staged system
 belay confirm HOST / rollback HOST  settle a trial by hand
 belay exec    SEL… [--sudo] -- CMD  run a command on hosts
 ```
+
+Utilities & global options:
+
+```text
+belay help [COMMAND]                detailed help, examples, and exit codes (or `belay <cmd> --help`)
+belay completions bash|zsh|fish     print shell completion script
+belay --version                     print version and protocol number
+```
+
+- **`--ask`** on `belay deploy` previews the rollout plan (waves, changes, build side, boot protection)
+  and asks for confirmation before collecting sudo passwords, building, or activating.
+- **Colors & live progress**: on a terminal, belay uses semantic colors, wave banners, and live
+  single-line progress during trial polling, restarts, and optional check waits. Respects `NO_COLOR`,
+  `CLICOLOR_FORCE`, `TERM=dumb`, and `--color auto|always|never`. Piped output and `--json` stay plain.
+- **Typo hints**: mistyped commands, flags, host names, and `@tags` suggest the closest match.
 
 `belay plan` says `none` under `change` when a deploy would find nothing to do on the host. It compares
 with the flake as it is, or with `requireCommitted` its last commit, without what `beforeBuild` hooks
@@ -242,9 +264,10 @@ change. When it cannot tell, it says `unknown` and exits 1.
 summary. Exit codes: 0 as wanted (a needed restart is reported, not a failure), 1 failed and
 cleanly back, 2 usage, 3 refused before any change, 4 needs a human, 130 interrupted.
 
-On a host, `belay-host check` runs every check of the running system once, as root, for example
-from your monitoring. Its `--json` report lists them under `checks`. It exits 0 when all pass, 75
-or 4 when some do not, and 3 while a trial or the boot check runs.
+On a host, `belay-host check` (or `belay check`) runs every check of the running system once, as
+root, for example from your monitoring. Its `--json` report lists them under `checks`. It exits 0
+when all pass, 75 or 4 when some do not, and 3 while a trial or the boot check runs. `belay-host`
+also accepts `--help` and `--version`.
 
 ## What belay does not do
 
