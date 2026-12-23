@@ -82,10 +82,19 @@ nothing.
 4. If the booted system is the staged one and the checks pass, it commits it: profile, boot
    default, and a readback of the loader configuration.
 5. If the checks fail on a boot belay made, it marks a counted entry bad and reboots once into the
-   old default.
+   old default; with `counting`, that is the newest entry that is not bad.
 
 With `counting`, the unit is required by `boot-complete.target`, so systemd-boot's own
-bless-boot logic agrees with the verdict.
+bless-boot logic agrees with the verdict. belay tells `systemd-bless-boot` where the boot partition is
+(`boot.loader.efi.efiSysMountPoint`), so the partition need not be typed as an EFI system partition.
+
+A new system that never gets as far as its boot check, such as a kernel that panics, uses up its
+tries, and systemd-boot goes back to the newest entry that still has some or was marked good. That
+system's boot check then records the failure: `status` shows it as a warning, and the failed system is
+no longer the next boot. NixOS gives every new entry tries, so this also holds for a system that needed
+no restart. A kernel that hangs uses up a try only when something resets the machine, so
+set `systemd.settings.Manager.RuntimeWatchdogSec` and a `panic=` kernel parameter. Deploying the failed
+system again gives it new tries.
 
 `belay restart` waits for the host to answer with a new boot ID, then for the verdict, then for the
 checks with `required = false`, which only warn. If the host

@@ -16,9 +16,11 @@ use belay_protocol::{BootReport, Protection};
 
 mod adapters;
 
-pub use adapters::{armed, clear, default_system, load_kexec, prove_default, rearm};
+pub use adapters::{
+    armed, clear, default_system, exhausted_entry, given_up, load_kexec, prove_default, rearm,
+};
 
-use adapters::{arm, counted_entry, entry_for};
+use adapters::{arm, counted_entry, drop_exhausted_entry, entry_for};
 
 use crate::systemd;
 use crate::trial::{PROFILE, profile_points_at, profile_system, realpath, switch_command};
@@ -115,24 +117,24 @@ pub fn staged() -> Option<Staged> {
     boot::read_record(STAGED_FILE).ok().flatten()
 }
 
-/// The system the boot loader starts by default: the old one while a system is staged or after a
-/// staged system failed its boot check; else what the running system's loader's files say, when
-/// they tell; else the one the system profile holds. A tool may point the profile at a system
+/// The system the boot loader starts by default: the old one while a system is staged; else what the
+/// running system's loader's files say, when they tell; else the one the host went back to after a
+/// failed boot trial, or the one the system profile holds. A tool may point the profile at a system
 /// before it switches to it, so the loader's own files come first.
 pub fn boot_default() -> Option<String> {
     if let Some(staged) = staged() {
         return Some(staged.default);
     }
-    let profile = profile_system();
-    if let Ok(Some(failed)) = boot::read_record::<FailedBoot>(FAILED_FILE)
-        && profile.as_deref() == Some(failed.target.as_str())
-    {
-        return Some(failed.previous);
-    }
     let kind = BelayConfig::read(Path::new("/run/current-system"))
         .map_or(LoaderKind::Other, |config| config.boot_loader.kind);
-    match default_system(kind) {
-        Ok(Some(default)) => Some(default),
+    if let Ok(Some(default)) = default_system(kind) {
+        return Some(default);
+    }
+    let profile = profile_system();
+    match boot::read_record::<FailedBoot>(FAILED_FILE) {
+        Ok(Some(failed)) if profile.as_deref() == Some(failed.target.as_str()) => {
+            Some(failed.previous)
+        }
         _ => profile,
     }
 }
@@ -309,7 +311,7 @@ pub fn tell_kept(new: &str, kept: &Kept) {
 }
 
 /// Makes `new` the boot default now: profile, its `boot`, readback. Clears what an earlier stage
-/// left, since this commit supersedes it.
+/// left, since this commit supersedes it, and gives a system that used up its tries new ones.
 pub fn commit(
     new: &str,
     target: &str,
@@ -319,6 +321,9 @@ pub fn commit(
     set_profile(target)?;
     if let Err(error) = clear(kind) {
         eprintln!("belay-host: {error}");
+    }
+    if kind == LoaderKind::SystemdBoot {
+        drop_exhausted_entry(new)?;
     }
     install(new, environment)?;
     boot::remove_record(STAGED_FILE)?;

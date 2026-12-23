@@ -6,7 +6,8 @@ use std::path::Path;
 use std::process::Command;
 
 use belay_host::Error;
-use belay_host::boot::{LoaderKind, files};
+use belay_host::boot::LoaderKind;
+use belay_host::boot::files::{self, SystemdBootEntry};
 
 use super::GRUB_CFG;
 use crate::systemd;
@@ -29,21 +30,34 @@ fn read(path: &str) -> Result<String, Error> {
     fs::read_to_string(path).map_err(Error::io("read", Path::new(path)))
 }
 
-/// systemd-boot's entries: file name and content.
-fn systemd_boot_entries() -> Result<Vec<(String, String)>, Error> {
-    let Some(dir) = esp_file("loader/entries") else {
+const SYSTEMD_BOOT_ENTRIES: &str = "loader/entries";
+
+fn systemd_boot_entries() -> Result<Vec<SystemdBootEntry>, Error> {
+    let Some(dir) = esp_file(SYSTEMD_BOOT_ENTRIES) else {
         return Ok(Vec::new());
     };
     let mut entries = Vec::new();
     for entry in fs::read_dir(&dir).map_err(Error::io("list", Path::new(&dir)))? {
         let entry = entry.map_err(Error::io("list", Path::new(&dir)))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".conf") {
-            entries.push((name, read(&entry.path().to_string_lossy())?));
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name.ends_with(".conf") {
+            let text = read(&entry.path().to_string_lossy())?;
+            entries.push(SystemdBootEntry { file_name, text });
         }
     }
-    entries.sort();
+    entries.sort_by(|a, b| a.file_name.cmp(&b.file_name));
     Ok(entries)
+}
+
+/// The system systemd-boot should start by default and the entry it gave up on for it, when boot
+/// counting used up that entry's tries.
+pub fn given_up() -> Result<Option<(String, String)>, Error> {
+    let Some(conf) = esp_file("loader/loader.conf") else {
+        return Ok(None);
+    };
+    let entries = systemd_boot_entries()?;
+    Ok(files::systemd_boot_given_up(&read(&conf)?, &entries)
+        .and_then(|entry| Some((entry.system()?, entry.file_name.clone()))))
 }
 
 /// The system the loader starts by default, when this loader's files tell.
@@ -53,13 +67,8 @@ pub fn default_system(kind: LoaderKind) -> Result<Option<String>, Error> {
             let Some(conf) = esp_file("loader/loader.conf") else {
                 return Ok(None);
             };
-            let Some(id) = files::systemd_boot_default_id(&read(&conf)?) else {
-                return Ok(None);
-            };
-            systemd_boot_entries()?
-                .into_iter()
-                .find(|(name, _)| files::systemd_boot_entry_id(name) == id)
-                .and_then(|(_, text)| files::systemd_boot_entry_system(&text))
+            files::systemd_boot_default(&read(&conf)?, &systemd_boot_entries()?)
+                .and_then(SystemdBootEntry::system)
         }
         LoaderKind::Limine => match esp_file("limine/limine.conf") {
             Some(conf) => files::limine_entries(&read(&conf)?)
@@ -83,13 +92,9 @@ pub(super) fn entry_for(kind: LoaderKind, system: &str) -> Result<Option<String>
     Ok(match kind {
         LoaderKind::SystemdBoot => systemd_boot_entries()?
             .into_iter()
-            .filter(|(_, text)| starts(&files::systemd_boot_entry_system(text)))
-            .max_by_key(|(_, text)| {
-                text.lines()
-                    .find_map(|line| line.strip_prefix("version "))
-                    .and_then(|version| version.trim().parse::<u64>().ok())
-            })
-            .map(|(name, _)| files::systemd_boot_entry_id(&name)),
+            .filter(|entry| starts(&entry.system()))
+            .max_by_key(SystemdBootEntry::version)
+            .map(|entry| entry.id()),
         LoaderKind::Limine => match esp_file("limine/limine.conf") {
             Some(conf) => files::limine_entries(&read(&conf)?)
                 .into_iter()
@@ -183,9 +188,28 @@ pub fn clear(kind: LoaderKind) -> Result<(), Error> {
 pub(super) fn counted_entry(system: &str) -> Result<Option<String>, Error> {
     Ok(systemd_boot_entries()?
         .into_iter()
-        .filter(|(_, text)| files::systemd_boot_entry_system(text).as_deref() == Some(system))
-        .map(|(name, _)| name)
+        .filter(|entry| entry.system().as_deref() == Some(system))
+        .map(|entry| entry.file_name)
         .find(|name| files::systemd_boot_counters(name).is_some_and(|(left, _)| left > 0)))
+}
+
+/// The systemd-boot entry of `system` when boot counting gave up on it.
+pub fn exhausted_entry(system: &str) -> Result<Option<String>, Error> {
+    Ok(systemd_boot_entries()?
+        .into_iter()
+        .find(|entry| entry.exhausted() && entry.system().as_deref() == Some(system))
+        .map(|entry| entry.file_name))
+}
+
+/// Removes the entry boot counting gave up on, because NixOS keeps an entry file that exists: the
+/// next install writes it anew, with all its tries.
+pub(super) fn drop_exhausted_entry(system: &str) -> Result<(), Error> {
+    if let Some(name) = exhausted_entry(system)?
+        && let Some(path) = esp_file(&format!("{SYSTEMD_BOOT_ENTRIES}/{name}"))
+    {
+        fs::remove_file(&path).map_err(Error::io("remove", Path::new(&path)))?;
+    }
+    Ok(())
 }
 
 /// Loads a system's kernel for `systemctl kexec`, as its boot entry would start it.

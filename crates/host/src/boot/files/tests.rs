@@ -9,18 +9,71 @@ fn the_system_is_the_directory_of_init() {
     assert_eq!(system_of_cmdline("quiet root=/dev/vda"), None);
 }
 
+/// Entry files with their generations, each starting `/nix/store/<generation>`.
+fn systemd_boot_menu(files: &[(&str, u64)]) -> Vec<SystemdBootEntry> {
+    files
+        .iter()
+        .map(|(name, generation)| SystemdBootEntry {
+            file_name: name.to_string(),
+            text: format!(
+                "title NixOS\nversion {generation}\noptions init=/nix/store/{generation}/init\n\
+                 sort-key nixos"
+            ),
+        })
+        .collect()
+}
+
 #[test]
-fn systemd_boot_prefers_preferred_and_ignores_globs() {
-    let counting = "timeout 0\npreferred nixos-abc.conf\ndefault nixos-*\neditor 0\n";
+fn systemd_boot_starts_the_preferred_entry_until_its_tries_are_used_up() {
+    let counting = "timeout 0\npreferred nixos-c.conf\ndefault nixos-*\neditor 0\n";
+    let default = |conf: &str, files: &[(&str, u64)]| {
+        systemd_boot_default(conf, &systemd_boot_menu(files)).map(|entry| entry.file_name.clone())
+    };
+    let found = |files: &[(&str, u64)]| default(counting, files);
+    let given_up = |conf: &str, files: &[(&str, u64)]| {
+        systemd_boot_given_up(conf, &systemd_boot_menu(files)).and_then(SystemdBootEntry::system)
+    };
+
+    let old = [("nixos-b.conf", 9), ("nixos-a.conf", 10)];
+    let with = |new| [old[0], old[1], (new, 11)];
     assert_eq!(
-        systemd_boot_default_id(counting).as_deref(),
-        Some("nixos-abc.conf")
+        found(&with("nixos-c+3.conf")).as_deref(),
+        Some("nixos-c+3.conf")
     );
     assert_eq!(
-        systemd_boot_default_id("timeout 0\ndefault nixos-def.conf\n").as_deref(),
-        Some("nixos-def.conf")
+        found(&with("nixos-c+1-2.conf")).as_deref(),
+        Some("nixos-c+1-2.conf")
     );
-    assert_eq!(systemd_boot_default_id("default nixos-*\n"), None);
+    assert_eq!(
+        found(&with("nixos-c.conf")).as_deref(),
+        Some("nixos-c.conf")
+    );
+    // Exhausted: the newest one that is not, by generation and not by name.
+    assert_eq!(
+        found(&with("nixos-c+0-3.conf")).as_deref(),
+        Some("nixos-a.conf")
+    );
+    assert_eq!(
+        given_up(counting, &with("nixos-c+0-3.conf")).as_deref(),
+        Some("/nix/store/11")
+    );
+    assert_eq!(given_up(counting, &with("nixos-c+1-2.conf")), None);
+    assert_eq!(found(&old).as_deref(), Some("nixos-a.conf"));
+    // Every entry is exhausted: the newest one.
+    assert_eq!(
+        found(&[("nixos-a+0-3.conf", 10), ("nixos-c+0-3.conf", 11)]).as_deref(),
+        Some("nixos-c+0-3.conf")
+    );
+
+    // Without boot counting `default` names the entry, whatever its counters say.
+    let named = "timeout 0\ndefault nixos-c.conf\n";
+    assert_eq!(
+        default(named, &with("nixos-c+0-3.conf")).as_deref(),
+        Some("nixos-c+0-3.conf")
+    );
+    assert_eq!(given_up(named, &with("nixos-c+0-3.conf")), None);
+    assert_eq!(default(named, &old), None);
+    assert_eq!(default("default *-c?.conf\n", &old), None);
 }
 
 #[test]
@@ -39,12 +92,15 @@ fn systemd_boot_entry_ids_drop_the_counters() {
 
 #[test]
 fn systemd_boot_entries_name_their_system() {
-    let entry = "title NixOS (Generation 2 …)\nversion 2\nlinux /EFI/nixos/k.efi\n\
-                 options init=/nix/store/b-nixos/init belay-test-good\nsort-key nixos";
-    assert_eq!(
-        systemd_boot_entry_system(entry).as_deref(),
-        Some("/nix/store/b-nixos")
-    );
+    let entry = SystemdBootEntry {
+        file_name: "nixos-abc+2-1.conf".into(),
+        text: "title NixOS (Generation 2 …)\nversion 2\nlinux /EFI/nixos/k.efi\n\
+               options init=/nix/store/b-nixos/init belay-test-good\nsort-key nixos"
+            .into(),
+    };
+    assert_eq!(entry.system().as_deref(), Some("/nix/store/b-nixos"));
+    assert_eq!(entry.id(), "nixos-abc.conf");
+    assert_eq!(entry.version(), Some(2));
 }
 
 // The shape of NixOS's limine-install.py output, with one generation with specialisations.

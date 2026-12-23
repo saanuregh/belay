@@ -1,6 +1,8 @@
 //! Reading the boot loaders' own files: which system an entry starts, which entry is the default,
 //! and the identifier a one-time entry names. Also `/proc/self/mountinfo`, for where `/boot` lives.
 
+use std::cmp::Reverse;
+
 /// The toplevel a kernel command line starts: the directory of its `init=`.
 pub fn system_of_cmdline(cmdline: &str) -> Option<String> {
     cmdline
@@ -10,18 +12,96 @@ pub fn system_of_cmdline(cmdline: &str) -> Option<String> {
         .map(String::from)
 }
 
-/// systemd-boot: the entry `loader.conf` starts, `preferred` before `default`; `None` for a glob,
-/// which names no one entry.
-pub fn systemd_boot_default_id(loader_conf: &str) -> Option<String> {
-    let value = |key: &str| {
-        loader_conf.lines().find_map(|line| {
-            let (name, value) = line.trim().split_once(char::is_whitespace)?;
-            (name == key).then(|| value.trim().to_string())
+/// A systemd-boot entry file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemdBootEntry {
+    pub file_name: String,
+    pub text: String,
+}
+
+impl SystemdBootEntry {
+    pub fn id(&self) -> String {
+        systemd_boot_entry_id(&self.file_name)
+    }
+
+    /// The system the entry starts, from its `options` line.
+    pub fn system(&self) -> Option<String> {
+        self.text.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix("options")
+                .and_then(system_of_cmdline)
         })
-    };
-    value("preferred")
-        .or_else(|| value("default"))
-        .filter(|id| !id.contains(['*', '?', '[']))
+    }
+
+    pub fn version(&self) -> Option<u64> {
+        self.value("version")?.parse().ok()
+    }
+
+    /// Whether boot counting gave up on the entry: every try is used, or it was marked bad.
+    pub fn exhausted(&self) -> bool {
+        systemd_boot_counters(&self.file_name).is_some_and(|(left, _)| left == 0)
+    }
+
+    fn value(&self, key: &str) -> Option<&str> {
+        value_of(&self.text, key)
+    }
+}
+
+/// The value of a `key value` line, in `loader.conf` and in entry files.
+fn value_of<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().find_map(|line| {
+        let (name, value) = line.trim().split_once(char::is_whitespace)?;
+        (name == key).then(|| value.trim())
+    })
+}
+
+fn systemd_boot_preferred<'a>(
+    loader_conf: &str,
+    entries: &'a [SystemdBootEntry],
+) -> Option<&'a SystemdBootEntry> {
+    let id = value_of(loader_conf, "preferred")?;
+    entries.iter().find(|entry| entry.id() == id)
+}
+
+/// systemd-boot: the entry `loader.conf` prefers, when boot counting gave up on it, so that the
+/// loader starts another one.
+pub fn systemd_boot_given_up<'a>(
+    loader_conf: &str,
+    entries: &'a [SystemdBootEntry],
+) -> Option<&'a SystemdBootEntry> {
+    systemd_boot_preferred(loader_conf, entries).filter(|entry| entry.exhausted())
+}
+
+/// systemd-boot: the entry `loader.conf` starts. `preferred` is skipped once it is exhausted;
+/// `default` is not, and its `nixos-*` form is the first match in the menu's order, which puts
+/// exhausted entries last. `None` when no entry matches, or for any other glob. A generation and its
+/// specialisations differ only in the name, which systemd-boot compares by its own rules, so
+/// between those the answer may be wrong.
+pub fn systemd_boot_default<'a>(
+    loader_conf: &str,
+    entries: &'a [SystemdBootEntry],
+) -> Option<&'a SystemdBootEntry> {
+    if let Some(preferred) =
+        systemd_boot_preferred(loader_conf, entries).filter(|entry| !entry.exhausted())
+    {
+        return Some(preferred);
+    }
+    let default = value_of(loader_conf, "default")?;
+    match default.strip_suffix('*') {
+        Some(prefix) if !prefix.contains(['*', '?', '[']) => entries
+            .iter()
+            .filter(|entry| entry.id().starts_with(prefix))
+            .min_by_key(|entry| {
+                (
+                    entry.exhausted(),
+                    entry.value("sort-key").is_none(),
+                    entry.value("sort-key"),
+                    Reverse(entry.version()),
+                    Reverse(entry.id()),
+                )
+            }),
+        _ => entries.iter().find(|entry| entry.id() == default),
+    }
 }
 
 /// systemd-boot: an entry file's identifier, its name without the boot counters
@@ -49,15 +129,6 @@ pub fn systemd_boot_counters(file_name: &str) -> Option<(u32, u32)> {
     let counters = &stem[stem.rfind('+')? + 1..];
     let (left, done) = counters.split_once('-').unwrap_or((counters, "0"));
     Some((left.parse().ok()?, done.parse().ok()?))
-}
-
-/// systemd-boot: the system an entry starts, from its `options` line.
-pub fn systemd_boot_entry_system(entry: &str) -> Option<String> {
-    entry.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("options")
-            .and_then(system_of_cmdline)
-    })
 }
 
 /// A Limine menu entry that boots something.

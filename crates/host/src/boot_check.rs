@@ -80,6 +80,9 @@ pub fn boot_check(toplevel: &Path) -> Result<i32, Error> {
         staged.armed = false;
         boot::write_record(STAGED_FILE, staged)?;
     }
+    if kind == LoaderKind::SystemdBoot && note_given_up(staged.as_ref(), &booted, &boot_id)? {
+        staged = None;
+    }
     let pending: Vec<String> = systemd::pending()?
         .into_iter()
         .filter(|line| !line.contains("belay-boot-check.service"))
@@ -93,6 +96,10 @@ pub fn boot_check(toplevel: &Path) -> Result<i32, Error> {
     let trial = staged.filter(|staged| staged.system == booted);
     if passed {
         boot::remove_record(FALLBACK_MARKER)?;
+        let failed: Option<FailedBoot> = boot::read_record(FAILED_FILE)?;
+        if failed.is_some_and(|failed| failed.system == booted) {
+            boot::remove_record(FAILED_FILE)?;
+        }
         // The verdict is written after the commit, so a reader that sees it sees the new default.
         if let Some(staged) = trial
             && let Err(error) = commit(&staged, kind)
@@ -175,8 +182,47 @@ fn commit(staged: &Staged, kind: LoaderKind) -> Result<(), Error> {
     Ok(())
 }
 
+/// Records that systemd-boot gave up on the system it should start and started this one, unless that
+/// is known already or something newer is staged. Such a system never got as far as a verdict, or was
+/// not staged because its boot inputs were the same. Returns whether it forgot the staged system.
+fn note_given_up(staged: Option<&Staged>, booted: &str, boot_id: &str) -> Result<bool, Error> {
+    let (system, entry) = match loader::given_up() {
+        Ok(Some(given_up)) => given_up,
+        Ok(None) => return Ok(false),
+        Err(error) => {
+            eprintln!("belay-host: cannot read the boot entries' tries: {error}");
+            return Ok(false);
+        }
+    };
+    let known = match staged {
+        Some(staged) => staged.system != system,
+        None => boot::read_record::<FailedBoot>(FAILED_FILE)?
+            .is_some_and(|failed| failed.system == system),
+    };
+    if system == booted || known {
+        return Ok(false);
+    }
+    let message = format!("its boot entry {entry} has no tries left");
+    eprintln!("belay-host: {system} failed: {message}");
+    record_failure(&FailedBoot {
+        target: loader::profile_target(Path::new(&system)),
+        system,
+        previous: booted.to_string(),
+        boot_id: boot_id.to_string(),
+        message,
+    })?;
+    Ok(true)
+}
+
+/// Records a failed boot trial, and forgets the staged system and the plan to boot it.
+fn record_failure(failed: &FailedBoot) -> Result<(), Error> {
+    boot::write_record(FAILED_FILE, failed)?;
+    boot::remove_record(PLAN_FILE)?;
+    boot::remove_record(STAGED_FILE)
+}
+
 /// A staged system failed its boot check: once, and only when the proof holds, reboot into the
-/// system it was staged from. `counting` marks the entry bad first.
+/// system the boot loader starts instead. `counting` marks the entry bad first.
 fn fall_back(staged: &Staged, kind: LoaderKind, boot_id: &str, message: &str) -> Result<(), Error> {
     if staged.protection == Protection::Counting {
         let bless = "/run/current-system/systemd/lib/systemd/systemd-bless-boot";
@@ -187,39 +233,23 @@ fn fall_back(staged: &Staged, kind: LoaderKind, boot_id: &str, message: &str) ->
     if let Err(error) = loader::clear(kind) {
         eprintln!("belay-host: cannot clear the one-time boot entry: {error}");
     }
-    boot::write_record(
-        FAILED_FILE,
-        &FailedBoot {
-            system: staged.system.clone(),
-            target: staged.target.clone(),
-            previous: staged.previous.clone(),
-            boot_id: boot_id.to_string(),
-            message: message.to_string(),
-        },
-    )?;
-    boot::remove_record(STAGED_FILE)?;
-    let marker: Option<String> = boot::read_record(FALLBACK_MARKER)?;
-    if marker.as_deref() == Some(staged.system.as_str()) {
-        eprintln!(
-            "belay-host: already rebooted once for {}; staying",
-            staged.system
-        );
-        return Ok(());
-    }
-    let proof = match staged.protection {
-        // systemd-boot skips an entry marked bad and starts the newest one that is not.
-        Protection::Counting => Ok("the failed entry is marked bad".to_string()),
-        _ => match loader::armed(kind) {
-            Ok(Some(entry)) => Err(format!("a one-time entry is still armed ({entry})")),
-            _ => loader::prove_default(kind, &staged.previous),
-        },
-    };
-    match proof {
-        Ok(proof) => {
+    let way_back = way_back(staged, kind);
+    record_failure(&FailedBoot {
+        system: staged.system.clone(),
+        target: staged.target.clone(),
+        previous: way_back
+            .as_ref()
+            .map_or(&staged.system, |(previous, _)| previous)
+            .clone(),
+        boot_id: boot_id.to_string(),
+        message: message.to_string(),
+    })?;
+    match way_back {
+        Ok((previous, proof)) => {
             boot::write_record(FALLBACK_MARKER, &staged.system)?;
             eprintln!(
-                "belay-host: {proof}; rebooting once into {} after {} failed its boot check",
-                staged.previous, staged.system
+                "belay-host: {proof}; rebooting once into {previous} after {} failed its boot check",
+                staged.system
             );
             systemd::run("systemctl", &["reboot"]).map(drop)
         }
@@ -228,6 +258,35 @@ fn fall_back(staged: &Staged, kind: LoaderKind, boot_id: &str, message: &str) ->
             Ok(())
         }
     }
+}
+
+/// The system a reboot starts instead of the failed one, with the proof; or why the host stays.
+fn way_back(staged: &Staged, kind: LoaderKind) -> Result<(String, String), String> {
+    let marker: Option<String> =
+        boot::read_record(FALLBACK_MARKER).map_err(|error| error.to_string())?;
+    if marker.as_deref() == Some(staged.system.as_str()) {
+        return Err(format!("already rebooted once for {}", staged.system));
+    }
+    if staged.protection == Protection::Counting {
+        // systemd-boot skips an entry marked bad and starts the newest one that is not, which need
+        // not be the one that was booted when this system was staged.
+        let entry = loader::exhausted_entry(&staged.system)
+            .map_err(|error| error.to_string())?
+            .ok_or("the failed entry could not be marked bad")?;
+        let previous = loader::default_system(kind)
+            .map_err(|error| error.to_string())?
+            .unwrap_or_else(|| staged.previous.clone());
+        return if previous == staged.system {
+            Err("the boot loader has no other entry to start".to_string())
+        } else {
+            Ok((previous, format!("the failed entry {entry} is marked bad")))
+        };
+    }
+    if let Ok(Some(entry)) = loader::armed(kind) {
+        return Err(format!("a one-time entry is still armed ({entry})"));
+    }
+    let proof = loader::prove_default(kind, &staged.previous)?;
+    Ok((staged.previous.clone(), proof))
 }
 
 /// `belay-host restart`: proves where the next boot lands, then the caller reboots (or kexecs).

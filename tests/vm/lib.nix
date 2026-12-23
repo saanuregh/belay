@@ -133,6 +133,13 @@ rec {
       environment.etc."belay-test-config".text = name;
     })
     // {
+      # A kernel that panics before it reaches the initrd's init, on every boot.
+      panic.boot.kernelParams = [
+        "belay-test-panic"
+        "rdinit=/none"
+        "root=/dev/none"
+        "panic=1"
+      ];
       # Another init interface: `switch-to-configuration` exits 100 and activates nothing.
       interface = {
         boot.kernelParams = [ "belay-test-interface" ];

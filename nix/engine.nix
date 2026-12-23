@@ -171,6 +171,9 @@ let
     counting = countingEnabled;
     efiVariables = canTouchEfi && (!(limine.enable or false) || limine.efiSupport);
   };
+  # Marking an entry good or bad needs the boot partition. systemd looks for one typed as an EFI
+  # system partition unless told where it is, and NixOS's installer tells `bootctl` the same way.
+  bootPartition.SYSTEMD_ESP_PATH = config.boot.loader.efi.efiSysMountPoint;
   usesCounting =
     cfg.boot.protection == "counting" || (cfg.boot.protection == "auto" && countingEnabled);
   watchdogSet = (config.systemd.settings.Manager.RuntimeWatchdogSec or null) != null;
@@ -490,7 +493,11 @@ in
         // lib.optionalAttrs usesCounting {
           requiredBy = [ "boot-complete.target" ];
           before = [ "boot-complete.target" ];
+          environment = bootPartition;
         };
+      }
+      // lib.optionalAttrs usesCounting {
+        systemd-bless-boot.environment = bootPartition;
       };
 
     system.build.belayConfig = configFile;

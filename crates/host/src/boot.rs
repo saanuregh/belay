@@ -204,7 +204,7 @@ pub fn boot_check_unit_pending(properties: &BTreeMap<String, String>) -> bool {
 pub const STATE_DIR: &str = "/var/lib/belay";
 /// A system that waits for its boot trial. The rollback script refuses to reboot while it exists.
 pub const STAGED_FILE: &str = "/var/lib/belay/staged.json";
-/// The last boot trial that failed its boot check.
+/// The last boot trial that failed its boot check or never got that far.
 pub const FAILED_FILE: &str = "/var/lib/belay/failed.json";
 /// The boot plan of the last commit or stage, for the system it was made for.
 pub const PLAN_FILE: &str = "/var/lib/belay/boot.json";
@@ -232,22 +232,29 @@ pub struct Staged {
     pub staged_at: u64,
 }
 
-/// `failed.json`: a staged system that failed its boot check, and what the host fell back to.
+/// `failed.json`: a system whose boot trial failed, and what the host fell back to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailedBoot {
     pub system: String,
     /// What the system profile pointed at for it.
     pub target: String,
+    /// The system the host went back to; the failed one itself when it could not go back.
     pub previous: String,
+    /// The boot that recorded the failure.
     pub boot_id: String,
     pub message: String,
 }
 
 impl FailedBoot {
     pub fn warning(&self) -> String {
+        let now = if self.previous == self.system {
+            "the host could not go back and stayed on it".to_string()
+        } else {
+            format!("the host fell back to {}", self.previous)
+        };
         format!(
-            "{} failed its boot check (boot {}): {}; the host fell back to {}",
-            self.system, self.boot_id, self.message, self.previous
+            "{} failed its boot trial (recorded in boot {}): {}; {now}",
+            self.system, self.boot_id, self.message
         )
     }
 }
