@@ -1,12 +1,15 @@
 //! `belay`: deploys NixOS hosts through the on-host engine's trial.
 
 mod build;
+mod check;
 mod cli;
 mod commands;
+mod completions;
 mod drive;
 mod engine;
 mod error;
 mod exec;
+mod help;
 mod hooks;
 mod interrupt;
 mod inventory;
@@ -27,6 +30,7 @@ mod ssh;
 mod status;
 mod sudo;
 mod terminal;
+mod ui;
 
 use std::collections::BTreeMap;
 
@@ -38,6 +42,7 @@ use crate::inventory::{Selection, Source};
 use crate::reach::Reached;
 use crate::report::BuildRow;
 use crate::setup::{OnDemand, Setup};
+use crate::ui::{ColorMode, Palette};
 
 fn main() {
     let code = match sudo::protect_process()
@@ -46,7 +51,15 @@ fn main() {
     {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("belay: {error}");
+            let palette = Palette::stderr(ColorMode::Auto);
+            if palette.styled {
+                eprintln!("{} {error}", palette.err_bold("belay:"));
+            } else {
+                eprintln!("belay: {error}");
+            }
+            if let Some(hint) = &error.hint {
+                eprintln!("  {}", palette.command_hint("hint:", hint));
+            }
             if error.exit == exit::USAGE {
                 eprintln!("run `belay --help` for usage");
             }
@@ -76,14 +89,37 @@ fn run() -> Result<i32> {
         mut global,
         command,
     } = cli::parse(&args, here)?;
-    if command == Command::Help {
-        print!("{}", cli::USAGE);
-        return Ok(exit::OK);
+    match &command {
+        Command::Help(topic) => {
+            print!(
+                "{}",
+                help::render(topic.as_deref(), Palette::stdout(global.color))
+            );
+            return Ok(exit::OK);
+        }
+        Command::Version => {
+            println!(
+                "belay {} (protocol {})",
+                env!("CARGO_PKG_VERSION"),
+                belay_protocol::PROTOCOL
+            );
+            return Ok(exit::OK);
+        }
+        Command::Completions(shell) => {
+            print!("{}", completions::generate(*shell));
+            return Ok(exit::OK);
+        }
+        _ => {}
     }
     let reads_flake = match &command {
         // Inside a hook it goes through the running deploy.
         Command::Exec { .. } => std::env::var_os(exec::ENV).is_none(),
-        Command::Status(selection) => !status::only_here(selection, here),
+        Command::Status { selection, .. } => !status::only_here(selection, here),
+        Command::Help(_)
+        | Command::Version
+        | Command::Completions(_)
+        | Command::Generations
+        | Command::CheckHere => false,
         _ => true,
     };
     let mut source_known = source_given;
@@ -106,7 +142,7 @@ fn run() -> Result<i32> {
             }
             // Only the folder of its `belay.switch.before` steps comes from the flake.
             (Err(_), Command::RollbackHere { .. }) => {}
-            (Err(error), Command::Status(selection))
+            (Err(error), Command::Status { selection, .. })
                 if here.is_some() && selection.selectors.is_empty() && !flake_named =>
             {
                 eprintln!("belay: showing only this machine: {error}");
@@ -116,14 +152,19 @@ fn run() -> Result<i32> {
     }
     let source = source_known.then_some(&global.source);
     match command {
-        Command::Help => Ok(exit::OK),
+        Command::Help(_) | Command::Version | Command::Completions(_) => Ok(exit::OK),
+        Command::Generations => local::generations(&global),
+        Command::CheckHere => check::local(&global),
+        Command::Check(selection) => check::remote(&global, &selection),
         Command::Switch(options) => local::switch(&global, &options),
         Command::BuildHere(options) => local::build(&global, &options),
         Command::RollbackHere { to } => local::rollback(&global, source, to),
         Command::Plan(selection) => plan(&global, &selection),
         Command::Build(selection) => build(&global, &selection),
         Command::Deploy(selection, options) => run::deploy(&global, &selection, &options),
-        Command::Status(selection) => status::show(&global, source, &selection, here),
+        Command::Status { selection, watch } => {
+            status::show(&global, source, &selection, here, watch)
+        }
         Command::Restart(selection) => commands::restart(&global, &selection),
         Command::Confirm { host, address } => commands::confirm(&global, &host, address.as_deref()),
         Command::Rollback { host } => commands::rollback(&global, &host),
@@ -169,7 +210,10 @@ fn plan(global: &Global, selection: &Selection) -> Result<i32> {
     if global.json {
         println!("{}", report::plan_json(&rows));
     } else {
-        print!("{}", report::render_plan(&rows));
+        print!(
+            "{}",
+            report::render_plan_styled(&rows, Palette::stdout(global.color))
+        );
     }
     let known = rows.iter().all(|row| row.change.is_some());
     Ok(if known { exit::OK } else { exit::FAILED })
@@ -232,7 +276,10 @@ fn build(global: &Global, selection: &Selection) -> Result<i32> {
     if global.json {
         println!("{}", report::build_json(&rows));
     } else {
-        print!("{}", report::render_build(&rows));
+        print!(
+            "{}",
+            report::render_build_styled(&rows, Palette::stdout(global.color))
+        );
     }
     Ok(if failed { exit::FAILED } else { exit::OK })
 }

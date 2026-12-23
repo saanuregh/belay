@@ -28,7 +28,9 @@ fn names(selectors: &[&str]) -> Selection {
 
 #[test]
 fn plan_with_selectors_and_globals_anywhere() {
-    let cli = run("--json plan gw @web --flake github:o/r web-* -v -v --non-interactive").unwrap();
+    let cli =
+        run("--json --color always plan gw @web --flake github:o/r web-* -v -v --non-interactive")
+            .unwrap();
     assert_eq!(cli.command, Command::Plan(names(&["gw", "@web", "web-*"])));
     assert_eq!(
         cli.global,
@@ -37,6 +39,7 @@ fn plan_with_selectors_and_globals_anywhere() {
             json: true,
             non_interactive: true,
             verbose: 2,
+            color: ColorMode::Always,
         }
     );
 }
@@ -65,7 +68,13 @@ fn equals_form_and_file_source() {
             attr: "nodes".into()
         }
     );
-    assert_eq!(cli.command, Command::Status(names(&["a"])));
+    assert_eq!(
+        cli.command,
+        Command::Status {
+            selection: names(&["a"]),
+            watch: false,
+        }
+    );
 }
 
 #[test]
@@ -77,9 +86,37 @@ fn source_mistakes() {
 }
 
 #[test]
-fn help() {
-    assert_eq!(run("--help").unwrap().command, Command::Help);
-    assert_eq!(run("deploy -h").unwrap().command, Command::Help);
+fn help_version_and_completions() {
+    assert_eq!(run("--help").unwrap().command, Command::Help(None));
+    assert_eq!(
+        run("deploy -h").unwrap().command,
+        Command::Help(Some("deploy".into()))
+    );
+    assert_eq!(
+        run("help switch").unwrap().command,
+        Command::Help(Some("switch".into()))
+    );
+    assert_eq!(run("--version").unwrap().command, Command::Version);
+    assert_eq!(run("-V").unwrap().command, Command::Version);
+    assert_eq!(run("generations").unwrap().command, Command::Generations);
+    assert_eq!(run("check").unwrap().command, Command::CheckHere);
+    assert_eq!(
+        run("check --all").unwrap().command,
+        Command::Check(Selection {
+            selectors: vec![],
+            all: true,
+        })
+    );
+    assert_eq!(
+        run("completions zsh").unwrap().command,
+        Command::Completions(Shell::Zsh)
+    );
+    usage_error("completions csh");
+    usage_error("generations extra");
+    let typo = run("deply gw").unwrap_err();
+    assert_eq!(typo.hint.as_deref(), Some("did you mean `belay deploy`?"));
+    let opt_typo = run("deploy gw --parralel 2").unwrap_err();
+    assert_eq!(opt_typo.hint.as_deref(), Some("did you mean `--parallel`?"));
 }
 
 #[test]
@@ -95,7 +132,7 @@ fn command_mistakes() {
 #[test]
 fn deploy_options() {
     let cli = run(
-        "deploy @web --restart auto --parallel 3 --keep-going --build-on target \
+        "deploy @web --ask --restart auto --parallel 3 --keep-going --build-on target \
          --address gw=192.168.1.1 --address=web-1=10.0.0.2 --goal boot",
     )
     .unwrap();
@@ -113,6 +150,7 @@ fn deploy_options() {
                 build_on: Some(BuildOn::Target),
                 addresses,
                 goal: DeployGoal::Boot,
+                ask: true,
             }
         )
     );
@@ -254,7 +292,21 @@ fn this_machines_name_is_the_same_as_no_name() {
 
 #[test]
 fn status_without_a_selector_is_every_machine() {
-    assert_eq!(run("status").unwrap().command, Command::Status(names(&[])));
+    assert_eq!(
+        run("status").unwrap().command,
+        Command::Status {
+            selection: names(&[]),
+            watch: false,
+        }
+    );
+    assert_eq!(
+        run("status -w gw").unwrap().command,
+        Command::Status {
+            selection: names(&["gw"]),
+            watch: true,
+        }
+    );
+    usage_error("status --watch --json");
     assert!(usage_error("status --all").contains("--all"));
 }
 
@@ -275,7 +327,7 @@ fn a_host_never_mixes_with_the_options_of_this_machine() {
     usage_error("rollback gw --to 3");
     usage_error("rollback --to newest");
     usage_error("rollback -- x");
-    usage_error("deploy gw --ask");
+    usage_error("plan gw --ask");
     assert_eq!(
         run("rollback gw").unwrap().command,
         Command::Rollback { host: "gw".into() }

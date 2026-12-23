@@ -19,6 +19,7 @@ use crate::settle;
 use crate::setup::{OnDemand, Setup};
 use crate::ssh::{Connection, Target};
 use crate::sudo::{self, Login};
+use crate::ui::Palette;
 
 /// The selected hosts in wave order.
 fn selected(global: &Global, selection: &Selection) -> Result<Vec<Host>> {
@@ -127,6 +128,7 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
         host: &host,
         address: &address,
         new: &new,
+        color: global.color,
     };
     let driven = driver
         .try_confirm(&id)
@@ -144,6 +146,7 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
             })
         );
     } else {
+        let palette = Palette::stdout(global.color);
         let where_ = driven
             .report
             .as_ref()
@@ -153,7 +156,18 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
             .message
             .as_deref()
             .map_or_else(String::new, |message| format!("; {message}"));
-        println!("{name}: {}: {where_}{message}", driven.trial);
+        if palette.styled {
+            let (mark, status) = match driven.outcome {
+                Outcome::Done => (palette.check_mark(), palette.ok(driven.trial)),
+                Outcome::RolledBack | Outcome::NeedsHuman => {
+                    (palette.cross_mark(), palette.err(driven.trial))
+                }
+                _ => (palette.warn_mark(), palette.warn(driven.trial)),
+            };
+            println!("{mark} {}: {status}: {where_}{message}", palette.bold(name));
+        } else {
+            println!("{name}: {}: {where_}{message}", driven.trial);
+        }
     }
     Ok(match driven.outcome {
         Outcome::Done => exit::OK,
@@ -191,6 +205,7 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
         .as_ref()
         .and_then(|trial| trial.rollback.as_ref())
         .is_some_and(|rollback| rollback.clean);
+    let palette = Palette::stdout(global.color);
     match answer.code() {
         Some(exit::FAILED) if clean => {
             if global.json {
@@ -202,6 +217,14 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
                         "clean": true,
                         "report": report,
                     })
+                );
+            } else if palette.styled {
+                println!(
+                    "{} {}: {}: {}",
+                    palette.check_mark(),
+                    palette.bold(name),
+                    palette.ok("rolled back"),
+                    runs_and_boots(report)
                 );
             } else {
                 println!("{name}: rolled back: {}", runs_and_boots(report));
@@ -223,6 +246,14 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
                         "report": report,
                     })
                 );
+            } else if palette.styled {
+                println!(
+                    "{} {}: {}: {}; see `belay status {name}`",
+                    palette.cross_mark(),
+                    palette.bold(name),
+                    palette.err("the rollback did not finish cleanly"),
+                    runs_and_boots(report)
+                );
             } else {
                 println!(
                     "{name}: the rollback did not finish cleanly: {}; see `belay status {name}`",
@@ -238,6 +269,7 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
 /// for its new boot, its boot check and the checks that do not decide. An unprotected restart is
 /// announced, not refused: the operator asked for it.
 pub fn restart(global: &Global, selection: &Selection) -> Result<i32> {
+    let palette = Palette::stdout(global.color);
     let mut codes = Vec::new();
     let on_demand = OnDemand::new(&global.source);
     for host in selected(global, selection)? {
@@ -255,6 +287,13 @@ pub fn restart(global: &Global, selection: &Selection) -> Result<i32> {
                         "report": reached.report,
                     })
                 );
+            } else if palette.styled {
+                println!(
+                    "{} {}: {}",
+                    palette.check_mark(),
+                    palette.bold(name),
+                    palette.dim("no restart needed")
+                );
             } else {
                 println!("{name}: no restart needed");
             }
@@ -264,10 +303,15 @@ pub fn restart(global: &Global, selection: &Selection) -> Result<i32> {
         if let Some(why) = restart::unprotected(reached.report.boot.as_ref()) {
             eprintln!("belay: {name}: warning: {why}");
         }
-        let code = match restart::restart(&reached.session, &host, engine::CURRENT, &reached.report)
-        {
+        let code = match restart::restart(
+            &reached.session,
+            &host,
+            engine::CURRENT,
+            &reached.report,
+            global.color,
+        ) {
             Restarted::Done(report) => {
-                let warning = settle::wait(&reached.session, &host, Instant::now());
+                let warning = settle::wait(&reached.session, &host, Instant::now(), global.color);
                 if global.json {
                     println!(
                         "{}",
@@ -283,7 +327,17 @@ pub fn restart(global: &Global, selection: &Selection) -> Result<i32> {
                     let note = warning
                         .as_deref()
                         .map_or_else(String::new, |warning| format!("; {warning}"));
-                    println!("{name}: restart done: {}{note}", runs_and_boots(&report));
+                    if palette.styled {
+                        println!(
+                            "{} {}: {}: {}{note}",
+                            palette.check_mark(),
+                            palette.bold(name),
+                            palette.ok("restart done"),
+                            runs_and_boots(&report)
+                        );
+                    } else {
+                        println!("{name}: restart done: {}{note}", runs_and_boots(&report));
+                    }
                 }
                 exit::OK
             }
@@ -297,6 +351,13 @@ pub fn restart(global: &Global, selection: &Selection) -> Result<i32> {
                             "status": "refused",
                             "message": why,
                         })
+                    );
+                } else if palette.styled {
+                    println!(
+                        "{} {}: {}; the restart is still needed",
+                        palette.warn_mark(),
+                        palette.bold(name),
+                        palette.warn(&why)
                     );
                 } else {
                     println!("{name}: {why}; the restart is still needed");
@@ -315,6 +376,13 @@ pub fn restart(global: &Global, selection: &Selection) -> Result<i32> {
                             "report": report,
                         })
                     );
+                } else if palette.styled {
+                    println!(
+                        "{} {}: {}; see `belay status {name}`",
+                        palette.cross_mark(),
+                        palette.bold(name),
+                        palette.err(&why)
+                    );
                 } else {
                     println!("{name}: {why}; see `belay status {name}`");
                 }
@@ -330,6 +398,13 @@ pub fn restart(global: &Global, selection: &Selection) -> Result<i32> {
                             "status": "interrupted",
                             "message": why,
                         })
+                    );
+                } else if palette.styled {
+                    println!(
+                        "{} {}: {}; see `belay status {name}`",
+                        palette.warn_mark(),
+                        palette.bold(name),
+                        palette.warn(&why)
                     );
                 } else {
                     println!("{name}: {why}; see `belay status {name}`");

@@ -6,6 +6,7 @@
 //! `--keep-going`. Ctrl-C tells every trial in flight to roll back, skips what has not started,
 //! and ends the run with 130.
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -27,6 +28,8 @@ use crate::setup::Setup;
 use crate::snapshot::{self, Pinned, Snapshot};
 use crate::source::Flake;
 use crate::sudo::{self, Login};
+use crate::terminal;
+use crate::ui::{self, Palette};
 
 /// One selected host through the run.
 struct HostRun {
@@ -109,6 +112,12 @@ impl HostRun {
 }
 
 pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -> Result<i32> {
+    let started = Instant::now();
+    if options.ask && (global.non_interactive || !terminal::present()) {
+        return Err(Error::refused(
+            "`--ask` needs a terminal to ask on; nothing changed",
+        ));
+    }
     // First, so that a committed-only deploy reads the hosts and settings of the commit it fixes, or
     // finds that the checkout moved on.
     let flake = Flake::of(&global.source)?;
@@ -165,6 +174,11 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
     for host in &reached {
         session.reached(&host.host.name, host.target.clone());
     }
+    let out_palette = Palette::stdout(global.color);
+    let err_palette = Palette::stderr(global.color);
+    if options.ask {
+        confirm_plan(global, out_palette, pinned.as_ref(), &reached)?;
+    }
     let logins: Vec<Login> = reached.iter().map(Reached::login).collect();
     let credentials = sudo::collect(
         &logins,
@@ -204,7 +218,19 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
     if global.json {
         println!("{}", report::summary_json(&outcomes, code));
     } else {
-        print!("{}", report::render_summary(&outcomes));
+        if out_palette.styled {
+            println!();
+        }
+        print!("{}", report::render_summary_styled(&outcomes, out_palette));
+        if err_palette.styled {
+            eprintln!(
+                "{}",
+                err_palette.dim(&format!(
+                    "finished in {}",
+                    ui::format_duration(started.elapsed())
+                ))
+            );
+        }
     }
     let summary = serde_json::json!({"hosts": outcomes, "exit": code});
     // A failing afterRun hook only warns.
@@ -214,6 +240,31 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
         eprintln!("belay: warning: cannot tell which files changed during this run: {error}");
     }
     Ok(code)
+}
+
+/// Previews the rollout plan and asks the operator to confirm before building or activating.
+fn confirm_plan(
+    global: &Global,
+    palette: Palette,
+    pinned: Option<&Pinned>,
+    reached: &[Reached],
+) -> Result<()> {
+    let names: Vec<String> = reached.iter().map(|r| r.host.name.clone()).collect();
+    let source = pinned.map_or_else(|| Ok(global.source.clone()), Pinned::source);
+    let toplevels = source
+        .and_then(|source| build::evaluate_known(&source, &names))
+        .unwrap_or_else(|error| {
+            eprintln!("belay: cannot tell what would change: {error}");
+            BTreeMap::new()
+        });
+    interrupt::check()?;
+    let rows = report::plan_rows(reached, &toplevels);
+    print!("{}", report::render_plan_styled(&rows, palette));
+    if !terminal::yes("Proceed with deploy?") {
+        interrupt::check()?;
+        return Err(Error::refused("deploy cancelled; nothing changed"));
+    }
+    Ok(())
 }
 
 /// Evaluates, builds and copies every host still in the run, from the `pinned` commit or else the
@@ -264,6 +315,8 @@ fn drive_waves(
     runner: &Runner,
     runs: &mut [HostRun],
 ) {
+    let out_palette = Palette::stdout(global.color);
+    let err_palette = Palette::stderr(global.color);
     let mut earlier_failed = false;
     let mut start = 0;
     while start < runs.len() {
@@ -285,14 +338,18 @@ fn drive_waves(
                 host.untouched(Outcome::Skipped, "skipped", why.to_string());
             }
         } else {
-            drive_wave(options, session, runner, hosts);
+            if !global.json && err_palette.styled {
+                let wave_names: Vec<&str> = hosts.iter().map(HostRun::name).collect();
+                eprintln!("{}", err_palette.wave_banner(wave, &wave_names));
+            }
+            drive_wave(global, options, session, runner, hosts);
             for host in hosts.iter_mut() {
                 restart_host(global, options, session, host);
             }
             // From one moment for the whole wave: the hosts' services start side by side.
             let since = Instant::now();
             for host in hosts.iter_mut() {
-                settle_host(session, host, since);
+                settle_host(global, session, host, since);
             }
         }
         for host in hosts.iter_mut() {
@@ -300,7 +357,7 @@ fn drive_waves(
             if global.json {
                 println!("{}", report::host_json(&outcome));
             } else {
-                println!("{}", report::render_outcome(&outcome));
+                println!("{}", report::render_outcome_styled(&outcome, out_palette));
             }
             let value = serde_json::to_value(&outcome).ok();
             // A failing afterHost hook only warns.
@@ -318,18 +375,30 @@ fn drive_waves(
 
 /// Runs `beforeActivate` and the trial of each built host of one wave, up to `--parallel` at a
 /// time.
-fn drive_wave(options: &DeployOptions, session: &Session, runner: &Runner, hosts: &mut [HostRun]) {
+fn drive_wave(
+    global: &Global,
+    options: &DeployOptions,
+    session: &Session,
+    runner: &Runner,
+    hosts: &mut [HostRun],
+) {
     let ready: Vec<&mut HostRun> = hosts
         .iter_mut()
         .filter(|host| host.settled.is_none())
         .collect();
     let workers = usize::try_from(options.parallel).unwrap_or(1);
     parallel::map(ready, workers, |host| {
-        activate(options, session, runner, host);
+        activate(global, options, session, runner, host);
     });
 }
 
-fn activate(options: &DeployOptions, session: &Session, runner: &Runner, host: &mut HostRun) {
+fn activate(
+    global: &Global,
+    options: &DeployOptions,
+    session: &Session,
+    runner: &Runner,
+    host: &mut HostRun,
+) {
     if interrupt::interrupted() {
         host.untouched(
             Outcome::Skipped,
@@ -362,6 +431,7 @@ fn activate(options: &DeployOptions, session: &Session, runner: &Runner, host: &
         host: &host.reached.host,
         address: &host.reached.target.address,
         new: &new,
+        color: global.color,
     };
     host.settled = Some(trial.drive(options.goal));
 }
@@ -415,7 +485,7 @@ fn restart_host(global: &Global, options: &DeployOptions, session: &Session, hos
         }
         Some(Ok(())) => {
             let system = host.new.as_deref().unwrap_or(engine::CURRENT);
-            match restart::restart(session, config, system, &report) {
+            match restart::restart(session, config, system, &report, global.color) {
                 Restarted::Done(after) => {
                     settled.report = Some(after);
                     RestartStep::Done
@@ -448,14 +518,16 @@ fn restart_host(global: &Global, options: &DeployOptions, session: &Session, hos
 
 /// Waits for the checks that do not decide, on a host where this run activated or booted the new
 /// system.
-fn settle_host(session: &Session, host: &mut HostRun, since: Instant) {
+fn settle_host(global: &Global, session: &Session, host: &mut HostRun, since: Instant) {
     let restarted = host.restart == RestartStep::Done;
     let Some(settled) = host.settled.as_mut() else {
         return;
     };
     let runs_new = matches!(settled.outcome, Outcome::Done | Outcome::RestartOwed)
         && (settled.trial == "kept" || restarted);
-    if runs_new && let Some(warning) = settle::wait(session, &host.reached.host, since) {
+    if runs_new
+        && let Some(warning) = settle::wait(session, &host.reached.host, since, global.color)
+    {
         add_message(settled, &warning);
     }
 }

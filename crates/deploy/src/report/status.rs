@@ -1,13 +1,15 @@
 //! What `belay status` prints: a row per machine, with `-v` its details below, or a `--json` line.
 
 use belay_protocol::{
-    BootCheckState, BootReport, Phase, Protection, RefusalReason, Report, TrialReport, exit,
+    BootCheckState, BootReport, CheckStatus, Phase, Protection, RefusalReason, Report, TrialReport,
+    exit,
 };
 use serde_json::json;
 
-use super::{table, word};
+use super::word;
 use crate::engine::restart_owed;
 use crate::restart;
+use crate::ui::{self, Palette};
 
 /// One machine, as far as it could be read.
 #[derive(Debug)]
@@ -31,21 +33,87 @@ pub enum Found {
     Unreadable(String),
 }
 
-/// The table, then with `details` what it leaves out of each machine that was read.
+/// The plain table, then with `details` what it leaves out of each machine that was read.
+#[cfg(test)]
 pub fn render(machines: &[Status], details: bool) -> String {
-    let rows: Vec<Vec<String>> = machines.iter().map(row).collect();
-    let mut text = table(&["host", "runs", "next boot", "restart", "notes"], &rows);
+    render_styled(machines, details, Palette::plain())
+}
+
+/// The styled (or plain) table, optional `-v` details, and a fleet summary footer on TTY.
+pub fn render_styled(machines: &[Status], details: bool, palette: Palette) -> String {
+    let rows: Vec<Vec<String>> = machines
+        .iter()
+        .map(|machine| row(machine, palette))
+        .collect();
+    let mut text = ui::table(
+        palette,
+        &["host", "runs", "next boot", "restart", "notes"],
+        &rows,
+    );
     if details {
         for machine in machines {
             if let Found::Report(report) = &machine.found {
-                text.push_str(&format!("\n{}\n", machine.host));
-                for (name, value) in detailed(report) {
-                    text.push_str(&format!("  {name:<15}  {value}\n"));
+                let heading = if machine.here {
+                    palette.bold(&format!("{} (here)", machine.host))
+                } else {
+                    palette.bold(&machine.host)
+                };
+                text.push_str(&format!("\n{heading}\n"));
+                for (name, value) in detailed(machine, report, palette) {
+                    text.push_str(&format!(
+                        "  {}  {value}\n",
+                        palette.dim(&format!("{name:<15}"))
+                    ));
                 }
             }
         }
+    } else if palette.styled && machines.len() > 1 {
+        text.push_str(&fleet_footer(machines, palette));
     }
     text
+}
+
+fn fleet_footer(machines: &[Status], palette: Palette) -> String {
+    let mut healthy = 0usize;
+    let mut restarts = 0usize;
+    let mut attention = 0usize;
+    let mut unreachable = 0usize;
+    for machine in machines {
+        match &machine.found {
+            Found::Report(report) => {
+                let owed = restart_owed(report).is_some();
+                let notes = notes(report);
+                if owed {
+                    restarts += 1;
+                }
+                if notes.is_empty() {
+                    healthy += 1;
+                } else if !owed || notes.len() > 1 {
+                    attention += 1;
+                }
+            }
+            Found::Unreachable(_) | Found::Unreadable(_) => unreachable += 1,
+            Found::NoEngine => attention += 1,
+        }
+    }
+    let mut parts = Vec::new();
+    if healthy > 0 {
+        parts.push(palette.ok(&format!("{healthy} healthy")));
+    }
+    if restarts > 0 {
+        parts.push(palette.warn(&format!("{restarts} restart needed")));
+    }
+    if attention > 0 {
+        parts.push(palette.warn(&format!("{attention} needing attention")));
+    }
+    if unreachable > 0 {
+        parts.push(palette.err(&format!("{unreachable} unreachable")));
+    }
+    format!(
+        "\n{} machines: {}\n",
+        palette.bold(&machines.len().to_string()),
+        parts.join(&palette.dim(" · "))
+    )
 }
 
 /// The `{"type":"status"}` line: the engine's report, or why there is none.
@@ -59,32 +127,66 @@ pub fn json(machine: &Status) -> String {
     line.to_string()
 }
 
-fn row(machine: &Status) -> Vec<String> {
+fn row(machine: &Status, palette: Palette) -> Vec<String> {
     let host = if machine.here {
-        format!("{} (here)", machine.host)
+        palette.bold(&format!("{} (here)", machine.host))
     } else {
-        machine.host.clone()
+        palette.bold(&machine.host)
     };
-    let without_report = |note: &str| ["-", "-", "-", note].map(str::to_string);
+    let without_report =
+        |note: String| [palette.dim("-"), palette.dim("-"), palette.dim("-"), note];
     let cells = match &machine.found {
-        Found::Report(report) => [
-            short(&report.running).to_string(),
-            match next_boot(report) {
-                Some(next) if next == report.running => "same".to_string(),
-                Some(next) => short(next).to_string(),
-                None => "unknown".to_string(),
-            },
-            match restart_owed(report) {
-                Some(_) => "needed".to_string(),
-                None => "no".to_string(),
-            },
-            notes(report).join("; "),
-        ],
-        Found::NoEngine => without_report("not on belay yet"),
-        Found::Unreachable(_) => without_report("unreachable"),
-        Found::Unreadable(_) => without_report("not readable; see above"),
+        Found::Report(report) => {
+            let next = match next_boot(report) {
+                Some(next) if next == report.running => palette.dim("same"),
+                Some(next) => palette.warn(short(next)),
+                None => palette.warn("unknown"),
+            };
+            let restart = match restart_owed(report) {
+                Some(_) => palette.warn_bold("needed"),
+                None => palette.ok("no"),
+            };
+            let raw_notes = notes(report);
+            let styled_notes = style_notes(&raw_notes, report, palette);
+            [
+                short(&report.running).to_string(),
+                next,
+                restart,
+                styled_notes,
+            ]
+        }
+        Found::NoEngine => without_report(palette.dim("not on belay yet")),
+        Found::Unreachable(_) => without_report(palette.err("unreachable")),
+        Found::Unreadable(_) => without_report(palette.err("not readable; see above")),
     };
     std::iter::once(host).chain(cells).collect()
+}
+
+fn style_notes(notes: &[String], report: &Report, palette: Palette) -> String {
+    let joined = notes.join("; ");
+    if !palette.styled || joined.is_empty() {
+        return joined;
+    }
+    let severe = !report.failed_units.is_empty()
+        || report
+            .boot_check
+            .as_ref()
+            .is_some_and(|c| c.state == BootCheckState::Failed)
+        || report.trial.as_ref().is_some_and(|t| {
+            t.phase == Phase::RolledBack && !ended_well(report, t)
+                || t.confirm_exit.is_some_and(|c| c != exit::OK)
+        });
+    let active = report
+        .trial
+        .as_ref()
+        .is_some_and(|t| !matches!(t.phase, Phase::Confirmed | Phase::RolledBack));
+    if severe {
+        palette.err(&joined)
+    } else if active {
+        format!("{} {}", palette.active_mark(), palette.info(&joined))
+    } else {
+        palette.warn(&joined)
+    }
 }
 
 /// The start of a store path's hash, enough to tell systems apart by eye.
@@ -184,25 +286,40 @@ fn phase(trial: &TrialReport) -> String {
     format!("{}{left}", word(&trial.phase))
 }
 
-fn detailed(report: &Report) -> Vec<(&'static str, String)> {
-    let mut lines = vec![
-        ("runs", report.running.clone()),
-        (
-            "next boot",
-            next_boot(report).unwrap_or("unknown").to_string(),
+fn detailed(machine: &Status, report: &Report, palette: Palette) -> Vec<(&'static str, String)> {
+    let mut lines = vec![("runs", report.running.clone())];
+    if !report.booted.is_empty() && report.booted != report.running {
+        lines.push(("booted", report.booted.clone()));
+    }
+    lines.push((
+        "next boot",
+        next_boot(report).unwrap_or("unknown").to_string(),
+    ));
+    lines.push((
+        "restart",
+        restart_owed(report).map_or_else(
+            || palette.ok("not needed"),
+            |owed| palette.warn(&format!("needed: {}", restart::why(owed))),
         ),
-        (
-            "restart",
-            restart_owed(report).map_or_else(
-                || "not needed".to_string(),
-                |owed| format!("needed: {}", restart::why(owed)),
-            ),
-        ),
-    ];
+    ));
     if let Some(trial) = &report.trial {
         lines.push(("last switch", format!("{}, {}", trial.id, phase(trial))));
         lines.push(("  from", trial.old.clone()));
         lines.push(("  to", trial.new.clone()));
+        for check in &trial.checks {
+            let state = match check.state {
+                CheckStatus::Passed => palette.ok("passed"),
+                CheckStatus::Pending => palette.warn("pending"),
+                CheckStatus::Failed => palette.err("failed"),
+                CheckStatus::Unknown => "unknown".to_string(),
+            };
+            let detail = check
+                .message
+                .as_deref()
+                .map(|m| format!(": {}", m.lines().next().unwrap_or(m).trim()))
+                .unwrap_or_default();
+            lines.push(("  check", format!("{} ({state}){detail}", check.name)));
+        }
         lines.extend(trial.message.clone().map(|message| ("  message", message)));
         let refusal = report.refusal.as_ref();
         lines.extend(refusal.map(|refusal| ("  refused", refusal.output.trim().to_string())));
@@ -219,15 +336,53 @@ fn detailed(report: &Report) -> Vec<(&'static str, String)> {
         }
         lines.extend(boot.proof.iter().map(|proof| ("  proof", proof.clone())));
         let warnings = boot.warnings.iter();
-        lines.extend(warnings.map(|warning| ("  warning", warning.clone())));
+        lines.extend(warnings.map(|warning| ("  warning", palette.warn(warning))));
     }
     if let Some(check) = &report.boot_check {
-        lines.push(("boot check", word(&check.state)));
+        let state = match check.state {
+            BootCheckState::Passed => palette.ok(&word(&check.state)),
+            BootCheckState::Failed => palette.err(&word(&check.state)),
+            BootCheckState::Pending => palette.warn(&word(&check.state)),
+            _ => word(&check.state),
+        };
+        lines.push(("boot check", state));
     }
     if !report.failed_units.is_empty() {
-        lines.push(("failed units", report.failed_units.join(", ")));
+        lines.push(("failed units", palette.err(&report.failed_units.join(", "))));
+    }
+    if let Some(action) = next_action(machine, report) {
+        lines.push(("next step", palette.accent(&action)));
     }
     lines
+}
+
+fn next_action(machine: &Status, report: &Report) -> Option<String> {
+    if let Some(trial) = &report.trial {
+        match trial.phase {
+            Phase::AwaitingConfirm if !machine.here => {
+                return Some(format!(
+                    "belay confirm {}  (or `belay rollback {}`)",
+                    machine.host, machine.host
+                ));
+            }
+            Phase::Activating | Phase::Checking | Phase::Confirming | Phase::RollingBack => {
+                return Some(if machine.here {
+                    "belay rollback  (to undo)".to_string()
+                } else {
+                    format!("belay rollback {}  (to undo)", machine.host)
+                });
+            }
+            _ => {}
+        }
+    }
+    if restart_owed(report).is_some() {
+        return Some(if machine.here {
+            "reboot when ready".to_string()
+        } else {
+            format!("belay restart {}", machine.host)
+        });
+    }
+    None
 }
 
 #[cfg(test)]

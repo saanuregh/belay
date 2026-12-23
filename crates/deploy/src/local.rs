@@ -11,6 +11,7 @@ mod show;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Instant, SystemTime};
 
 use belay_protocol::{Phase, Report, exit};
 use serde::Deserialize;
@@ -21,15 +22,18 @@ use crate::hooks::{self, RunDir};
 use crate::inventory::Source;
 use crate::reach::ENGINE;
 use crate::source::{Flake, Place};
+use crate::ui::{self, Palette};
 use crate::{interrupt, setup, terminal};
 
-use generations::Generation;
+use generations::{Generation, HostContext};
 use outcome::Attempt;
 
 const CURRENT: &str = "/run/current-system";
 
 /// `belay switch`.
 pub fn switch(global: &Global, options: &SwitchOptions) -> Result<i32> {
+    let started = Instant::now();
+    let err_palette = Palette::stderr(global.color);
     interrupt::only_ctrl_c()?;
     if options.ask && (global.non_interactive || !terminal::present()) {
         return Err(Error::refused(
@@ -41,7 +45,16 @@ pub fn switch(global: &Global, options: &SwitchOptions) -> Result<i32> {
     before(global, || folder(&global.source))?;
     let run_dir = RunDir::create(&hooks::run_id())?;
     let host = host_name(&options.build)?;
+    if err_palette.styled {
+        eprintln!(
+            "{}",
+            err_palette.step_heading(&format!("Building configuration `{host}`"))
+        );
+    }
     let system = show::build(&global.source, &host, &options.build.nix_args, &run_dir)?;
+    if err_palette.styled {
+        eprintln!("{}", err_palette.step_heading("Package changes"));
+    }
     show::diff(Path::new(CURRENT), &system);
     let attempt = Attempt {
         system: &system,
@@ -64,16 +77,76 @@ pub fn switch(global: &Global, options: &SwitchOptions) -> Result<i32> {
         interrupt::check()?;
         return Err(Error::refused("not switched; nothing changed"));
     }
-    activate(global, &helper, &attempt)
+    if err_palette.styled {
+        let step = match options.goal {
+            DeployGoal::Switch => "Switching in a trial (Ctrl-C rolls back)",
+            DeployGoal::Boot => "Installing for the next boot",
+        };
+        eprintln!("{}", err_palette.step_heading(step));
+    }
+    let code = activate(global, &helper, &attempt)?;
+    if err_palette.styled && code == exit::OK {
+        eprintln!(
+            "{}",
+            err_palette.dim(&format!(
+                "finished in {}",
+                ui::format_duration(started.elapsed())
+            ))
+        );
+    }
+    Ok(code)
 }
 
 /// `belay build` of this machine's system. Changes nothing.
 pub fn build(global: &Global, options: &LocalBuild) -> Result<i32> {
+    let started = Instant::now();
+    let err_palette = Palette::stderr(global.color);
     let run_dir = RunDir::create(&hooks::run_id())?;
     let host = host_name(options)?;
+    if err_palette.styled {
+        eprintln!(
+            "{}",
+            err_palette.step_heading(&format!("Building configuration `{host}`"))
+        );
+    }
     let system = show::build(&global.source, &host, &options.nix_args, &run_dir)?;
+    if err_palette.styled {
+        eprintln!("{}", err_palette.step_heading("Package changes"));
+    }
     show::diff(Path::new(CURRENT), &system);
     println!("{system}");
+    if err_palette.styled {
+        eprintln!(
+            "{}",
+            err_palette.dim(&format!(
+                "built in {} · switch with `belay switch`",
+                ui::format_duration(started.elapsed())
+            ))
+        );
+    }
+    Ok(exit::OK)
+}
+
+/// `belay generations`: lists this machine's NixOS generations without sudo or a flake.
+pub fn generations(global: &Global) -> Result<i32> {
+    let (all, current) = generations::read()?;
+    let report = own_report().ok();
+    let context = HostContext::from_report(report.as_ref());
+    if global.json {
+        println!("{}", generations::render_json(&all, current, &context));
+    } else {
+        let palette = Palette::stdout(global.color);
+        print!(
+            "{}",
+            generations::render_table(&all, current, &context, SystemTime::now(), palette)
+        );
+        if palette.styled && all.len() > 1 {
+            println!(
+                "{}",
+                palette.dim("Roll back to any generation with `belay rollback --to <GEN>`.")
+            );
+        }
+    }
     Ok(exit::OK)
 }
 
@@ -105,7 +178,7 @@ pub fn rollback(global: &Global, source: Option<&Source>, to: Option<u64>) -> Re
             ));
         }
         let (code, report) = as_root(global, &helper, &["undo"])?;
-        return outcome::tell_undone(code, report.as_ref());
+        return outcome::tell_undone(code, report.as_ref(), Palette::stdout(global.color));
     }
     let (all, current) = generations::read()?;
     let target = generations::choose(&all, current, &found.running, to)?;
@@ -182,7 +255,12 @@ fn activate(global: &Global, helper: &Path, attempt: &Attempt) -> Result<i32> {
     };
     let arguments = ["switch", "--system", attempt.system, "--goal", goal];
     let (code, report) = as_root(global, helper, &arguments)?;
-    outcome::tell(code, report.as_ref(), attempt)
+    outcome::tell(
+        code,
+        report.as_ref(),
+        attempt,
+        Palette::stdout(global.color),
+    )
 }
 
 /// Runs `belay-host local …` as root. sudo asks for its password on the terminal; the trial's

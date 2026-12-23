@@ -1,37 +1,38 @@
 //! Hand-written argument parsing. Global options go anywhere before `--`; every mistake is a
-//! usage error (exit 2).
+//! usage error (exit 2) with typo suggestions.
 
 use std::collections::BTreeMap;
 
+use crate::completions::Shell;
 use crate::error::{Error, Result};
+use crate::help::COMMANDS;
 use crate::inventory::{BuildOn, RestartWhen, Selection, Selector, Source};
+use crate::ui::{self, ColorMode};
 
-pub const USAGE: &str = "\
-usage, for the machine you are on:
-  belay switch   [--goal switch|boot] [--ask] [--host NAME] [-- NIX-OPTION…]
-  belay build    [--host NAME] [-- NIX-OPTION…]
-  belay rollback [--to GENERATION]
-
-usage, for every machine:
-  belay status  [SEL…]
-
-usage, for other hosts:
-  belay plan    SEL…|--all
-  belay build   SEL…|--all
-  belay deploy  SEL…|--all [--restart ask|auto|never] [--parallel N] [--keep-going]
-                [--build-on auto|local|target] [--address HOST=ADDR]… [--goal switch|boot]
-  belay restart SEL…
-  belay confirm HOST [--address ADDR]
-  belay rollback HOST
-  belay exec    SEL… [--sudo] -- CMD…
-
-SEL is a host name, a glob with `*`, or `@tag`. `build` and `rollback` also take the name of the
-machine you are on. -v shows more in `status`.
-global options: --flake REF | --file PATH --attr A, --json, --non-interactive, -v
-
-Without --flake, belay uses the flake BELAY_FLAKE names (an absolute path or a flake URL), else
-the one in this folder or above.
-";
+const KNOWN_OPTIONS: [&str; 22] = [
+    "--flake",
+    "--file",
+    "--attr",
+    "--json",
+    "--non-interactive",
+    "--color",
+    "--verbose",
+    "--version",
+    "--help",
+    "--all",
+    "--keep-going",
+    "--sudo",
+    "--ask",
+    "--watch",
+    "--restart",
+    "--parallel",
+    "--build-on",
+    "--address",
+    "--goal",
+    "--host",
+    "--to",
+    "-v",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cli {
@@ -50,16 +51,31 @@ pub struct Global {
     pub non_interactive: bool,
     /// How many times `-v` was given.
     pub verbose: u8,
+    /// ANSI color mode (`--color auto|always|never`).
+    pub color: ColorMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Help,
+    /// Global help (`None`) or dedicated help for one subcommand (`Some`).
+    Help(Option<String>),
+    Version,
     Plan(Selection),
     Build(Selection),
     Deploy(Selection, DeployOptions),
     /// Without a selector: every machine.
-    Status(Selection),
+    Status {
+        selection: Selection,
+        watch: bool,
+    },
+    /// `check` for other hosts.
+    Check(Selection),
+    /// `check` without a selector or with this machine's name.
+    CheckHere,
+    /// `generations`: list system generations on this machine.
+    Generations,
+    /// `completions bash|zsh|fish`.
+    Completions(Shell),
     Restart(Selection),
     /// `switch` of this machine.
     Switch(SwitchOptions),
@@ -112,6 +128,8 @@ pub struct DeployOptions {
     /// `--address HOST=ADDR`: the address to use for a host instead of its list.
     pub addresses: BTreeMap<String, String>,
     pub goal: DeployGoal,
+    /// Preview the plan and ask for confirmation before building/activating.
+    pub ask: bool,
 }
 
 impl Default for DeployOptions {
@@ -123,6 +141,7 @@ impl Default for DeployOptions {
             build_on: None,
             addresses: BTreeMap::new(),
             goal: DeployGoal::Switch,
+            ask: false,
         }
     }
 }
@@ -138,6 +157,7 @@ pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
     let mut global = Global::default();
     let (mut flake, mut file, mut attr) = (None, None, None);
     let mut help = false;
+    let mut version = false;
     let mut words: Vec<String> = Vec::new();
     let mut options: Vec<(String, Option<String>)> = Vec::new();
     let mut after_separator: Option<Vec<String>> = None;
@@ -169,12 +189,22 @@ pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
         };
         match flag {
             "-h" | "--help" => help = true,
+            "-V" | "--version" => version = true,
             "--flake" => flake = Some(value()?),
             "--file" => file = Some(value()?),
             "--attr" => attr = Some(value()?),
+            "--color" => {
+                let raw = value()?;
+                global.color = ColorMode::parse(&raw).ok_or_else(|| {
+                    Error::usage(format!(
+                        "`--color` takes `auto`, `always`, or `never`, not `{raw}`"
+                    ))
+                })?;
+            }
             "--json" => global.json = true,
             "--non-interactive" => global.non_interactive = true,
             "-v" | "--verbose" => global.verbose = global.verbose.saturating_add(1),
+            "-w" | "--watch" => options.push(("--watch".to_string(), None)),
             "--all" | "--keep-going" | "--sudo" | "--ask" => {
                 options.push((flag.to_string(), None));
             }
@@ -183,13 +213,21 @@ pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
                 let value = value()?;
                 options.push((flag.to_string(), Some(value)));
             }
-            _ => return Err(Error::usage(format!("unknown option `{arg}`"))),
+            _ => {
+                let mut error = Error::usage(format!("unknown option `{arg}`"));
+                if let Some(close) = ui::suggest(flag, &KNOWN_OPTIONS) {
+                    error = error.with_hint(format!("did you mean `{close}`?"));
+                }
+                return Err(error);
+            }
         }
         if inline.is_some()
             && matches!(
                 flag,
                 "--help"
+                    | "--version"
                     | "--verbose"
+                    | "--watch"
                     | "--json"
                     | "--non-interactive"
                     | "--all"
@@ -202,10 +240,21 @@ pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
         }
     }
     if help {
+        let topic = words
+            .first()
+            .filter(|word| COMMANDS.contains(&word.as_str()))
+            .cloned();
         return Ok(Cli {
             source_given: false,
             global,
-            command: Command::Help,
+            command: Command::Help(topic),
+        });
+    }
+    if version {
+        return Ok(Cli {
+            source_given: false,
+            global,
+            command: Command::Version,
         });
     }
     let source_given = flake.is_some() || file.is_some();
@@ -226,6 +275,58 @@ pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
         ));
     }
     let name = words.remove(0);
+    if name == "help" {
+        if !options.is_empty() || after_separator.is_some() || words.len() > 1 {
+            return Err(Error::usage("`belay help` takes at most one command name"));
+        }
+        if let Some(topic) = words.first()
+            && !COMMANDS.contains(&topic.as_str())
+        {
+            let mut error = Error::usage(format!("unknown command `{topic}`"));
+            if let Some(close) = ui::suggest(topic, &COMMANDS) {
+                error = error.with_hint(format!("did you mean `{close}`?"));
+            }
+            return Err(error);
+        }
+        return Ok(Cli {
+            source_given: false,
+            global,
+            command: Command::Help(words.into_iter().next()),
+        });
+    }
+    if name == "completions" {
+        if !options.is_empty() || after_separator.is_some() {
+            return Err(Error::usage(
+                "`belay completions` takes only bash, zsh, or fish",
+            ));
+        }
+        let [shell_name] = <[String; 1]>::try_from(words)
+            .map_err(|_| Error::usage("`belay completions` needs one shell: bash, zsh, or fish"))?;
+        let shell = Shell::parse(&shell_name).ok_or_else(|| {
+            let mut error = Error::usage(format!(
+                "`belay completions` does not know `{shell_name}` (use bash, zsh, or fish)"
+            ));
+            if let Some(close) = ui::suggest(&shell_name, &["bash", "zsh", "fish"]) {
+                error = error.with_hint(format!("did you mean `{close}`?"));
+            }
+            error
+        })?;
+        return Ok(Cli {
+            source_given: false,
+            global,
+            command: Command::Completions(shell),
+        });
+    }
+    if name == "generations" {
+        if !options.is_empty() || !words.is_empty() || after_separator.is_some() {
+            return Err(Error::usage("`belay generations` takes no arguments"));
+        }
+        return Ok(Cli {
+            source_given: false,
+            global,
+            command: Command::Generations,
+        });
+    }
     if name == "switch" && !words.is_empty() {
         return Err(Error::usage(format!(
             "`belay switch` switches the machine you are on; deploy another host with `belay \
@@ -235,7 +336,7 @@ pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
     }
     let all = options.iter().any(|(flag, _)| flag == "--all");
     // `--json` output is only made for other hosts, so there the name goes the long way.
-    if matches!(name.as_str(), "build" | "rollback")
+    if matches!(name.as_str(), "build" | "rollback" | "check")
         && matches!(words.as_slice(), [only] if Some(only.as_str()) == here)
         && !all
         && !global.json
@@ -244,16 +345,18 @@ pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
     }
     let for_this_machine = match name.as_str() {
         "switch" => true,
-        "build" | "rollback" => words.is_empty() && !all,
+        "build" | "rollback" | "check" => words.is_empty() && !all,
         _ => false,
     };
     let allowed: &[&str] = match name.as_str() {
         "switch" => &["--goal", "--ask", "--host"],
         "build" if for_this_machine => &["--host"],
         "rollback" if for_this_machine => &["--to"],
-        "plan" | "build" => &["--all"],
+        "check" if for_this_machine => &[],
+        "plan" | "build" | "check" => &["--all"],
         "deploy" => &[
             "--all",
+            "--ask",
             "--restart",
             "--parallel",
             "--keep-going",
@@ -261,10 +364,17 @@ pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
             "--address",
             "--goal",
         ],
+        "status" => &["--watch"],
         "confirm" => &["--address"],
         "exec" => &["--sudo"],
-        "status" | "restart" | "rollback" => &[],
-        _ => return Err(Error::usage(format!("unknown command `{name}`"))),
+        "restart" | "rollback" => &[],
+        _ => {
+            let mut error = Error::usage(format!("unknown command `{name}`"));
+            if let Some(close) = ui::suggest(&name, &COMMANDS) {
+                error = error.with_hint(format!("did you mean `belay {close}`?"));
+            }
+            return Err(error);
+        }
     };
     if let Some((flag, _)) = options
         .iter()
@@ -280,7 +390,7 @@ pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
         )));
     }
     if for_this_machine {
-        if global.json {
+        if global.json && name != "check" {
             return Err(Error::usage(format!(
                 "`belay {name}` of this machine takes no `--json`"
             )));
@@ -302,9 +412,22 @@ pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
     let command = match name.as_str() {
         "plan" => Command::Plan(selection),
         "build" => Command::Build(selection),
-        "status" => Command::Status(selection),
+        "check" => Command::Check(selection),
+        "status" => {
+            let watch = has("--watch");
+            if watch && global.json {
+                return Err(Error::usage("`--watch` and `--json` exclude each other"));
+            }
+            Command::Status { selection, watch }
+        }
         "restart" => Command::Restart(selection),
-        "deploy" => Command::Deploy(selection, deploy_options(&options)?),
+        "deploy" => {
+            let deploy = deploy_options(&options)?;
+            if deploy.ask && global.json {
+                return Err(Error::usage("`--ask` and `--json` exclude each other"));
+            }
+            Command::Deploy(selection, deploy)
+        }
         "confirm" => {
             let address = options.into_iter().find_map(|(_, value)| value);
             if let Some(address) = &address {
@@ -361,6 +484,7 @@ fn command_here(
             ask: options.iter().any(|(flag, _)| flag == "--ask"),
         }),
         "build" => Command::BuildHere(build),
+        "check" => Command::CheckHere,
         _ => Command::RollbackHere {
             to: value("--to")
                 .map(|text| {
@@ -397,6 +521,7 @@ fn deploy_options(options: &[(String, Option<String>)]) -> Result<DeployOptions>
         let invalid = || Error::usage(format!("`{flag}` does not take `{value}`"));
         match flag.as_str() {
             "--keep-going" => deploy.keep_going = true,
+            "--ask" => deploy.ask = true,
             "--restart" => {
                 deploy.restart = Some(match value {
                     "ask" => RestartWhen::Ask,

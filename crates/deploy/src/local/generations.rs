@@ -3,7 +3,11 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use belay_protocol::Report;
+use serde_json::json;
+
 use crate::error::{Error, Result};
+use crate::ui::{self, Palette};
 
 const PROFILES: &str = "/nix/var/nix/profiles";
 
@@ -13,12 +17,21 @@ pub struct Generation {
     /// The system it holds.
     pub system: String,
     pub made: SystemTime,
+    pub nixos_version: Option<String>,
+    pub kernel: Option<String>,
+    pub has_engine: bool,
 }
 
 impl Generation {
     pub fn describe(&self) -> String {
+        let age = ui::relative_age(self.made, SystemTime::now());
+        let version = self
+            .nixos_version
+            .as_deref()
+            .map(|v| format!(" · NixOS {v}"))
+            .unwrap_or_default();
         format!(
-            "generation {} from {}: {}",
+            "generation {} from {} ({age}){version}: {}",
             self.number,
             local_time(self.made),
             self.system
@@ -52,6 +65,12 @@ pub fn read() -> Result<(Vec<Generation>, Option<u64>)> {
         let Some(system) = version.parent() else {
             continue;
         };
+        let nixos_version = std::fs::read_to_string(&version)
+            .ok()
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty());
+        let kernel = read_kernel_version(system);
+        let has_engine = system.join("bin/belay-host").exists();
         all.push(Generation {
             number,
             system: system.to_string_lossy().into_owned(),
@@ -59,6 +78,9 @@ pub fn read() -> Result<(Vec<Generation>, Option<u64>)> {
                 .metadata()
                 .and_then(|link| link.modified())
                 .map_err(failed)?,
+            nixos_version,
+            kernel,
+            has_engine,
         });
     }
     all.sort_by_key(|generation| generation.number);
@@ -66,6 +88,144 @@ pub fn read() -> Result<(Vec<Generation>, Option<u64>)> {
         .ok()
         .and_then(|link| number(link.file_name()?.to_str()?));
     Ok((all, current))
+}
+
+fn read_kernel_version(system: &Path) -> Option<String> {
+    let modules = system.join("kernel-modules/lib/modules");
+    std::fs::read_dir(modules)
+        .ok()?
+        .flatten()
+        .find_map(|entry| entry.file_name().into_string().ok())
+}
+
+/// What is running, booted, and booting next on this machine, for `belay generations`.
+pub struct HostContext {
+    pub running: Option<String>,
+    pub booted: Option<String>,
+    pub next_boot: Option<String>,
+}
+
+impl HostContext {
+    pub fn from_report(report: Option<&Report>) -> HostContext {
+        let canonical = |path: &str| {
+            std::fs::canonicalize(path)
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        };
+        let running = report
+            .map(|r| r.running.clone())
+            .or_else(|| canonical("/run/current-system"));
+        let booted = report
+            .map(|r| r.booted.clone())
+            .or_else(|| canonical("/run/booted-system"));
+        let next_boot = report.and_then(|r| {
+            r.boot
+                .as_ref()
+                .filter(|b| b.armed)
+                .and_then(|b| b.staged.clone())
+                .or_else(|| r.boot_default.clone())
+        });
+        HostContext {
+            running,
+            booted,
+            next_boot,
+        }
+    }
+}
+
+/// Renders the local generations table, newest first.
+pub fn render_table(
+    all: &[Generation],
+    current: Option<u64>,
+    context: &HostContext,
+    now: SystemTime,
+    palette: Palette,
+) -> String {
+    if all.is_empty() {
+        return "no system generations found\n".to_string();
+    }
+    let rows: Vec<Vec<String>> = all
+        .iter()
+        .rev()
+        .map(|entry| {
+            let is_profile = Some(entry.number) == current;
+            let is_running = context.running.as_deref() == Some(entry.system.as_str());
+            let is_booted = context.booted.as_deref() == Some(entry.system.as_str());
+            let is_next = context.next_boot.as_deref() == Some(entry.system.as_str());
+            let mut tags = Vec::new();
+            if is_running {
+                tags.push(palette.ok("running"));
+            }
+            if is_booted {
+                tags.push(palette.info("booted"));
+            }
+            if is_profile && !is_running {
+                tags.push(palette.warn("profile"));
+            }
+            if is_next && !is_running {
+                tags.push(palette.warn("next boot"));
+            }
+            if !entry.has_engine {
+                tags.push(palette.dim("no belay"));
+            }
+            let num = if is_running || is_profile {
+                palette.bold(&entry.number.to_string())
+            } else {
+                entry.number.to_string()
+            };
+            let date = format!(
+                "{} ({})",
+                local_time(entry.made),
+                ui::relative_age(entry.made, now)
+            );
+            vec![
+                num,
+                date,
+                entry.nixos_version.clone().unwrap_or_else(|| "-".into()),
+                entry.kernel.clone().unwrap_or_else(|| "-".into()),
+                palette.dim(short_hash(&entry.system)),
+                tags.join(", "),
+            ]
+        })
+        .collect();
+    ui::table(
+        palette,
+        &["gen", "built", "nixos", "kernel", "system", "state"],
+        &rows,
+    )
+}
+
+pub fn render_json(all: &[Generation], current: Option<u64>, context: &HostContext) -> String {
+    let items: Vec<serde_json::Value> = all
+        .iter()
+        .rev()
+        .map(|entry| {
+            let created = entry
+                .made
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            json!({
+                "number": entry.number,
+                "system": entry.system,
+                "created_unix": created,
+                "nixos_version": entry.nixos_version,
+                "kernel": entry.kernel,
+                "has_engine": entry.has_engine,
+                "profile": Some(entry.number) == current,
+                "running": context.running.as_deref() == Some(entry.system.as_str()),
+                "booted": context.booted.as_deref() == Some(entry.system.as_str()),
+                "next_boot": context.next_boot.as_deref() == Some(entry.system.as_str()),
+            })
+        })
+        .collect();
+    json!({"type": "generations", "generations": items}).to_string()
+}
+
+fn short_hash(system: &str) -> &str {
+    system
+        .strip_prefix("/nix/store/")
+        .and_then(|rest| rest.get(..8))
+        .unwrap_or(system)
 }
 
 /// Where a rollback goes: the generation `to`; else, when the running system is in no generation
@@ -87,6 +247,7 @@ pub fn choose<'a>(
                     "there is no generation {to}; there are: {}",
                     numbers.join(", ")
                 ))
+                .with_hint("list generations with `belay generations`")
             });
     }
     let profile = all
@@ -144,6 +305,8 @@ fn local_time(time: SystemTime) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use belay_protocol::exit;
 
     use super::*;
@@ -155,6 +318,9 @@ mod tests {
                 number: *number,
                 system: system.to_string(),
                 made: UNIX_EPOCH,
+                nixos_version: Some("26.11".into()),
+                kernel: Some("6.12.1".into()),
+                has_engine: true,
             })
             .collect()
     }
@@ -203,6 +369,7 @@ mod tests {
         let error = choose(&all, Some(3), "c", Some(9)).unwrap_err();
         assert_eq!(error.exit, exit::USAGE);
         assert!(error.to_string().contains("1, 2, 3"), "{error}");
+        assert!(error.hint.as_deref().unwrap().contains("belay generations"));
     }
 
     #[test]
@@ -218,5 +385,37 @@ mod tests {
         assert_eq!(number("system-12-link"), Some(12));
         assert_eq!(number("system"), None);
         assert_eq!(number("system-profiles"), None);
+    }
+
+    #[test]
+    fn renders_generations_table_newest_first_with_markers() {
+        let all = generations(&[
+            (1, "/nix/store/11111111aaaaaaaaaaaaaaaa-nixos"),
+            (2, "/nix/store/22222222bbbbbbbbbbbbbbbb-nixos"),
+        ]);
+        let ctx = HostContext {
+            running: Some("/nix/store/22222222bbbbbbbbbbbbbbbb-nixos".into()),
+            booted: Some("/nix/store/11111111aaaaaaaaaaaaaaaa-nixos".into()),
+            next_boot: Some("/nix/store/22222222bbbbbbbbbbbbbbbb-nixos".into()),
+        };
+        let now = UNIX_EPOCH + Duration::from_secs(3600);
+        let plain = render_table(&all, Some(2), &ctx, now, Palette::plain());
+        let lines: Vec<&str> = plain.lines().collect();
+        assert!(lines[0].starts_with("gen"), "{plain}");
+        assert!(
+            lines[1].starts_with("2") && lines[1].contains("running"),
+            "{plain}"
+        );
+        assert!(
+            lines[2].starts_with("1") && lines[2].contains("booted"),
+            "{plain}"
+        );
+        assert!(!plain.contains('\x1b'));
+
+        let json: serde_json::Value =
+            serde_json::from_str(&render_json(&all, Some(2), &ctx)).unwrap();
+        assert_eq!(json["type"], "generations");
+        assert_eq!(json["generations"][0]["number"], 2);
+        assert_eq!(json["generations"][0]["running"], true);
     }
 }

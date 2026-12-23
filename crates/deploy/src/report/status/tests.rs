@@ -36,7 +36,7 @@ fn trial(phase: &str, rest: serde_json::Value) -> serde_json::Value {
 
 /// The notes column of a machine with this report.
 fn noted(rest: serde_json::Value) -> String {
-    row(&machine("gw", report(rest))).remove(4)
+    row(&machine("gw", report(rest)), Palette::plain()).remove(4)
 }
 
 #[test]
@@ -70,10 +70,10 @@ web-2        -         -          -        unreachable
 fn the_next_boot_is_the_staged_system_only_while_its_entry_is_armed() {
     let staged = |armed: bool| {
         let boot = json!({"protection": "oneshot", "armed": armed, "staged": RUNNING});
-        row(&machine(
-            "gw",
-            report(json!({"boot_default": OTHER, "boot": boot})),
-        ))
+        row(
+            &machine("gw", report(json!({"boot_default": OTHER, "boot": boot}))),
+            Palette::plain(),
+        )
         .remove(2)
     };
     assert_eq!(staged(true), "same");
@@ -187,4 +187,34 @@ fn a_json_line_has_the_report_or_why_there_is_none() {
     assert_eq!(read["report"]["running"], RUNNING);
     assert_eq!(line(Found::NoEngine)["report"], serde_json::Value::Null);
     assert_eq!(line(Found::Unreachable("why".into()))["error"], "why");
+}
+
+#[test]
+fn styled_status_keeps_here_contiguous_and_adds_fleet_summary() {
+    let owes = json!({
+        "boot_default": OTHER,
+        "restart": {"needed": true, "reasons": [{"kind": "kernel"}]},
+    });
+    let styled = render_styled(
+        &[
+            machine("desk", report(json!({}))),
+            machine("gw", report(owes)),
+        ],
+        false,
+        Palette::styled(),
+    );
+    assert!(styled.contains("desk (here)"), "{styled}");
+    assert!(styled.contains("1 healthy"), "{styled}");
+    assert!(styled.contains("1 restart needed"), "{styled}");
+    assert!(styled.contains('\x1b'));
+
+    let verbose = render_styled(
+        &[machine(
+            "gw",
+            report(json!({"restart": {"needed": true, "reasons": [{"kind": "kernel"}]}})),
+        )],
+        true,
+        Palette::styled(),
+    );
+    assert!(verbose.contains("belay restart gw"), "{verbose}");
 }

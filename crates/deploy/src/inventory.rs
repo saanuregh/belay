@@ -395,17 +395,44 @@ pub fn select(inventory: &Inventory, selection: &Selection) -> Result<Vec<Host>>
                 "`{name}` is never deployed (`belay.deploy.enable = false`): run `belay switch` on it"
             )));
         }
-        let (text, hint) = match selector {
-            Selector::Name(name) if inventory.disabled.contains(name) => {
-                (name.clone(), " (it does not set `belay.enable = true`)")
+        let (text, hint, suggestion) = match selector {
+            Selector::Name(name) if inventory.disabled.contains(name) => (
+                name.clone(),
+                " (it does not set `belay.enable = true`)",
+                None,
+            ),
+            Selector::Name(name) => {
+                let candidates: Vec<&str> = inventory
+                    .hosts
+                    .iter()
+                    .map(|host| host.name.as_str())
+                    .collect();
+                let suggest = crate::ui::suggest(name, &candidates)
+                    .map(|close| format!("did you mean `{close}`?"));
+                (name.clone(), "", suggest)
             }
-            Selector::Name(name) | Selector::Glob(name) => (name.clone(), ""),
-            Selector::Tag(tag) => (format!("@{tag}"), ""),
+            Selector::Glob(name) => (name.clone(), "", None),
+            Selector::Tag(tag) => {
+                let mut tags: Vec<&str> = inventory
+                    .hosts
+                    .iter()
+                    .flat_map(|host| host.deploy.tags.iter().map(String::as_str))
+                    .collect();
+                tags.sort_unstable();
+                tags.dedup();
+                let suggest =
+                    crate::ui::suggest(tag, &tags).map(|close| format!("did you mean `@{close}`?"));
+                (format!("@{tag}"), "", suggest)
+            }
         };
-        return Err(Error::usage(format!(
+        let mut error = Error::usage(format!(
             "`{text}` matches no host with `belay.enable`{hint}; hosts: {}",
             eligible()
-        )));
+        ));
+        if let Some(suggest) = suggestion {
+            error = error.with_hint(suggest);
+        }
+        return Err(error);
     }
     Ok(inventory
         .hosts
