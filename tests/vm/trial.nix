@@ -179,5 +179,7 @@ vm.mkTest {
   script = [
     ./switch-common.py
     ./trial.py
+    ./trial-checks.py
+    ./trial-interrupted.py
   ];
 }

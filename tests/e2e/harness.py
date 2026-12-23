@@ -366,3 +366,50 @@ def index_of(run, predicate):
         if predicate(call):
             return index
     raise AssertionError("no such call")
+
+
+ALL = ["canary", "web-1", "web-2", "gw"]
+# The privileged commands' sudo, which reads the password from stdin.
+STDIN_SUDO = ["sudo", "-k", "--prompt=", "--stdin"]
+
+
+def hook(name, *specs):
+    return ["hook", name, *specs]
+
+
+def settings(password=True, **hooks):
+    """Settings with these hooks, each given as its command."""
+    chosen = {
+        "hooks": {
+            point: {name: {"command": command} for name, command in named.items()}
+            for point, named in hooks.items()
+        }
+    }
+    if password:
+        chosen["sudo"] = {"passwordCommand": ["pw"]}
+    return chosen
+
+
+def hook_calls(run, point=None):
+    return [
+        call
+        for call in run.calls
+        if call["program"] == "hook" and point in (None, call["point"])
+    ]
+
+
+def is_engine(verb, address=None):
+    def matches(call):
+        if call["program"] != "ssh":
+            return False
+        command = call["command"]
+        if command[:1] == ["sudo"]:
+            command = command[7:]
+        return (
+            bool(command)
+            and command[0].endswith("/bin/belay-host")
+            and command[1] == verb
+            and address in (None, call["address"])
+        )
+
+    return matches
