@@ -12,10 +12,13 @@ mod systemd;
 mod trial;
 mod worker;
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use belay_host::Error;
-use belay_protocol::{ConfirmMode, Goal, Report, exit};
+use belay_protocol::{
+    BootCheckState, CheckStatus, ConfirmMode, Goal, PROTOCOL, Reason, Report, ResultKind, exit,
+};
 use serde::Serialize;
 
 use crate::trial::StartOptions;
@@ -26,7 +29,8 @@ const USAGE: &str = "usage:
   belay-host confirm --id ID [--json]
   belay-host rollback [--json]
   belay-host check [--json]
-  belay-host restart [--json]";
+  belay-host restart [--json]
+  belay-host --help | --version";
 
 /// Why a command ends without its report.
 pub enum Failure {
@@ -53,6 +57,17 @@ fn main() {
     }
     if let Some(("local", rest)) = args.split_first().map(|(c, r)| (c.as_str(), r)) {
         std::process::exit(local::run(rest));
+    }
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        println!("{USAGE}");
+        std::process::exit(exit::OK);
+    }
+    if matches!(args.first().map(String::as_str), Some("-V" | "--version")) {
+        println!(
+            "belay-host {} (protocol {PROTOCOL})",
+            env!("CARGO_PKG_VERSION")
+        );
+        std::process::exit(exit::OK);
     }
     let json = args.iter().any(|arg| arg == "--json");
     let restart = args.first().map(String::as_str) == Some("restart");
@@ -257,45 +272,193 @@ fn print_report(report: &Report, json: bool, lines: &[String]) {
         }
         return;
     }
-    println!("{}", name(&report.result));
+    print!("{}", render_report(report, lines, stdout_styled()));
+}
+
+fn stdout_styled() -> bool {
+    let force = std::env::var_os("CLICOLOR_FORCE").is_some_and(|v| !v.is_empty() && v != "0");
+    if force {
+        return true;
+    }
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let dumb = std::env::var_os("TERM").is_some_and(|v| v == "dumb");
+    !no_color && !dumb && std::io::stdout().is_terminal()
+}
+
+fn paint(styled: bool, code: &str, text: &str) -> String {
+    if styled && !text.is_empty() {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+fn render_report(report: &Report, lines: &[String], styled: bool) -> String {
+    let mut out = String::new();
+    let result_name = name(&report.result);
+    let result_styled = match report.result {
+        ResultKind::Ok | ResultKind::Unchanged => paint(styled, "1;32", &result_name),
+        ResultKind::Started | ResultKind::Unconfirmed => paint(styled, "1;36", &result_name),
+        ResultKind::Refused | ResultKind::Busy | ResultKind::NeedsReboot => {
+            paint(styled, "1;33", &result_name)
+        }
+        ResultKind::Unknown => paint(styled, "1;31", &result_name),
+    };
+    out.push_str(&format!("{result_styled}\n"));
+
+    let label = |k: &str| paint(styled, "2", &format!("{k:<16}"));
+    if !report.running.is_empty() {
+        out.push_str(&format!("  {} {}\n", label("running"), report.running));
+    }
+    if !report.booted.is_empty() && report.booted != report.running {
+        out.push_str(&format!("  {} {}\n", label("booted"), report.booted));
+    }
+    let next_boot = report
+        .boot
+        .as_ref()
+        .filter(|b| b.armed)
+        .and_then(|b| b.staged.as_deref())
+        .or(report.boot_default.as_deref());
+    if let Some(next) = next_boot {
+        out.push_str(&format!("  {} {next}\n", label("next boot")));
+    }
+
+    if let Some(boot) = &report.boot {
+        let mut prot = name(&boot.protection);
+        if let Some(from) = &boot.resolved_from {
+            prot.push_str(&format!(" (from {})", name(from)));
+        }
+        out.push_str(&format!("  {} {prot}\n", label("boot protection")));
+        if let Some(staged) = &boot.staged {
+            let state = if boot.armed {
+                "armed for next boot"
+            } else {
+                "not armed"
+            };
+            out.push_str(&format!("  {} {staged} ({state})\n", label("staged")));
+        }
+        for proof in &boot.proof {
+            out.push_str(&format!("  {} {proof}\n", label("boot proof")));
+        }
+        for warning in &boot.warnings {
+            out.push_str(&format!(
+                "  {} {}\n",
+                label("boot warning"),
+                paint(styled, "33", warning)
+            ));
+        }
+    }
+
+    if let Some(boot_check) = &report.boot_check {
+        let state_text = name(&boot_check.state);
+        let state_styled = match boot_check.state {
+            BootCheckState::Passed => paint(styled, "32", &state_text),
+            BootCheckState::Failed => paint(styled, "31", &state_text),
+            BootCheckState::Pending => paint(styled, "33", &state_text),
+            _ => state_text,
+        };
+        out.push_str(&format!("  {} {state_styled}\n", label("boot check")));
+        for check in &boot_check.checks {
+            push_check(&mut out, check, styled);
+        }
+    }
+
     if let Some(trial) = &report.trial {
-        println!(
-            "trial {}: {}, {} -> {}",
-            trial.id,
+        out.push_str(&format!(
+            "trial {}: {}, {} -> {}\n",
+            paint(styled, "1", &trial.id),
             name(&trial.phase),
             trial.old,
             trial.new
-        );
+        ));
         if let Some(seconds) = trial.seconds_left {
-            println!("  rollback timer fires in {seconds} s");
+            out.push_str(&format!("  rollback timer fires in {seconds} s\n"));
+        }
+        if let Some(stable) = trial.stable_for {
+            out.push_str(&format!("  stable for {stable} s\n"));
         }
         for check in &trial.checks {
-            let message = check
-                .message
-                .as_deref()
-                .map(|m| format!(": {m}"))
-                .unwrap_or_default();
-            println!("  check {}: {}{message}", check.name, name(&check.state));
+            push_check(&mut out, check, styled);
         }
         if let Some(rollback) = &trial.rollback {
-            println!(
-                "  rollback clean: {}, exit {:?}",
+            out.push_str(&format!(
+                "  rollback clean: {}, exit {:?}\n",
                 rollback.clean, rollback.exit
-            );
+            ));
         }
         if let Some(message) = &trial.message {
-            println!("  {message}");
+            out.push_str(&format!("  {message}\n"));
         }
     }
+
+    if let Some(checks) = &report.checks {
+        for check in checks {
+            push_check(&mut out, check, styled);
+        }
+    }
+
     if let Some(refusal) = &report.refusal {
-        println!("refused ({}): {}", name(&refusal.reason), refusal.output);
+        out.push_str(&format!(
+            "{}: {}\n",
+            paint(
+                styled,
+                "33",
+                &format!("refused ({})", name(&refusal.reason))
+            ),
+            refusal.output
+        ));
     }
+
     if let Some(restart) = report.restart.as_ref().filter(|restart| restart.needed) {
-        let reasons: Vec<String> = restart.reasons.iter().map(name).collect();
-        println!("restart needed: {}", reasons.join(", "));
+        let reasons: Vec<String> = restart.reasons.iter().map(reason_name).collect();
+        out.push_str(&format!(
+            "{}: {}\n",
+            paint(styled, "1;33", "restart needed"),
+            reasons.join(", ")
+        ));
     }
+
+    if !report.failed_units.is_empty() {
+        out.push_str(&format!(
+            "{}: {}\n",
+            paint(styled, "1;31", "failed units"),
+            report.failed_units.join(", ")
+        ));
+    }
+
     for line in lines {
-        println!("{line}");
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn push_check(out: &mut String, check: &belay_protocol::CheckReport, styled: bool) {
+    let state_text = name(&check.state);
+    let state = match check.state {
+        CheckStatus::Passed => paint(styled, "32", &state_text),
+        CheckStatus::Pending => paint(styled, "33", &state_text),
+        CheckStatus::Failed => paint(styled, "31", &state_text),
+        CheckStatus::Unknown => state_text,
+    };
+    let message = check
+        .message
+        .as_deref()
+        .map(|m| format!(": {m}"))
+        .unwrap_or_default();
+    out.push_str(&format!("  check {}: {state}{message}\n", check.name));
+}
+
+fn reason_name(reason: &Reason) -> String {
+    match reason {
+        Reason::Inhibitor { name } => format!("inhibitor {name}"),
+        Reason::Trigger { name } => format!("trigger {name}"),
+        Reason::Unit { name } => format!("unit {name}"),
+        Reason::Unknown => "unknown".to_string(),
+        other => serde_json::to_value(other)
+            .ok()
+            .and_then(|value| value.get("kind")?.as_str().map(str::to_string))
+            .unwrap_or_else(|| name(other)),
     }
 }
 
@@ -305,5 +468,65 @@ fn name<T: Serialize>(value: &T) -> String {
         Ok(serde_json::Value::String(text)) => text,
         Ok(other) => other.to_string(),
         Err(_) => "?".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use belay_protocol::{BootCheckReport, BootReport, CheckReport, Protection, RestartReport};
+
+    #[test]
+    fn renders_rich_host_report_plain_and_styled() {
+        let report = Report {
+            protocol: PROTOCOL,
+            engine: "0.1.0".into(),
+            result: ResultKind::Ok,
+            boot_id: "b1".into(),
+            running: "/nix/store/new".into(),
+            booted: "/nix/store/old".into(),
+            boot_default: Some("/nix/store/old".into()),
+            trial: None,
+            boot: Some(BootReport {
+                protection: Protection::Oneshot,
+                resolved_from: Some(Protection::Auto),
+                staged: Some("/nix/store/new".into()),
+                armed: true,
+                proof: vec!["BootNext=0002".into()],
+                warnings: vec!["efi var slow".into()],
+            }),
+            boot_check: Some(BootCheckReport {
+                state: BootCheckState::Passed,
+                checks: vec![],
+            }),
+            checks: Some(vec![CheckReport {
+                name: "web".into(),
+                unit: "nginx.service".into(),
+                state: CheckStatus::Passed,
+                message: None,
+            }]),
+            failed_units: vec!["backup.service".into()],
+            restart: Some(RestartReport {
+                needed: true,
+                reasons: vec![Reason::Kernel],
+            }),
+            refusal: None,
+        };
+        let plain = render_report(&report, &[], false);
+        assert!(plain.contains("running"));
+        assert!(plain.contains("booted"));
+        assert!(plain.contains("next boot"));
+        assert!(plain.contains("oneshot (from auto)"));
+        assert!(plain.contains("armed for next boot"));
+        assert!(plain.contains("BootNext=0002"));
+        assert!(plain.contains("efi var slow"));
+        assert!(plain.contains("check web: passed"));
+        assert!(plain.contains("failed units: backup.service"));
+        assert!(plain.contains("restart needed: kernel"));
+        assert!(!plain.contains('\x1b'));
+
+        let styled = render_report(&report, &[], true);
+        assert!(styled.contains('\x1b'));
+        assert!(styled.contains("backup.service"));
     }
 }
