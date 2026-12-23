@@ -7,6 +7,7 @@ use crate::drive::not_passing;
 use crate::engine::restart_owed;
 use crate::error::{Error, Result};
 use crate::restart::why;
+use crate::ui::Palette;
 
 /// What was tried, and how to do the same without belay.
 pub struct Attempt<'a> {
@@ -19,17 +20,22 @@ pub struct Attempt<'a> {
 }
 
 /// Says how the attempt ended, and returns the exit code.
-pub fn tell(code: i32, report: Option<&Report>, attempt: &Attempt) -> Result<i32> {
+pub fn tell(
+    code: i32,
+    report: Option<&Report>,
+    attempt: &Attempt,
+    palette: Palette,
+) -> Result<i32> {
     let Some(report) = report else {
         return Err(without_report(code));
     };
     let (lines, code) = verdict(code, report, attempt);
-    print(&lines);
+    print(&lines, code, palette);
     Ok(code)
 }
 
 /// Says how undoing the switch that ran ended. The old system back is what was asked for: 0.
-pub fn tell_undone(code: i32, report: Option<&Report>) -> Result<i32> {
+pub fn tell_undone(code: i32, report: Option<&Report>, palette: Palette) -> Result<i32> {
     let Some(report) = report else {
         return Err(without_report(code));
     };
@@ -38,19 +44,46 @@ pub fn tell_undone(code: i32, report: Option<&Report>) -> Result<i32> {
     };
     let clean = trial.rollback.as_ref().is_some_and(|back| back.clean);
     if trial.phase == Phase::RolledBack {
-        print(&[undone(trial)]);
-        return Ok(if clean { exit::OK } else { code });
+        let out_code = if clean { exit::OK } else { code };
+        print(&[undone(trial)], out_code, palette);
+        return Ok(out_code);
     }
-    print(&[format!(
-        "too late to undo it: {} runs; `belay rollback` again goes back",
-        trial.new
-    )]);
+    print(
+        &[format!(
+            "too late to undo it: {} runs; `belay rollback` again goes back",
+            trial.new
+        )],
+        code,
+        palette,
+    );
     Ok(code)
 }
 
-fn print(lines: &[String]) {
-    for line in lines {
-        println!("belay: {line}");
+fn print(lines: &[String], code: i32, palette: Palette) {
+    for (index, line) in lines.iter().enumerate() {
+        if palette.styled {
+            let prefix = if index == 0 {
+                match code {
+                    exit::OK => palette.check_mark(),
+                    exit::REFUSED | exit::NEEDS_REBOOT | exit::PENDING => palette.warn_mark(),
+                    _ => palette.cross_mark(),
+                }
+            } else {
+                palette.dim("·")
+            };
+            let body = if index == 0 && code == exit::OK {
+                palette.ok(line)
+            } else if index == 0 && matches!(code, exit::FAILED | exit::NEEDS_HUMAN) {
+                palette.err(line)
+            } else if line.starts_with("restart needed:") {
+                palette.warn(line)
+            } else {
+                line.clone()
+            };
+            println!("{prefix} {body}");
+        } else {
+            println!("belay: {line}");
+        }
     }
 }
 
@@ -304,8 +337,14 @@ mod tests {
                 &format!(r#","rollback":{{"clean":{clean}}}"#),
             )
         };
-        assert_eq!(tell_undone(1, Some(&back(true))).unwrap(), 0);
-        assert_eq!(tell_undone(4, Some(&back(false))).unwrap(), 4);
-        assert_eq!(tell_undone(3, None).unwrap_err().exit, 3);
+        assert_eq!(
+            tell_undone(1, Some(&back(true)), Palette::plain()).unwrap(),
+            0
+        );
+        assert_eq!(
+            tell_undone(4, Some(&back(false)), Palette::plain()).unwrap(),
+            4
+        );
+        assert_eq!(tell_undone(3, None, Palette::plain()).unwrap_err().exit, 3);
     }
 }

@@ -242,3 +242,23 @@ fn build_table_and_json_name_each_system_or_failure() {
     assert_eq!(line["hosts"][1]["error"], "building failed");
     assert!(line["hosts"][1].get("toplevel").is_none());
 }
+
+#[test]
+fn styled_plan_outcome_and_summary_include_ansi_and_footer() {
+    let styled_plan = render_plan_styled(&rows(), Palette::styled());
+    assert!(styled_plan.contains('\x1b'));
+    assert!(
+        styled_plan.contains("hosts across 2 waves"),
+        "{styled_plan}"
+    );
+    assert!(styled_plan.contains("1 unchanged"), "{styled_plan}");
+    assert!(styled_plan.contains("1 unknown"), "{styled_plan}");
+
+    let styled_outcome = render_outcome_styled(&outcome("gw", Outcome::Done), Palette::styled());
+    assert!(styled_outcome.contains("✓"));
+    assert!(styled_outcome.contains("gw"));
+
+    let styled_summary = render_summary_styled(&[outcome("gw", Outcome::Done)], Palette::styled());
+    assert!(styled_summary.contains("───"));
+    assert!(styled_summary.contains("kept"));
+}

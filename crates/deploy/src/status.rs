@@ -1,6 +1,9 @@
 //! `belay status`: this machine, read without SSH, and the hosts belay deploys. Needs no sudo and no
 //! settings.
 
+use std::io::{IsTerminal, Write};
+use std::time::Duration;
+
 use belay_protocol::exit;
 
 use crate::cli::Global;
@@ -8,11 +11,14 @@ use crate::error::{Error, Result};
 use crate::inventory::{self, Host, Inventory, Selection, Selector, Source};
 use crate::report::status::{self, Found, Status};
 use crate::ssh::Connection;
+use crate::ui::Palette;
 use crate::{interrupt, local, parallel, reach};
 
 /// How many hosts are read at once. By default sshd starts to drop logins when more than ten are
 /// under way, which matters for a bastion in front of the hosts.
 const READERS: usize = 8;
+/// Refresh interval for `belay status --watch`.
+const WATCH_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Shows every machine, or the selected ones. `here` is this machine's name when it is on belay.
 /// Without a `source` only this machine is known. Exit 1 when a machine could not be read.
@@ -21,8 +27,9 @@ pub fn show(
     source: Option<&Source>,
     selection: &Selection,
     here: Option<&str>,
+    watch: bool,
 ) -> Result<i32> {
-    let mut code = exit::OK;
+    let mut eval_failed = false;
     let (shows_here, hosts) = match source.filter(|_| !only_here(selection, here)) {
         None => (true, Vec::new()),
         Some(source) => match inventory::evaluate(source, selection.names_only().as_deref()) {
@@ -30,40 +37,62 @@ pub fn show(
             Err(error) if asks_for(selection, here) => {
                 interrupt::check()?;
                 eprintln!("belay: showing only this machine: {error}");
-                code = exit::FAILED;
+                eval_failed = true;
                 (true, Vec::new())
             }
             Err(error) => return Err(error),
         },
     };
-    let mut machines: Vec<Status> = here
-        .filter(|_| shows_here)
-        .map(read_here)
-        .into_iter()
-        .collect();
-    let connection = if hosts.len() > 1 {
-        Connection::Unattended
-    } else {
-        Connection::Fresh
-    };
-    machines.extend(parallel::map(hosts, READERS, |host| {
-        read(&host, connection)
-    }));
-    interrupt::check()?;
-    if machines
-        .iter()
-        .any(|machine| matches!(machine.found, Found::Unreachable(_) | Found::Unreadable(_)))
-    {
-        code = exit::FAILED;
-    }
-    if global.json {
-        for machine in &machines {
-            println!("{}", status::json(machine));
+    let palette = Palette::stdout(global.color);
+    let is_tty = std::io::stdout().is_terminal();
+    loop {
+        let mut code = if eval_failed { exit::FAILED } else { exit::OK };
+        let mut machines: Vec<Status> = here
+            .filter(|_| shows_here)
+            .map(read_here)
+            .into_iter()
+            .collect();
+        let connection = if hosts.len() > 1 {
+            Connection::Unattended
+        } else {
+            Connection::Fresh
+        };
+        machines.extend(parallel::map(hosts.clone(), READERS, |host| {
+            read(&host, connection)
+        }));
+        interrupt::check()?;
+        if machines
+            .iter()
+            .any(|machine| matches!(machine.found, Found::Unreachable(_) | Found::Unreadable(_)))
+        {
+            code = exit::FAILED;
         }
-    } else {
-        print!("{}", status::render(&machines, global.verbose > 0));
+        if global.json {
+            for machine in &machines {
+                println!("{}", status::json(machine));
+            }
+        } else {
+            if watch && is_tty {
+                let mut stdout = std::io::stdout().lock();
+                let _ = write!(
+                    stdout,
+                    "\x1b[2J\x1b[H{}\n\n",
+                    palette.dim("belay status --watch (every 3s · Ctrl-C to stop)")
+                );
+            }
+            print!(
+                "{}",
+                status::render_styled(&machines, global.verbose > 0, palette)
+            );
+            let _ = std::io::stdout().flush();
+        }
+        if !watch {
+            return Ok(code);
+        }
+        if !interrupt::sleep(WATCH_INTERVAL) {
+            return Ok(exit::INTERRUPTED);
+        }
     }
-    Ok(code)
 }
 
 /// Whether `selection` names this machine and nothing else, so that no flake is needed.

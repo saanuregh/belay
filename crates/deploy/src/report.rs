@@ -12,6 +12,7 @@ use serde_json::json;
 use crate::build::Toplevel;
 use crate::inventory::{BuildOn, RestartWhen};
 use crate::reach::Reached;
+use crate::ui::{self, Palette};
 
 /// One row of `belay plan`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -140,26 +141,57 @@ fn change(engine: Option<&Report>, system: &str) -> Change {
     if unchanged { Change::None } else { Change::Yes }
 }
 
+#[cfg(test)]
 pub fn render_plan(rows: &[PlanRow]) -> String {
+    render_plan_styled(rows, Palette::plain())
+}
+
+pub fn render_plan_styled(rows: &[PlanRow], palette: Palette) -> String {
     let body = rows
         .iter()
         .map(|row| {
             let build = match &row.build_reason {
-                Some(reason) => format!("{} ({reason})", word(&row.build)),
+                Some(reason) => {
+                    if palette.styled {
+                        format!(
+                            "{} {}",
+                            word(&row.build),
+                            palette.dim(&format!("({reason})"))
+                        )
+                    } else {
+                        format!("{} ({reason})", word(&row.build))
+                    }
+                }
                 None => word(&row.build),
             };
+            let change = match row.change {
+                Some(Change::Yes) => palette.warn_bold("yes"),
+                Some(Change::None) => palette.dim("none"),
+                None => palette.warn("unknown"),
+            };
+            let protection = match row.protection {
+                Some(
+                    Protection::Counting
+                    | Protection::Oneshot
+                    | Protection::GrubReboot
+                    | Protection::Kexec,
+                ) => palette.ok(&word_or_unknown(row.protection.as_ref())),
+                Some(Protection::None) => palette.warn("none"),
+                _ => palette.dim(&word_or_unknown(row.protection.as_ref())),
+            };
             vec![
-                row.wave.to_string(),
-                row.host.clone(),
-                word_or_unknown(row.change.as_ref()),
+                palette.info(&row.wave.to_string()),
+                palette.bold(&row.host),
+                change,
                 row.address.clone(),
                 build,
                 word(&row.restart),
-                word_or_unknown(row.protection.as_ref()),
+                protection,
             ]
         })
         .collect::<Vec<_>>();
-    table(
+    let mut out = ui::table(
+        palette,
         &[
             "wave",
             "host",
@@ -170,6 +202,44 @@ pub fn render_plan(rows: &[PlanRow]) -> String {
             "boot protection",
         ],
         &body,
+    );
+    if palette.styled && !rows.is_empty() {
+        out.push_str(&plan_footer(rows, palette));
+    }
+    out
+}
+
+fn plan_footer(rows: &[PlanRow], palette: Palette) -> String {
+    let mut waves: Vec<i64> = rows.iter().map(|row| row.wave).collect();
+    waves.dedup();
+    let updating = rows
+        .iter()
+        .filter(|r| r.change == Some(Change::Yes))
+        .count();
+    let unchanged = rows
+        .iter()
+        .filter(|r| r.change == Some(Change::None))
+        .count();
+    let unknown = rows.iter().filter(|r| r.change.is_none()).count();
+    let mut parts = Vec::new();
+    if updating > 0 {
+        parts.push(palette.warn(&format!("{updating} to update")));
+    }
+    if unchanged > 0 {
+        parts.push(palette.dim(&format!("{unchanged} unchanged")));
+    }
+    if unknown > 0 {
+        parts.push(palette.warn(&format!("{unknown} unknown")));
+    }
+    let host_word = if rows.len() == 1 { "host" } else { "hosts" };
+    let wave_word = if waves.len() == 1 { "wave" } else { "waves" };
+    format!(
+        "\n{} {} across {} {}: {}\n",
+        palette.bold(&rows.len().to_string()),
+        host_word,
+        waves.len(),
+        wave_word,
+        parts.join(&palette.dim(", "))
     )
 }
 
@@ -178,18 +248,35 @@ pub fn plan_json(rows: &[PlanRow]) -> String {
     json!({"type": "plan", "hosts": rows}).to_string()
 }
 
+#[cfg(test)]
 pub fn render_build(rows: &[BuildRow]) -> String {
+    render_build_styled(rows, Palette::plain())
+}
+
+pub fn render_build_styled(rows: &[BuildRow], palette: Palette) -> String {
     let body = rows
         .iter()
         .map(|row| {
-            vec![
-                row.host.clone(),
-                word(&row.build),
-                row.toplevel.clone().unwrap_or_else(|| "failed".to_string()),
-            ]
+            let system = match &row.toplevel {
+                Some(path) => {
+                    if palette.styled {
+                        format!("{} {}", palette.check_mark(), palette.dim(path))
+                    } else {
+                        path.clone()
+                    }
+                }
+                None => {
+                    if palette.styled {
+                        format!("{} {}", palette.cross_mark(), palette.err("failed"))
+                    } else {
+                        "failed".to_string()
+                    }
+                }
+            };
+            vec![palette.bold(&row.host), word(&row.build), system]
         })
         .collect::<Vec<_>>();
-    table(&["host", "build", "system"], &body)
+    ui::table(palette, &["host", "build", "system"], &body)
 }
 
 /// `build --json`: one `{"type":"build","hosts":[…]}` line.
@@ -197,7 +284,12 @@ pub fn build_json(rows: &[BuildRow]) -> String {
     json!({"type": "build", "hosts": rows}).to_string()
 }
 
+#[cfg(test)]
 pub fn render_outcome(outcome: &HostOutcome) -> String {
+    render_outcome_styled(outcome, Palette::plain())
+}
+
+pub fn render_outcome_styled(outcome: &HostOutcome, palette: Palette) -> String {
     let what = match outcome.outcome {
         Outcome::Done => "done",
         Outcome::RestartOwed => "done, restart needed",
@@ -208,30 +300,74 @@ pub fn render_outcome(outcome: &HostOutcome) -> String {
         Outcome::NeedsHuman => "needs a human",
         Outcome::Interrupted => "interrupted",
     };
+    if !palette.styled {
+        return match &outcome.message {
+            Some(message) => format!("{}: {what}; {message}", outcome.host),
+            None => format!("{}: {what}", outcome.host),
+        };
+    }
+    let (mark, styled_what) = match outcome.outcome {
+        Outcome::Done => (palette.check_mark(), palette.ok(what)),
+        Outcome::RestartOwed => (palette.warn_mark(), palette.warn(what)),
+        Outcome::RolledBack | Outcome::BuildFailed | Outcome::NeedsHuman => {
+            (palette.cross_mark(), palette.err(what))
+        }
+        Outcome::Refused | Outcome::Interrupted => (palette.warn_mark(), palette.warn(what)),
+        Outcome::Skipped => (palette.dim("–"), palette.dim(what)),
+    };
     match &outcome.message {
-        Some(message) => format!("{}: {what}; {message}", outcome.host),
-        None => format!("{}: {what}", outcome.host),
+        Some(message) => format!(
+            "{mark} {}: {styled_what}{}",
+            palette.bold(&outcome.host),
+            palette.dim(&format!("; {message}"))
+        ),
+        None => format!("{mark} {}: {styled_what}", palette.bold(&outcome.host)),
     }
 }
 
+#[cfg(test)]
 pub fn render_summary(outcomes: &[HostOutcome]) -> String {
+    render_summary_styled(outcomes, Palette::plain())
+}
+
+pub fn render_summary_styled(outcomes: &[HostOutcome], palette: Palette) -> String {
     let body = outcomes
         .iter()
         .map(|outcome| {
+            let trial = match outcome.trial.as_str() {
+                "kept" => palette.ok(&outcome.trial),
+                "unchanged" => palette.dim(&outcome.trial),
+                "staged" => palette.info(&outcome.trial),
+                "rolled-back" | "build-failed" | "needs-human" => palette.err(&outcome.trial),
+                "refused" | "interrupted" => palette.warn(&outcome.trial),
+                "skipped" => palette.dim(&outcome.trial),
+                _ => outcome.trial.clone(),
+            };
+            let restart = match outcome.restart {
+                RestartStep::Owed => palette.warn_bold("needed"),
+                RestartStep::Done => palette.ok("done"),
+                RestartStep::Failed => palette.err("failed"),
+                RestartStep::Interrupted => palette.warn("interrupted"),
+                RestartStep::None => palette.dim("none"),
+                RestartStep::Untried => palette.dim("-"),
+            };
+            let paint_sys = |s: &str| match s {
+                "new" => palette.ok(s),
+                "old" | "-" => palette.dim(s),
+                _ => palette.warn(s),
+            };
             vec![
-                outcome.host.clone(),
+                palette.bold(&outcome.host),
                 outcome.build.clone(),
-                outcome.trial.clone(),
-                match outcome.restart {
-                    RestartStep::Owed => "needed".to_string(),
-                    step => word(&step),
-                },
-                outcome.runs.clone(),
-                outcome.boots.clone(),
+                trial,
+                restart,
+                paint_sys(&outcome.runs),
+                paint_sys(&outcome.boots),
             ]
         })
         .collect::<Vec<_>>();
-    table(
+    ui::table(
+        palette,
         &["host", "build", "trial", "restart", "runs", "boots"],
         &body,
     )
@@ -287,28 +423,6 @@ pub fn word(value: &impl Serialize) -> String {
 
 fn word_or_unknown(value: Option<&impl Serialize>) -> String {
     value.map_or_else(|| "unknown".to_string(), word)
-}
-
-/// Left-aligned columns two spaces apart, a header line first, every line ending in `\n`.
-fn table(header: &[&str], rows: &[Vec<String>]) -> String {
-    let mut widths: Vec<usize> = header.iter().map(|title| title.chars().count()).collect();
-    for row in rows {
-        for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(cell.chars().count());
-        }
-    }
-    let header: Vec<String> = header.iter().map(|title| title.to_string()).collect();
-    let mut text = String::new();
-    for row in std::iter::once(&header).chain(rows) {
-        let mut line = String::new();
-        for (cell, width) in row.iter().zip(&widths) {
-            line.push_str(cell);
-            line.extend(std::iter::repeat_n(' ', width - cell.chars().count() + 2));
-        }
-        text.push_str(line.trim_end());
-        text.push('\n');
-    }
-    text
 }
 
 #[cfg(test)]

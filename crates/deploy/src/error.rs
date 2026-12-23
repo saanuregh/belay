@@ -12,6 +12,7 @@ pub struct Error {
     /// The process exit code this error ends the run with (`belay_protocol::exit`).
     pub exit: i32,
     pub message: String,
+    pub hint: Option<String>,
     pub source: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 
@@ -20,6 +21,7 @@ impl Error {
         Error {
             exit,
             message: message.into(),
+            hint: None,
             source: None,
         }
     }
@@ -34,6 +36,11 @@ impl Error {
 
     pub fn refused(message: impl Into<String>) -> Self {
         Self::new(exit::REFUSED, message)
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
     }
 
     pub fn with_source(mut self, source: impl std::error::Error + Send + Sync + 'static) -> Self {
