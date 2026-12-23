@@ -365,6 +365,7 @@ pub fn run_password_command(mut command: Command, label: &str, hosts: &[String])
     }
     match written {
         Ok(Ok(())) => {}
+        Ok(Err(source)) if source.kind() == std::io::ErrorKind::BrokenPipe => {}
         Ok(Err(source)) => {
             return Err(failed(format!(
                 "writing host names to the password command `{label}` failed"
@@ -450,6 +451,32 @@ pub fn settle(
     )))
 }
 
+struct RestoreEcho {
+    descriptor: libc::c_int,
+    original: libc::termios,
+    restored: bool,
+}
+
+impl RestoreEcho {
+    fn restore(&mut self) -> std::io::Result<()> {
+        if self.restored {
+            return Ok(());
+        }
+        self.restored = true;
+        // SAFETY: `descriptor` is an open tty and `original` came from `tcgetattr`.
+        if unsafe { libc::tcsetattr(self.descriptor, libc::TCSAFLUSH, &self.original) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RestoreEcho {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
 /// Asks for `host`'s sudo password on the terminal with echo off.
 fn prompt(host: &str) -> Result<Secret> {
     let no_terminal = |source: std::io::Error| {
@@ -473,18 +500,22 @@ fn prompt(host: &str) -> Result<Secret> {
     let mut hidden = original;
     hidden.c_lflag &= !libc::ECHO;
     hidden.c_lflag |= libc::ECHONL;
-    write!(tty, "sudo password for {host}: ")
-        .and_then(|()| tty.flush())
-        .map_err(no_terminal)?;
+    // Disable echo before printing the prompt so typeahead never prints on screen.
     // SAFETY: as above.
     if unsafe { libc::tcsetattr(descriptor, libc::TCSAFLUSH, &hidden) } != 0 {
         return Err(no_terminal(std::io::Error::last_os_error()));
     }
+    let mut guard = RestoreEcho {
+        descriptor,
+        original,
+        restored: false,
+    };
+    write!(tty, "sudo password for {host}: ")
+        .and_then(|()| tty.flush())
+        .map_err(no_terminal)?;
     let typed = read_line(&mut tty);
-    // SAFETY: as above.
-    if unsafe { libc::tcsetattr(descriptor, libc::TCSAFLUSH, &original) } != 0 {
-        return Err(Error::failed("cannot turn the terminal's echo back on")
-            .with_source(std::io::Error::last_os_error()));
+    if let Err(source) = guard.restore() {
+        return Err(Error::failed("cannot turn the terminal's echo back on").with_source(source));
     }
     typed
 }

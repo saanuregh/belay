@@ -26,8 +26,8 @@ fn argv_puts_options_user_address_and_one_quoted_command() {
             "ServerAliveCountMax=3",
             "-l",
             "sr",
-            "gw.example.net",
             "--",
+            "gw.example.net",
             "nix build '/nix/store/x.drv^out' --no-link",
         ])
     );
@@ -50,8 +50,8 @@ fn a_fresh_connection_never_shares_a_master() {
             "ControlMaster=no",
             "-o",
             "ControlPath=none",
-            "gw.example.net",
             "--",
+            "gw.example.net",
             "true",
         ])
     );
@@ -80,6 +80,35 @@ fn quote_keeps_every_word_intact_for_a_posix_shell() {
 fn store_url_names_the_login_user_when_set() {
     assert_eq!(store_url(&target(Some("sr"))), "ssh-ng://sr@gw.example.net");
     assert_eq!(store_url(&target(None)), "ssh-ng://gw.example.net");
+    let v6 = |address: &str, user: Option<&str>| Target {
+        address: address.to_string(),
+        user: user.map(str::to_string),
+    };
+    assert_eq!(
+        store_url(&v6("2001:db8::1", None)),
+        "ssh-ng://[2001:db8::1]"
+    );
+    assert_eq!(
+        store_url(&v6("2001:db8::1", Some("deploy"))),
+        "ssh-ng://deploy@[2001:db8::1]"
+    );
+    assert_eq!(
+        store_url(&v6("fe80::1%eth0", Some("ops"))),
+        "ssh-ng://ops@[fe80::1%eth0]"
+    );
+}
+
+#[test]
+fn rejects_option_injection_in_address_or_user() {
+    assert!(validate_address("gw.example.net").is_ok());
+    assert!(validate_address("2001:db8::1").is_ok());
+    for bad in ["", "-oProxyCommand=id", "a b", "host\nid"] {
+        assert!(validate_address(bad).is_err(), "{bad:?}");
+    }
+    assert!(validate_user("deploy").is_ok());
+    for bad in ["", "-o", "user@host", "a b"] {
+        assert!(validate_user(bad).is_err(), "{bad:?}");
+    }
 }
 
 #[test]

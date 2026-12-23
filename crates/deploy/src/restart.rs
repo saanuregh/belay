@@ -118,6 +118,9 @@ fn reasons(restart: &RestartReport) -> String {
 
 /// Asks on the terminal whether to restart `host` now. No terminal, or Ctrl-C, means no.
 pub fn ask(host: &Host, report: &Report) -> bool {
+    if !terminal::present() {
+        return false;
+    }
     let mut text = String::new();
     if let Some(message) = &host.deploy.restart.message {
         text.push_str(&format!("{message}\n"));

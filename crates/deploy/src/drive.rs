@@ -441,6 +441,29 @@ pub fn not_passing(checks: &[CheckReport]) -> Vec<String> {
         .collect()
 }
 
+/// Expands `{host}` and `{address}` in one pass so a host name containing `{address}` is not
+/// substituted twice.
+fn expand_placeholders(template: &str, host: &str, address: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(brace) = rest.find('{') {
+        out.push_str(&rest[..brace]);
+        rest = &rest[brace..];
+        if let Some(after) = rest.strip_prefix("{host}") {
+            out.push_str(host);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{address}") {
+            out.push_str(address);
+            rest = after;
+        } else {
+            out.push('{');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Runs the host's outside-in checks on this machine, in name order. `Err` names the first that
 /// failed; its output goes to stderr.
 pub fn outside_in(host: &Host, address: &str, programs: &Programs) -> Result<(), String> {
@@ -448,10 +471,7 @@ pub fn outside_in(host: &Host, address: &str, programs: &Programs) -> Result<(),
         let argv: Vec<String> = check
             .command
             .iter()
-            .map(|word| {
-                word.replace("{host}", &host.name)
-                    .replace("{address}", address)
-            })
+            .map(|word| expand_placeholders(word, &host.name, address))
             .collect();
         let Some((program, arguments)) = argv.split_first() else {
             return Err(format!(
@@ -485,4 +505,21 @@ pub fn runs_and_boots(report: &Report) -> String {
             .as_deref()
             .unwrap_or("an unknown system")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_placeholders;
+
+    #[test]
+    fn placeholders_expand_in_a_single_pass() {
+        assert_eq!(
+            expand_placeholders("https://{address}/{host}", "web-1", "10.0.0.1"),
+            "https://10.0.0.1/web-1"
+        );
+        assert_eq!(
+            expand_placeholders("{host}@{address}", "{address}", "10.0.0.1"),
+            "{address}@10.0.0.1"
+        );
+    }
 }

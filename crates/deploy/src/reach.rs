@@ -174,11 +174,15 @@ pub fn reach_all(
     let mut reached = Vec::new();
     let mut refused = Vec::new();
     for host in hosts {
+        interrupt::check()?;
         let address = addresses.get(&host.name).map(String::as_str);
         let wanted = build_on.unwrap_or(host.deploy.build_on);
         match reach(host, address, wanted, operator) {
             Ok(host) => reached.push(host),
-            Err(error) => refused.push(error),
+            Err(error) => {
+                interrupt::check()?;
+                refused.push(error);
+            }
         }
     }
     match refused.len() {
@@ -383,12 +387,15 @@ pub fn parse_probe(text: &str) -> Result<Probe> {
             let engine = match value.trim() {
                 "absent" => None,
                 code => {
-                    let report = serde_json::from_str(rest.trim()).map_err(|source| {
-                        Error::failed(format!(
-                            "cannot read the output of `{ENGINE} status --json`"
-                        ))
-                        .with_source(source)
-                    })?;
+                    let report = match serde_json::from_str(rest.trim()) {
+                        Ok(report) => report,
+                        Err(source) => Report::last_in(rest).ok_or_else(|| {
+                            Error::failed(format!(
+                                "cannot read the output of `{ENGINE} status --json`"
+                            ))
+                            .with_source(source)
+                        })?,
+                    };
                     Some((code.parse().ok(), report))
                 }
             };

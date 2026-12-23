@@ -27,5 +27,7 @@ pub fn yes(question: &str) -> bool {
     let Ok(length) = tty.read(&mut answer) else {
         return false;
     };
-    !interrupt::interrupted() && matches!(answer[..length].trim_ascii(), b"y" | b"Y" | b"yes")
+    let reply = answer[..length].trim_ascii();
+    !interrupt::interrupted()
+        && (reply.eq_ignore_ascii_case(b"y") || reply.eq_ignore_ascii_case(b"yes"))
 }

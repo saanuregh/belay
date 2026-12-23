@@ -217,6 +217,15 @@ let
     "refuses an empty command before a switch" = refuses (enabledWith {
       switch.before.x.command = [ ];
     });
+    # `belay.deploy` never enters the toplevel, so evaluate it directly.
+    "refuses an empty outside-in check command" =
+      !(builtins.tryEval (
+        builtins.deepSeq
+          (eval (enabledWith {
+            deploy.checks.x.command = [ ];
+          })).belay.deploy.checks
+          true
+      )).success;
     "refuses a unit without its suffix" = refuses (enabledWith {
       checks.x.unit = "nginx";
     });

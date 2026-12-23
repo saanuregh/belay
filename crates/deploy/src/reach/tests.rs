@@ -66,6 +66,14 @@ fn probe_without_a_uid_or_with_bad_json_is_an_error() {
 }
 
 #[test]
+fn probe_reads_the_last_json_line_after_extra_output() {
+    let single_line = report("").replace('\n', " ");
+    let text = format!("uid=0\nengine=0\nbanner line\n{single_line}\n");
+    let probe = parse_probe(&text).unwrap();
+    assert_eq!(probe.engine.unwrap().1.running, "/nix/store/r");
+}
+
+#[test]
 fn a_pending_trial_refuses_the_host() {
     for phase in [
         "activating",

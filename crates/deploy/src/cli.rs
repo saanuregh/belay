@@ -188,7 +188,14 @@ pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
         if inline.is_some()
             && matches!(
                 flag,
-                "--json" | "--non-interactive" | "--all" | "--keep-going" | "--sudo" | "--ask"
+                "--help"
+                    | "--verbose"
+                    | "--json"
+                    | "--non-interactive"
+                    | "--all"
+                    | "--keep-going"
+                    | "--sudo"
+                    | "--ask"
             )
         {
             return Err(Error::usage(format!("`{flag}` takes no value")));
@@ -298,14 +305,23 @@ pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
         "status" => Command::Status(selection),
         "restart" => Command::Restart(selection),
         "deploy" => Command::Deploy(selection, deploy_options(&options)?),
-        "confirm" => Command::Confirm {
-            host: one_host(&name, words)?,
-            address: options.into_iter().find_map(|(_, value)| value),
-        },
+        "confirm" => {
+            let address = options.into_iter().find_map(|(_, value)| value);
+            if let Some(address) = &address {
+                crate::ssh::validate_address(address)?;
+            }
+            Command::Confirm {
+                host: one_host(&name, words)?,
+                address,
+            }
+        }
         "rollback" => Command::Rollback {
             host: one_host(&name, words)?,
         },
         _ => {
+            if global.json {
+                return Err(Error::usage("`belay exec` takes no `--json`"));
+            }
             let argv = after_separator.unwrap_or_default();
             if argv.is_empty() {
                 return Err(Error::usage("`belay exec` needs a command after `--`"));
@@ -412,6 +428,7 @@ fn deploy_options(options: &[(String, Option<String>)]) -> Result<DeployOptions>
                     .ok_or_else(|| {
                         Error::usage(format!("`--address` takes HOST=ADDR, not `{value}`"))
                     })?;
+                crate::ssh::validate_address(address)?;
                 if deploy
                     .addresses
                     .insert(host.to_string(), address.to_string())

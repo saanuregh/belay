@@ -226,3 +226,15 @@ fn a_failing_password_command_refuses_the_run() {
     let error = run_password_command(command, "sh", &names(&["gw"])).unwrap_err();
     assert_eq!(error.exit, exit::REFUSED);
 }
+
+#[test]
+fn a_password_command_that_ignores_stdin_still_succeeds() {
+    // Large host list so the pipe fills if unread, while the helper exits 0 immediately.
+    let hosts: Vec<String> = (0..5000).map(|i| format!("host-{i:04}")).collect();
+    let mut command = Command::new("sh");
+    command.args(["-c", "printf 'host-0000=pw\\n'"]);
+    let output = run_password_command(command, "sh", &hosts).unwrap();
+    let (passwords, warnings) = parse_passwords(&output, &hosts);
+    assert!(warnings.is_empty());
+    assert_eq!(passwords["host-0000"].as_bytes(), b"pw");
+}

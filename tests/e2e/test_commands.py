@@ -127,6 +127,14 @@ class Confirm(unittest.TestCase):
         self.assertLess(run.calls.index(checks[0]), run.calls.index(call))
         self.assertIn("kept", run.out)
 
+    def test_json_prints_structured_confirm(self):
+        run = belay("confirm", "web-1", "--json", fixture=pending("web-1"))
+        self.assertEqual(run.code, 0, run.err)
+        [line] = [json.loads(line) for line in run.out.splitlines()]
+        self.assertEqual(line["type"], "confirm")
+        self.assertEqual(line["host"], "web-1")
+        self.assertEqual(line["outcome"], "done")
+
     def test_a_failing_check_refuses_the_confirm(self):
         checked = inventory(
             web_1={"checks": {"http": {"command": ["check", "http", "{host}"]}}}
@@ -172,6 +180,14 @@ class Rollback(unittest.TestCase):
         fixture["web-1"]["trial"]["rollback"] = rolled_back("web-1", clean=False)
         run = belay("rollback", "web-1", fixture=fixture)
         self.assertEqual(run.code, 4, run.err)
+
+    def test_json_prints_structured_rollback(self):
+        run = belay("rollback", "web-1", "--json", fixture=pending("web-1"))
+        self.assertEqual(run.code, 0, run.err)
+        [line] = [json.loads(line) for line in run.out.splitlines()]
+        self.assertEqual(line["type"], "rollback")
+        self.assertEqual(line["host"], "web-1")
+        self.assertTrue(line["clean"])
 
 
 class Exec(unittest.TestCase):
