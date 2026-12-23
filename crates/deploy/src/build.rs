@@ -11,6 +11,7 @@ use std::process::Command;
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
+use crate::interrupt;
 use crate::inventory::{self, Outputs, Source};
 use crate::reach::{Reached, Side};
 use crate::ssh::{self, Connection, Stderr, Target};
@@ -263,6 +264,7 @@ impl Lane<'_> {
     }
 
     fn copy(&self, reached: &Reached, built: &str) -> Result<Built> {
+        interrupt::check()?;
         let name = &reached.host.name;
         let toplevel = self.toplevel(name)?;
         check_built(built, toplevel, name)?;
@@ -299,6 +301,7 @@ impl Lane<'_> {
 
     /// Copies the derivation to the host and builds it there.
     fn on_target(&self, reached: &Reached, reason: &str) -> Result<Built> {
+        interrupt::check()?;
         let name = &reached.host.name;
         let toplevel = self.toplevel(name)?;
         let copy = self.nix(

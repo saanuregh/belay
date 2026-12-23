@@ -336,6 +336,12 @@ pub fn parse(json: &str, source: &Source) -> Result<Inventory> {
         if deploy.addresses.is_empty() {
             deploy.addresses.push(name.clone());
         }
+        for address in &deploy.addresses {
+            crate::ssh::validate_address(address)?;
+        }
+        if let Some(user) = &deploy.user {
+            crate::ssh::validate_user(user)?;
+        }
         inventory.hosts.push(Host {
             name,
             deploy,

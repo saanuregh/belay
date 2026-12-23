@@ -26,7 +26,10 @@ import fleet
 argv = sys.argv[1:]
 stdin = sys.stdin.read()
 options, user, index = [], None, 0
-while argv[index].startswith("-"):
+while index < len(argv) and argv[index].startswith("-"):
+    if argv[index] == "--":
+        index += 1
+        break
     if argv[index] == "-o":
         options.append(argv[index + 1])
     elif argv[index] == "-l":
@@ -34,10 +37,13 @@ while argv[index].startswith("-"):
     else:
         sys.exit(f"fake ssh: unexpected option {argv[index]}")
     index += 2
-address = argv[index]
-if argv[index + 1] != "--" or len(argv) != index + 3:
-    sys.exit(f"fake ssh: expected `ADDRESS -- COMMAND`, got {argv[index:]}")
-command = shlex.split(argv[index + 2])
+if len(argv) == index + 3 and argv[index + 1] == "--":
+    address, remote = argv[index], argv[index + 2]
+elif len(argv) == index + 2:
+    address, remote = argv[index], argv[index + 1]
+else:
+    sys.exit(f"fake ssh: expected `[--] ADDRESS COMMAND`, got {argv[index:]}")
+command = shlex.split(remote)
 
 fleet.log(
     {

@@ -149,7 +149,11 @@ impl Snapshot {
     pub fn around(&self, may_change: &[String], run: impl FnOnce() -> Result<()>) -> Result<()> {
         let may_change: Vec<String> = may_change
             .iter()
-            .map(|path| format!("{}{path}", self.prefix))
+            .map(|path| {
+                let normalized = path.trim_start_matches("./").trim_end_matches('/');
+                format!("{}{normalized}", self.prefix)
+            })
+            .filter(|path| !path.is_empty())
             .collect();
         let before = self.git().differing()?;
         if let Some(path) = before.iter().find(|path| is_under(path, &may_change)) {

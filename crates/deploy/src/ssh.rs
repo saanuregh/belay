@@ -80,8 +80,38 @@ impl Output {
     }
 }
 
-/// `ssh <options> [-l user] address -- <remote>`, with `remote` quoted into one word for the
-/// login shell, which splits it again.
+/// Rejects an SSH destination that could be parsed as an option or split into several words.
+pub fn validate_address(address: &str) -> Result<()> {
+    if address.is_empty()
+        || address.starts_with('-')
+        || address.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(Error::usage(format!(
+            "invalid SSH address `{address}`: must be non-empty, not start with `-`, and contain \
+             no whitespace or control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Rejects an SSH login user that could be parsed as an option or break URL/command syntax.
+pub fn validate_user(user: &str) -> Result<()> {
+    if user.is_empty()
+        || user.starts_with('-')
+        || user.contains('@')
+        || user.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(Error::usage(format!(
+            "invalid SSH user `{user}`: must be non-empty, not start with `-`, and contain no \
+             `@`, whitespace or control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// `ssh <options> [-l user] -- address <remote>`, with `remote` quoted into one word for the
+/// login shell, which splits it again. Putting `--` before `address` ensures an address can never
+/// be parsed as an `ssh` option.
 pub fn argv(target: &Target, connection: Connection, remote: &[String]) -> Vec<String> {
     let mut argv = vec!["ssh".to_string()];
     argv.extend(OPTIONS.map(str::to_string));
@@ -94,7 +124,7 @@ pub fn argv(target: &Target, connection: Connection, remote: &[String]) -> Vec<S
     if let Some(user) = &target.user {
         argv.extend(["-l".to_string(), user.clone()]);
     }
-    argv.extend([target.address.clone(), "--".to_string(), quote(remote)]);
+    argv.extend(["--".to_string(), target.address.clone(), quote(remote)]);
     argv
 }
 
@@ -115,12 +145,25 @@ pub fn quote(words: &[String]) -> String {
         .join(" ")
 }
 
-/// The Nix store URL for the host's login.
+/// The Nix store URL for the host's login. Bare IPv6 literals are bracketed for URI syntax.
 pub fn store_url(target: &Target) -> String {
+    let host = if is_bare_ipv6(&target.address) {
+        format!("[{}]", target.address)
+    } else {
+        target.address.clone()
+    };
     match &target.user {
-        Some(user) => format!("ssh-ng://{user}@{}", target.address),
-        None => format!("ssh-ng://{}", target.address),
+        Some(user) => format!("ssh-ng://{user}@{host}"),
+        None => format!("ssh-ng://{host}"),
     }
+}
+
+fn is_bare_ipv6(address: &str) -> bool {
+    if address.starts_with('[') {
+        return false;
+    }
+    let bare = address.split_once('%').map_or(address, |(addr, _)| addr);
+    bare.parse::<std::net::Ipv6Addr>().is_ok()
 }
 
 /// `NIX_SSHOPTS` for Nix's own ssh: the operator's value, then the same options as [`argv`].

@@ -1,6 +1,8 @@
 //! What `belay status` prints: a row per machine, with `-v` its details below, or a `--json` line.
 
-use belay_protocol::{BootCheckState, BootReport, Phase, Protection, Report, TrialReport, exit};
+use belay_protocol::{
+    BootCheckState, BootReport, Phase, Protection, RefusalReason, Report, TrialReport, exit,
+};
 use serde_json::json;
 
 use super::{table, word};
@@ -115,6 +117,14 @@ fn notes(report: &Report) -> Vec<String> {
             Phase::Confirmed => {}
             // Old news once something else was switched to without belay.
             Phase::RolledBack if ended_well(report, trial) && report.running != trial.old => {}
+            Phase::RolledBack
+                if report
+                    .refusal
+                    .as_ref()
+                    .is_some_and(|refusal| refusal.reason == RefusalReason::InitInterface) =>
+            {
+                notes.push("kept for next boot".to_string());
+            }
             Phase::RolledBack if report.refusal.is_some() => {
                 notes.push("last switch refused".to_string());
             }

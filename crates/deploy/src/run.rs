@@ -382,7 +382,10 @@ fn restart_host(global: &Global, options: &DeployOptions, session: &Session, hos
     let decision = match restart::plan(when, &report) {
         Plan::NotNeeded => None,
         Plan::Owed(why) => Some(Err(why)),
-        Plan::Ask if global.non_interactive || interrupt::interrupted() => {
+        Plan::Ask | Plan::Restart if interrupt::interrupted() => {
+            Some(Err("interrupted".to_string()))
+        }
+        Plan::Ask if global.non_interactive => {
             Some(Err("not asked with --non-interactive".to_string()))
         }
         Plan::Ask if restart::ask(config, &report) => Some(Ok(())),

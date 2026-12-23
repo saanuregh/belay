@@ -109,6 +109,11 @@ fn write_out(stream: Stream, bytes: &[u8]) {
 
 /// Sends one request per named host through the session. Returns the first non-zero status.
 fn through_session(fd: &str, selection: &Selection, sudo: bool, argv: &[String]) -> Result<i32> {
+    if selection.all {
+        return Err(Error::usage(
+            "inside a hook, `belay exec` takes host names, not globs, tags or --all",
+        ));
+    }
     let hosts = selection
         .selectors
         .iter()
@@ -124,8 +129,20 @@ fn through_session(fd: &str, selection: &Selection, sudo: bool, argv: &[String])
     }
     let fd: RawFd = fd
         .parse()
-        .map_err(|_| Error::usage(format!("{ENV}={fd} is not a file descriptor")))?;
-    // SAFETY: the hook runner left this descriptor open for this process, which owns it now.
+        .ok()
+        .filter(|&fd| fd >= 3)
+        .ok_or_else(|| Error::usage(format!("{ENV}={fd} is not a valid session descriptor")))?;
+    // Verify `fd` is an open socket before taking ownership so an invalid env var cannot close
+    // an unrelated file descriptor.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fstat` only reads metadata for `fd` into our stack-allocated `stat`.
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 || (stat.st_mode & libc::S_IFMT) != libc::S_IFSOCK
+    {
+        return Err(Error::usage(format!(
+            "{ENV}={fd} is not an open session socket"
+        )));
+    }
+    // SAFETY: verified open socket descriptor >= 3 inherited from the hook runner.
     let socket = unsafe { UnixStream::from_raw_fd(fd) };
     let mut first = exit::OK;
     for host in hosts {

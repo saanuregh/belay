@@ -131,16 +131,30 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
     let driven = driver
         .try_confirm(&id)
         .map_err(|why| Error::refused(format!("{name}: not confirmed: {why}")))?;
-    let where_ = driven
-        .report
-        .as_ref()
-        .map(runs_and_boots)
-        .unwrap_or_default();
-    let message = driven
-        .message
-        .as_deref()
-        .map_or_else(String::new, |message| format!("; {message}"));
-    println!("{name}: {}: {where_}{message}", driven.trial);
+    if global.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "type": "confirm",
+                "host": name,
+                "outcome": driven.outcome,
+                "trial": driven.trial,
+                "message": driven.message,
+                "report": driven.report,
+            })
+        );
+    } else {
+        let where_ = driven
+            .report
+            .as_ref()
+            .map(runs_and_boots)
+            .unwrap_or_default();
+        let message = driven
+            .message
+            .as_deref()
+            .map_or_else(String::new, |message| format!("; {message}"));
+        println!("{name}: {}: {where_}{message}", driven.trial);
+    }
     Ok(match driven.outcome {
         Outcome::Done => exit::OK,
         Outcome::RolledBack => exit::FAILED,
@@ -179,7 +193,19 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
         .is_some_and(|rollback| rollback.clean);
     match answer.code() {
         Some(exit::FAILED) if clean => {
-            println!("{name}: rolled back: {}", runs_and_boots(report));
+            if global.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "type": "rollback",
+                        "host": name,
+                        "clean": true,
+                        "report": report,
+                    })
+                );
+            } else {
+                println!("{name}: rolled back: {}", runs_and_boots(report));
+            }
             Ok(exit::OK)
         }
         Some(exit::REFUSED) => Err(Error::refused(format!(
@@ -187,10 +213,22 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
             answer.why()
         ))),
         _ => {
-            println!(
-                "{name}: the rollback did not finish cleanly: {}; see `belay status {name}`",
-                runs_and_boots(report)
-            );
+            if global.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "type": "rollback",
+                        "host": name,
+                        "clean": false,
+                        "report": report,
+                    })
+                );
+            } else {
+                println!(
+                    "{name}: the rollback did not finish cleanly: {}; see `belay status {name}`",
+                    runs_and_boots(report)
+                );
+            }
             Ok(exit::NEEDS_HUMAN)
         }
     }
@@ -207,7 +245,19 @@ pub fn restart(global: &Global, selection: &Selection) -> Result<i32> {
         let name = &host.name;
         let reached = with_root(global, &on_demand, false, &host, contact(&host, None)?)?;
         let Some(owed) = engine::restart_owed(&reached.report) else {
-            println!("{name}: no restart needed");
+            if global.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "type": "restart",
+                        "host": name,
+                        "status": "not-needed",
+                        "report": reached.report,
+                    })
+                );
+            } else {
+                println!("{name}: no restart needed");
+            }
             continue;
         };
         eprintln!("belay: {name}: restart needed: {}", restart::why(owed));
@@ -217,21 +267,73 @@ pub fn restart(global: &Global, selection: &Selection) -> Result<i32> {
         let code = match restart::restart(&reached.session, &host, engine::CURRENT, &reached.report)
         {
             Restarted::Done(report) => {
-                let warning = settle::wait(&reached.session, &host, Instant::now())
-                    .map_or_else(String::new, |warning| format!("; {warning}"));
-                println!("{name}: restart done: {}{warning}", runs_and_boots(&report));
+                let warning = settle::wait(&reached.session, &host, Instant::now());
+                if global.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "type": "restart",
+                            "host": name,
+                            "status": "done",
+                            "warning": warning,
+                            "report": report,
+                        })
+                    );
+                } else {
+                    let note = warning
+                        .as_deref()
+                        .map_or_else(String::new, |warning| format!("; {warning}"));
+                    println!("{name}: restart done: {}{note}", runs_and_boots(&report));
+                }
                 exit::OK
             }
             Restarted::Refused(why) => {
-                println!("{name}: {why}; the restart is still needed");
+                if global.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "type": "restart",
+                            "host": name,
+                            "status": "refused",
+                            "message": why,
+                        })
+                    );
+                } else {
+                    println!("{name}: {why}; the restart is still needed");
+                }
                 exit::REFUSED
             }
-            Restarted::NeedsHuman(_, why) => {
-                println!("{name}: {why}; see `belay status {name}`");
+            Restarted::NeedsHuman(report, why) => {
+                if global.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "type": "restart",
+                            "host": name,
+                            "status": "needs-human",
+                            "message": why,
+                            "report": report,
+                        })
+                    );
+                } else {
+                    println!("{name}: {why}; see `belay status {name}`");
+                }
                 exit::NEEDS_HUMAN
             }
             Restarted::Interrupted(why) => {
-                println!("{name}: {why}; see `belay status {name}`");
+                if global.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "type": "restart",
+                            "host": name,
+                            "status": "interrupted",
+                            "message": why,
+                        })
+                    );
+                } else {
+                    println!("{name}: {why}; see `belay status {name}`");
+                }
                 exit::INTERRUPTED
             }
         };

@@ -136,8 +136,13 @@ fn deploy_option_mistakes() {
     usage_error("deploy a --build-on cloud");
     usage_error("deploy a --address gw");
     usage_error("deploy a --address =x");
+    usage_error("deploy a --address gw=-oProxyCommand=id");
+    usage_error("confirm a --address -oProxyCommand=id");
     usage_error("deploy a --goal test");
     usage_error("deploy a --restart");
+    usage_error("plan --verbose=2 a");
+    usage_error("--help=1");
+    usage_error("exec --json gw -- id");
 }
 
 #[test]

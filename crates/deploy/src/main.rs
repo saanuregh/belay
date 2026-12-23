@@ -88,13 +88,13 @@ fn run() -> Result<i32> {
     };
     let mut source_known = source_given;
     if !source_given && reads_flake {
-        let here = std::env::current_dir().ok();
+        let cwd = std::env::current_dir().ok();
         let variable = std::env::var_os(source::FLAKE_ENV).filter(|value| !value.is_empty());
         // A wrong name is a mistake to report, unlike a machine without a flake.
         let flake_named = variable.is_some();
         let found = source::default_source(
             variable.as_deref(),
-            here.as_deref().and_then(source::flake_above),
+            cwd.as_deref().and_then(source::flake_above),
         );
         match (found, &command) {
             (Ok((source, note)), _) => {

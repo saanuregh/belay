@@ -27,7 +27,8 @@ fleet.log({"program": "nix", "argv": argv, "env": dict(os.environ)})
 
 
 def address(url):
-    return url.removeprefix("ssh-ng://").split("@")[-1]
+    host = url.removeprefix("ssh-ng://").split("@")[-1]
+    return host[1:-1] if host.startswith("[") and host.endswith("]") else host
 
 
 if "metadata" in argv and "STUB_METADATA" in os.environ:

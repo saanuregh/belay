@@ -67,7 +67,7 @@ in
       type = types.attrsOf (
         types.submodule {
           options.command = mkOption {
-            type = types.listOf types.str;
+            type = types.nonEmptyListOf types.str;
             example = [
               "curl"
               "-fsS"

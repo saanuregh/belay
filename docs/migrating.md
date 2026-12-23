@@ -14,7 +14,7 @@ instead.
 | `deployment.tags`, `--on @tag` | `belay.deploy.tags`, `belay deploy @tag` |
 | `deployment.buildOnTarget` | `belay.deploy.buildOn = "target"` |
 | `deployment.keys` | not supported: belay uploads no secrets; use sops-nix or agenix |
-| `deployment.allowLocalDeployment` | not supported: belay deploys remote hosts only |
+| `deployment.allowLocalDeployment` | `belay switch` for the machine you sit at (`belay deploy` reaches remote hosts) |
 | `colmena apply --parallel 10` | `belay deploy --parallel N` (default 1) and `belay.deploy.wave` |
 | `colmena apply --reboot` | `belay.deploy.restart.when` or `belay deploy --restart`, only when needed |
 | `colmena exec` | `belay exec` |
