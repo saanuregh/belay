@@ -151,14 +151,20 @@ fn collect(
         let entry = entry.map_err(Error::io("list", &dir))?;
         let relative = relative.join(entry.file_name());
         let path = root.join(&relative);
-        if fs::metadata(&path)
-            .map_err(Error::io("inspect", &path))?
-            .is_dir()
-        {
-            collect(root, &relative, files)?;
-        } else {
-            let bytes = fs::read(&path).map_err(Error::io("read", &path))?;
-            files.insert(relative, bytes);
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => collect(root, &relative, files)?,
+            Ok(_) => {
+                let bytes = fs::read(&path).map_err(Error::io("read", &path))?;
+                files.insert(relative, bytes);
+            }
+            // A dangling symlink: record its target rather than failing status or start.
+            Err(error) if missing(&error) => {
+                let target = fs::read_link(&path)
+                    .map(|link| format!("symlink:{}", link.display()).into_bytes())
+                    .unwrap_or_default();
+                files.insert(relative, target);
+            }
+            Err(error) => return Err(Error::io("inspect", &path)(error)),
         }
     }
     Ok(())
@@ -220,11 +226,11 @@ fn held_back_units(
     let mut held = Vec::new();
     for name in names {
         let path = units.join(&name);
-        if !fs::metadata(&path)
-            .map_err(Error::io("inspect", &path))?
-            .is_file()
-        {
-            continue;
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => continue,
+            Err(error) if missing(&error) => continue,
+            Err(error) => return Err(Error::io("inspect", &path)(error)),
         }
         let Some(old) = UnitSource::read(&booted.join("etc/systemd/system").join(&name))? else {
             continue;

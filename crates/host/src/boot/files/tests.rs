@@ -236,6 +236,25 @@ fn grub_entries_carry_their_submenu_path() {
 }
 
 #[test]
+fn grub_entries_handle_single_quotes_and_nested_blocks() {
+    let cfg = r#"
+menuentry 'NixOS Custom' {
+  function helper {
+    set x=1
+  }
+  linux /k init=/nix/store/custom-nixos/init quiet
+}
+"#;
+    let entries = grub_entries(cfg);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path, "NixOS Custom");
+    assert_eq!(
+        entries[0].system.as_deref(),
+        Some("/nix/store/custom-nixos")
+    );
+}
+
+#[test]
 fn grubenv_values() {
     let env =
         "# GRUB Environment Block\nnext_entry=NixOS - All configurations>X\nsaved_entry=\n####";

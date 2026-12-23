@@ -170,6 +170,7 @@ let
         "other";
     counting = countingEnabled;
     efiVariables = canTouchEfi && (!(limine.enable or false) || limine.efiSupport);
+    efiSysMountPoint = config.boot.loader.efi.efiSysMountPoint;
   };
   # Marking an entry good or bad needs the boot partition. systemd looks for one typed as an EFI
   # system partition unless told where it is, and NixOS's installer tells `bootctl` the same way.
@@ -207,11 +208,15 @@ let
     inherit bootLoader;
   };
   configFile = pkgs.writeText "belay.json" (builtins.toJSON configValue);
-  # The engine runs systemctl, systemd-run, journalctl and nix-env of the system it belongs to.
-  enginePath = lib.makeBinPath [
-    config.systemd.package
-    config.nix.package
-  ];
+  # The engine runs systemctl, systemd-run, journalctl and nix-env of the system it belongs to,
+  # plus kexec when kexec boot protection is chosen.
+  enginePath = lib.makeBinPath (
+    [
+      config.systemd.package
+      config.nix.package
+    ]
+    ++ lib.optional (cfg.boot.protection == "kexec") pkgs.kexec-tools
+  );
 in
 {
   options.belay = {
@@ -478,7 +483,10 @@ in
           wantedBy = [ "multi-user.target" ];
           restartIfChanged = false;
           unitConfig = {
-            RequiresMountsFor = [ "/boot" ];
+            RequiresMountsFor = lib.unique [
+              "/boot"
+              config.boot.loader.efi.efiSysMountPoint
+            ];
             # A switch that adds belay starts the unit, but the booted system has no engine yet.
             ConditionPathExists = "/run/booted-system/bin/belay-host";
           };

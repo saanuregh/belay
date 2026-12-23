@@ -210,27 +210,58 @@ fn switch(engine: &Engine, goal: &str) -> Result<i32, Failure> {
 /// Waits until the trial settled, and rolls it back on Ctrl-C when it `undoes`. `None` when a signal ended the
 /// waiting; the trial goes on.
 fn wait(engine: &Engine, undoes: bool) -> Result<Option<Ran>, Error> {
-    let waiting = {
-        let engine = engine.clone();
-        std::thread::spawn(move || engine.call(&["status", "--wait"]))
+    let mut child = Command::new(&engine.program)
+        .args(["status", "--wait", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|source| Error::Command {
+            command: format!("{} status --wait --json", engine.program.display()),
+            message: format!("cannot run: {source}"),
+        })?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let read_pipe = |pipe: Option<&mut dyn std::io::Read>| -> String {
+        let mut bytes = Vec::new();
+        if let Some(pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
     };
-    let mut undoing = false;
-    while !waiting.is_finished() {
-        if ENDED.load(Ordering::SeqCst) {
-            return Ok(None);
-        }
-        if undoes && !undoing && INTERRUPTED.load(Ordering::SeqCst) {
-            undoing = true;
-            say("belay: interrupted; going back to the old system");
-            // Refused when the trial was kept in the same moment, which its report then shows.
-            engine.call(&["rollback"])?;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    waiting
-        .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        .map(Some)
+    std::thread::scope(|scope| {
+        let out =
+            scope.spawn(move || read_pipe(stdout.as_mut().map(|p| p as &mut dyn std::io::Read)));
+        let err =
+            scope.spawn(move || read_pipe(stderr.as_mut().map(|p| p as &mut dyn std::io::Read)));
+        let mut undoing = false;
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(|source| Error::Command {
+                command: format!("{} status --wait --json", engine.program.display()),
+                message: format!("cannot wait: {source}"),
+            })? {
+                break status;
+            }
+            if ENDED.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+            if undoes && !undoing && INTERRUPTED.load(Ordering::SeqCst) {
+                undoing = true;
+                say("belay: interrupted; going back to the old system");
+                // Refused when the trial was kept in the same moment, which its report then shows.
+                engine.call(&["rollback"])?;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        Ok(Some(Ran {
+            code: status.code(),
+            stdout: out.join().unwrap_or_default(),
+            stderr: err.join().unwrap_or_default(),
+        }))
+    })
 }
 
 /// Rolls back the trial that runs now, with the engine that started it.

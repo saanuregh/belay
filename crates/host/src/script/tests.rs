@@ -177,6 +177,14 @@ fn the_rollback_script_reads_the_staged_record_belay_host_writes() {
         String::from_utf8_lossy(&output.stdout),
         "/nix/store/old\ngrub\ncleared\n"
     );
+    let unknown = std::process::Command::new("sh")
+        .args([
+            "-c",
+            &format!("{}\nclear_oneshot unknown", part("clear-oneshot")),
+        ])
+        .status()
+        .expect("run sh");
+    assert!(!unknown.success());
 }
 
 #[test]

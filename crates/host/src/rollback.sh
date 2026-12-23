@@ -17,6 +17,7 @@ old=@OLD@
 switch=@SWITCH@
 old_staged=@OLD_STAGED@
 lock=unknown
+boot=ok
 #@section claim
 
 # The decision link: whoever creates it first decides the trial.
@@ -106,7 +107,8 @@ clear_oneshot() {
       grub-editenv "$env" unset next_entry || return 1
       ! grub-editenv "$env" list | grep -q '^next_entry=.'
       ;;
-    *) return 0 ;;
+    kexec | extlinux) return 0 ;;
+    *) return 1 ;;
   esac
 }
 #@section record-start
@@ -151,8 +153,9 @@ record() {
     echo "exit=$1"
     echo "lock=$lock"
     echo "hooks=$hooks"
+    echo "boot=$boot"
     systemctl list-units --state=failed --plain --no-legend --full | cut -d ' ' -f 1 |
-      while IFS= read -r unit; do echo "failed=$unit"; done
+      while IFS= read -r unit; do [ -n "$unit" ] && echo "failed=$unit"; done
     echo "reboot=$reboot"
   } >"$dir/rollback.tmp"
   mv "$dir/rollback.tmp" "$dir/rollback"
@@ -200,11 +203,18 @@ run() {
 #@ Only when the profile is restored. @INSTALL@ is the caller's NIXOS_INSTALL_BOOTLOADER, if any.
 #@ An old system that is staged for the next boot and never booted keeps the loader as its stage
 #@ left it: its `boot` would make its untried kernel the default.
-  if [ "$lock" = acquired ] && restore_profile; then
-    if [ "$old_staged" = yes ]; then
-      echo "$old is staged for the next boot; the boot loader stays as its stage left it"
+  if [ "$lock" = acquired ]; then
+    if restore_profile; then
+      if [ "$old_staged" = yes ]; then
+        echo "$old is staged for the next boot; the boot loader stays as its stage left it"
+      else
+        @INSTALL@"$switch" boot || {
+          boot=failed
+          echo "the old system's boot failed; the boot default may still be the new system" >&2
+        }
+      fi
     else
-      @INSTALL@"$switch" boot || echo "the old system's boot failed; the boot default may still be the new system" >&2
+      boot=failed
     fi
   fi
 #@section run-end

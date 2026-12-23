@@ -70,12 +70,17 @@ pub fn boot_check(toplevel: &Path) -> Result<i32, Error> {
     let booted = loader::booted();
     let boot_id = systemd::boot_id()?;
     let mut staged: Option<Staged> = boot::read_record(STAGED_FILE)?;
-    if let Err(error) = loader::clear(kind) {
-        eprintln!("belay-host: cannot clear the one-time boot entry: {error}");
-    }
-    if let Some(staged) = staged
-        .as_mut()
-        .filter(|s| s.armed && s.protection != Protection::Counting)
+    let cleared = match loader::clear(kind) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("belay-host: cannot clear the one-time boot entry: {error}");
+            false
+        }
+    };
+    if cleared
+        && let Some(staged) = staged
+            .as_mut()
+            .filter(|s| s.armed && s.protection != Protection::Counting)
     {
         staged.armed = false;
         boot::write_record(STAGED_FILE, staged)?;

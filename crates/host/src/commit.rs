@@ -100,6 +100,7 @@ pub fn confirm(id: &str) -> Result<(Report, i32), Failure> {
     if !systemd::is_root() {
         return Err(Failure::Refused("confirming a trial needs root".into()));
     }
+    crate::trial::validate_id(id)?;
     let dir = TrialDir::new(id);
     if !dir.state_path().exists() {
         return Err(Failure::Usage(format!(
@@ -117,6 +118,13 @@ pub fn confirm(id: &str) -> Result<(Report, i32), Failure> {
             let args = worker::confirm_unit_args(&state, true);
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             code = systemd::capture(Command::new("systemd-run").args(&args))?.code;
+            // A concurrent `confirm` may have created the unit right before our `systemd-run`.
+            if code != Some(exit::OK)
+                && code != Some(exit::PENDING)
+                && systemd::active_state(&confirm_unit).is_ok_and(|state| state == "activating")
+            {
+                wait_while_activating(&confirm_unit, None);
+            }
         }
     }
     if code == Some(exit::PENDING) {

@@ -202,17 +202,29 @@ pub fn seconds_left(timer: &str) -> Option<u64> {
     Some(next.saturating_sub(now).div_ceil(1_000_000))
 }
 
-/// `systemctl show` prints monotonic times as a timespan, e.g. `1h 2min 3.500s`.
+/// `systemctl show` prints monotonic times as a timespan, e.g. `1w 2d 3h 4min 5.500s`.
 fn parse_timespan_usec(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
     if let Ok(usec) = text.parse() {
         return Some(usec);
     }
     let mut total = 0f64;
+    let mut parts = 0usize;
     for part in text.split_whitespace() {
-        let split = part.find(|c: char| c.is_ascii_alphabetic())?;
+        let split = part.find(|c: char| !c.is_ascii_digit() && c != '.')?;
         let (number, unit) = part.split_at(split);
         let number: f64 = number.parse().ok()?;
+        if !number.is_finite() || number < 0.0 {
+            return None;
+        }
+        // Exact systemd `format_timespan` constants (USEC_PER_YEAR, USEC_PER_MONTH, ...).
         let factor = match unit {
+            "y" => 31_557_600e6,
+            "month" => 2_629_800e6,
+            "w" => 604_800e6,
             "d" => 86_400e6,
             "h" => 3_600e6,
             "min" => 60e6,
@@ -222,8 +234,9 @@ fn parse_timespan_usec(text: &str) -> Option<u64> {
             _ => return None,
         };
         total += number * factor;
+        parts += 1;
     }
-    Some(total as u64)
+    (parts > 0 && total.is_finite() && total >= 0.0).then_some(total as u64)
 }
 
 /// CLOCK_MONOTONIC, the clock of systemd's `…Monotonic` timestamps.
@@ -318,6 +331,19 @@ mod tests {
         assert_eq!(parse_timespan_usec("1234"), Some(1234));
         assert_eq!(parse_timespan_usec("1min 2.5s"), Some(62_500_000));
         assert_eq!(parse_timespan_usec("1h 1ms"), Some(3_600_001_000));
+        assert_eq!(parse_timespan_usec("500μs"), Some(500));
+        assert_eq!(
+            parse_timespan_usec("2w 1d 5s"),
+            Some((2 * 604_800 + 86_400 + 5) * 1_000_000)
+        );
+        assert_eq!(
+            parse_timespan_usec("1y 1month"),
+            Some((31_557_600 + 2_629_800) * 1_000_000)
+        );
+        assert_eq!(parse_timespan_usec(""), None);
+        assert_eq!(parse_timespan_usec("   "), None);
+        assert_eq!(parse_timespan_usec("-5s"), None);
+        assert_eq!(parse_timespan_usec("infinity"), None);
         assert_eq!(parse_timespan_usec("soon"), None);
     }
 }

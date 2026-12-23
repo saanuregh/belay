@@ -225,9 +225,13 @@ pub struct GrubEntry {
 
 /// GRUB: the menu entries of `grub.cfg`, submenus included, in order.
 pub fn grub_entries(cfg: &str) -> Vec<GrubEntry> {
+    enum Block {
+        Submenu(String),
+        MenuEntry,
+        Other,
+    }
     let mut entries = Vec::new();
-    // Open blocks: a submenu's title, or None for any other `{ … }`.
-    let mut blocks: Vec<Option<String>> = Vec::new();
+    let mut blocks: Vec<Block> = Vec::new();
     let mut top_items = 0;
     let mut current: Option<usize> = None;
     for line in cfg.lines() {
@@ -241,10 +245,16 @@ pub fn grub_entries(cfg: &str) -> Vec<GrubEntry> {
             if top {
                 top_items += 1;
             }
-            let mut path: Vec<String> = blocks.iter().flatten().cloned().collect();
+            let mut path: Vec<String> = blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Submenu(name) => Some(name.clone()),
+                    _ => None,
+                })
+                .collect();
             path.push(title.clone());
             if kind == "submenu" {
-                blocks.push(Some(title));
+                blocks.push(Block::Submenu(title));
             } else {
                 entries.push(GrubEntry {
                     path: path.join(">"),
@@ -252,12 +262,12 @@ pub fn grub_entries(cfg: &str) -> Vec<GrubEntry> {
                     top_index,
                 });
                 current = Some(entries.len() - 1);
-                blocks.push(None);
+                blocks.push(Block::MenuEntry);
             }
         } else if opens {
-            blocks.push(None);
+            blocks.push(Block::Other);
         } else if line == "}" {
-            if blocks.pop().flatten().is_none() {
+            if matches!(blocks.pop(), Some(Block::MenuEntry)) {
                 current = None;
             }
         } else if let Some(index) = current
@@ -275,7 +285,7 @@ pub fn grub_entries(cfg: &str) -> Vec<GrubEntry> {
 pub fn grub_default<'a>(cfg: &str, entries: &'a [GrubEntry]) -> Option<&'a GrubEntry> {
     let value = cfg.lines().find_map(|line| {
         let value = line.trim().strip_prefix("set default=")?;
-        (!value.contains('$')).then(|| value.trim_matches('"').to_string())
+        (!value.contains('$')).then(|| value.trim_matches(['"', '\'']).to_string())
     })?;
     match value.parse::<usize>() {
         Ok(index) => entries.iter().find(|entry| entry.top_index == Some(index)),
@@ -283,11 +293,13 @@ pub fn grub_default<'a>(cfg: &str, entries: &'a [GrubEntry]) -> Option<&'a GrubE
     }
 }
 
-/// The text between the first pair of double quotes.
+/// The text between the first pair of matching quotes (`"..."` or `'...'`).
 fn quoted(line: &str) -> Option<String> {
-    let start = line.find('"')? + 1;
-    let end = start + line[start..].find('"')?;
-    Some(line[start..end].to_string())
+    let start = line.find(['"', '\''])?;
+    let delimiter = line[start..].chars().next()?;
+    let rest = &line[start + delimiter.len_utf8()..];
+    let end = rest.find(delimiter)?;
+    Some(rest[..end].to_string())
 }
 
 /// A value of GRUB's environment block (`grubenv`), which `grub-editenv list` also prints.

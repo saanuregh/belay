@@ -8,6 +8,7 @@ use std::process::Command;
 use belay_host::Error;
 use belay_host::boot::LoaderKind;
 use belay_host::boot::files::{self, SystemdBootEntry};
+use belay_host::config::BelayConfig;
 
 use super::GRUB_CFG;
 use crate::systemd;
@@ -19,10 +20,32 @@ const GRUBENV: &str = "/boot/grub/grubenv";
 /// Where NixOS puts the EFI system partition, most common first.
 const ESP_CANDIDATES: [&str; 3] = ["/boot", "/efi", "/boot/efi"];
 
+fn esp_roots() -> Vec<String> {
+    let mut roots = Vec::new();
+    if let Ok(path) = std::env::var("SYSTEMD_ESP_PATH")
+        && !path.is_empty()
+    {
+        roots.push(path);
+    }
+    if let Ok(config) = BelayConfig::read(Path::new("/run/current-system"))
+        && let Some(path) = config.boot_loader.efi_sys_mount_point
+        && !path.is_empty()
+        && !roots.contains(&path)
+    {
+        roots.push(path);
+    }
+    for candidate in ESP_CANDIDATES {
+        if !roots.iter().any(|root| root == candidate) {
+            roots.push(candidate.to_string());
+        }
+    }
+    roots
+}
+
 fn esp_file(relative: &str) -> Option<String> {
-    ESP_CANDIDATES
-        .iter()
-        .map(|esp| format!("{esp}/{relative}"))
+    esp_roots()
+        .into_iter()
+        .map(|esp| format!("{}/{relative}", esp.trim_end_matches('/')))
         .find(|path| Path::new(path).exists())
 }
 
@@ -201,13 +224,16 @@ pub fn exhausted_entry(system: &str) -> Result<Option<String>, Error> {
         .map(|entry| entry.file_name))
 }
 
-/// Removes the entry boot counting gave up on, because NixOS keeps an entry file that exists: the
-/// next install writes it anew, with all its tries.
+/// Removes every entry boot counting gave up on for `system`, because NixOS keeps an entry file
+/// that exists: the next install writes it anew, with all its tries.
 pub(super) fn drop_exhausted_entry(system: &str) -> Result<(), Error> {
-    if let Some(name) = exhausted_entry(system)?
-        && let Some(path) = esp_file(&format!("{SYSTEMD_BOOT_ENTRIES}/{name}"))
-    {
-        fs::remove_file(&path).map_err(Error::io("remove", Path::new(&path)))?;
+    for entry in systemd_boot_entries()? {
+        if entry.exhausted()
+            && entry.system().as_deref() == Some(system)
+            && let Some(path) = esp_file(&format!("{SYSTEMD_BOOT_ENTRIES}/{}", entry.file_name))
+        {
+            fs::remove_file(&path).map_err(Error::io("remove", Path::new(&path)))?;
+        }
     }
     Ok(())
 }
