@@ -161,6 +161,7 @@ fn dispatch(args: &[String]) -> Outcome {
         "worker" | "confirm-unit" => {
             let id = options.positional()?;
             options.finish()?;
+            trial::validate_id(&id)?;
             let code = if command == "worker" {
                 worker::worker(&id)?
             } else {

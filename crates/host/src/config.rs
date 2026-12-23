@@ -35,7 +35,7 @@ pub struct BelayConfig {
 }
 
 /// The boot loader the system installs, as its NixOS options say.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BootLoader {
     pub kind: LoaderKind,
@@ -43,6 +43,9 @@ pub struct BootLoader {
     pub counting: bool,
     /// `boot.loader.efi.canTouchEfiVariables`, and EFI support for Limine.
     pub efi_variables: bool,
+    /// `boot.loader.efi.efiSysMountPoint`, when written by the engine module.
+    #[serde(default)]
+    pub efi_sys_mount_point: Option<String>,
 }
 
 /// A check is always a unit; script checks are generated `belay-check-<name>.service` units.
@@ -182,7 +185,7 @@ mod tests {
     fn reads_the_boot_loader() {
         let text = WRITTEN.replace(
             r#""version":1"#,
-            r#""version":1,"bootLoader":{"counting":false,"efiVariables":true,"kind":"limine"}"#,
+            r#""version":1,"bootLoader":{"counting":false,"efiSysMountPoint":"/efi","efiVariables":true,"kind":"limine"}"#,
         );
         assert_eq!(
             parse(&text).expect("parses").boot_loader,
@@ -190,6 +193,7 @@ mod tests {
                 kind: LoaderKind::Limine,
                 counting: false,
                 efi_variables: true,
+                efi_sys_mount_point: Some("/efi".into()),
             }
         );
     }

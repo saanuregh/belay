@@ -140,12 +140,18 @@ pub fn boot_default() -> Option<String> {
 }
 
 /// Whether the next boot starts `new`, whose system profile target is `target`: it is staged, or,
-/// with nothing staged, `target` is the boot default.
+/// with nothing staged, the loader's default entry starts `new` (or, when the loader cannot be
+/// read, the boot default falls back to `target`).
 pub fn boots_next(new: &str, target: &str) -> bool {
-    match staged() {
-        Some(staged) => staged.system == new,
-        None => boot_default().as_deref() == Some(target),
+    if let Some(staged) = staged() {
+        return staged.system == new;
     }
+    let kind = BelayConfig::read(Path::new("/run/current-system"))
+        .map_or(LoaderKind::Other, |config| config.boot_loader.kind);
+    if let Ok(Some(default)) = default_system(kind) {
+        return default == new;
+    }
+    boot_default().as_deref() == Some(target)
 }
 
 /// Whether a kept system ran here and passed its checks.
@@ -226,7 +232,7 @@ pub fn keep(
         return finish(new, report, true);
     }
     report.proof = commit(new, target, kind, environment)?;
-    if plan.boot_change && report.protection == Protection::Counting {
+    if changes_boot && report.protection == Protection::Counting {
         let name = counted_entry(new)?;
         report.armed = name.is_some();
         report.staged = Some(new.to_string());

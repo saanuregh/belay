@@ -94,6 +94,15 @@ pub fn worker(id: &str) -> Result<i32, Error> {
     if dir.decision()?.is_some() {
         return Ok(0);
     }
+    if activation == Activation::Exited(belay_protocol::exit::NEEDS_REBOOT) {
+        return refuse(
+            &dir,
+            state,
+            RefusalReason::InitInterface,
+            "the init interface changed; nothing was activated, the new system needs a reboot"
+                .into(),
+        );
+    }
     // The confirm timer is active before the activation timer stops, so a timer always runs.
     systemd::systemctl(&["start", "--", &units::rollback_confirm_timer(id)])?;
     systemd::stop(&[&units::rollback_activation_timer(id)])?;
@@ -105,7 +114,12 @@ pub fn worker(id: &str) -> Result<i32, Error> {
     let mut acted = false;
     while dir.decision()?.is_none() {
         let round = Instant::now();
-        let (samples, outputs) = sample(&required, Some(&dir.file(RUNNING_CHECK_FILE)), None);
+        // Skip sampling checks when activation already failed so rollback starts at once.
+        let (samples, outputs) = if activation == Activation::Exited(0) {
+            sample(&required, Some(&dir.file(RUNNING_CHECK_FILE)), None)
+        } else {
+            (Vec::new(), BTreeMap::new())
+        };
         let failed = match systemd::failed_units() {
             Ok(failed) => failed,
             Err(error) => {
@@ -206,6 +220,7 @@ fn refuse(
     }
     eprintln!("belay-host: refused: {output}");
     state.message = Some("nothing was activated".into());
+    let mut keep_failed = false;
     // A `switch` whose init interface changed takes effect at the next boot: kept for it, staged
     // behind a one-time entry when the protection defers, as `--goal boot` does.
     if reason == RefusalReason::InitInterface && state.goal == Goal::Switch {
@@ -225,14 +240,19 @@ fn refuse(
                     "nothing was activated; {} is the boot default from the next boot",
                     state.new
                 ),
-                Err(error) => format!(
-                    "nothing was activated, and {} could not be kept for the next boot: {error}",
-                    state.new
-                ),
+                Err(error) => {
+                    keep_failed = true;
+                    format!(
+                        "nothing was activated, and {} could not be kept for the next boot: {error}",
+                        state.new
+                    )
+                }
             },
         );
     }
-    state.refusal = Some(Refusal { reason, output });
+    // When keeping for the next boot failed, leave `refusal` unset so callers report needs-human
+    // (exit 4) with the error message rather than claiming the system was staged.
+    state.refusal = (!keep_failed).then_some(Refusal { reason, output });
     state.phase = Phase::RolledBack;
     dir.write_state(&state)?;
     Ok(0)
@@ -265,6 +285,16 @@ pub fn sample(
     (samples, outputs)
 }
 
+struct RunningCheckGuard<'a>(Option<&'a Path>);
+
+impl Drop for RunningCheckGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(file) = self.0 {
+            let _ = fs::remove_file(file);
+        }
+    }
+}
+
 fn sample_one(
     check: &CheckConfig,
     running: Option<&Path>,
@@ -280,6 +310,7 @@ fn sample_one(
             fs::write(file, format!("{unit}\n"))
                 .map_err(|e| Error::io("write", file)(e).to_string())?;
         }
+        let _guard = RunningCheckGuard(running);
         let cursor = systemd::journal_cursor();
         systemd::start_and_wait(unit, limit).map_err(|e| e.to_string())?;
         if let Some(cursor) = cursor {
@@ -288,9 +319,6 @@ fn sample_one(
         let shown = systemd::show(unit, checks::PROPERTIES);
         // The verdict is read; a unit left failed would only look like a problem of its own.
         reset_failed(unit);
-        if let Some(file) = running {
-            fs::remove_file(file).map_err(|e| Error::io("remove", file)(e).to_string())?;
-        }
         properties = shown.map_err(|e| e.to_string())?;
     }
     checks::sample(&check.name, unit, &properties)

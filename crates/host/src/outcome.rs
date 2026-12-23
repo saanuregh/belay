@@ -29,6 +29,8 @@ pub struct RollbackRecord {
     pub lock_acquired: bool,
     /// Every `afterRollback` hook passed.
     pub hooks_ok: bool,
+    /// Restoring the profile and boot default succeeded (or was not needed).
+    pub boot_ok: bool,
     pub failed_units: Vec<String>,
     /// It rebooted the host because the rollback failed.
     pub rebooted: bool,
@@ -36,13 +38,17 @@ pub struct RollbackRecord {
 
 impl RollbackRecord {
     pub fn parse(text: &str) -> RollbackRecord {
-        let mut record = RollbackRecord::default();
+        let mut record = RollbackRecord {
+            boot_ok: true,
+            ..RollbackRecord::default()
+        };
         for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
             match key {
                 "exit" => record.exit = value.parse().ok(),
                 "lock" => record.lock_acquired = value == "acquired",
                 "hooks" => record.hooks_ok = value == "ok",
-                "failed" if !is_login_session(value) => {
+                "boot" => record.boot_ok = value == "ok",
+                "failed" if !value.is_empty() && !is_login_session(value) => {
                     record.failed_units.push(value.to_string());
                 }
                 "reboot" => record.rebooted = value == "yes",
@@ -52,9 +58,10 @@ impl RollbackRecord {
         record
     }
 
-    /// The old system was activated without a failed unit and every hook passed.
+    /// The old system was activated without a failed unit, every hook passed, and the profile and
+    /// boot default were restored when needed.
     pub fn clean(&self) -> bool {
-        self.exit == Some(0) && self.lock_acquired && self.hooks_ok
+        self.exit == Some(0) && self.lock_acquired && self.hooks_ok && self.boot_ok
     }
 
     pub fn report(&self) -> RollbackReport {
@@ -169,6 +176,7 @@ mod tests {
                 exit: Some(4),
                 lock_acquired: true,
                 hooks_ok: true,
+                boot_ok: true,
                 failed_units: vec!["a.service".into(), "b.service".into()],
                 rebooted: false,
             }
@@ -177,6 +185,12 @@ mod tests {
         assert!(RollbackRecord::parse(CLEAN).clean());
         assert!(!RollbackRecord::parse("exit=0\nlock=never\nhooks=ok\n").clean());
         assert!(!RollbackRecord::parse("exit=0\nlock=acquired\nhooks=failed\n").clean());
+        assert!(!RollbackRecord::parse("exit=0\nlock=acquired\nhooks=ok\nboot=failed\n").clean());
+        assert!(
+            RollbackRecord::parse("exit=0\nlock=acquired\nhooks=ok\nfailed=\n")
+                .failed_units
+                .is_empty()
+        );
         let killed = RollbackRecord::parse("exit=KILL\nlock=unknown\nhooks=ok\nreboot=yes\n");
         assert_eq!(killed.exit, None);
         assert!(killed.rebooted && !killed.clean());

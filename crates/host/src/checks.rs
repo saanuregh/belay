@@ -103,9 +103,17 @@ pub fn sample(
     let (n_restarts, active_enter_mono) = if kind == CheckKind::Missing {
         (0, 0)
     } else {
-        let restarts = number("NRestarts")?;
-        let restarts = u32::try_from(restarts)
-            .map_err(|error| format!("{unit}: NRestarts={restarts}: {error}"))?;
+        let restarts = match properties.get("NRestarts") {
+            Some(value) => {
+                let value = value
+                    .parse::<u64>()
+                    .map_err(|error| format!("{unit}: NRestarts={value}: {error}"))?;
+                u32::try_from(value)
+                    .map_err(|error| format!("{unit}: NRestarts={value}: {error}"))?
+            }
+            // Non-service units (.socket, .target, .mount, ...) have no NRestarts property.
+            None => 0,
+        };
         (restarts, number("ActiveEnterTimestampMonotonic")?)
     };
     let state = match kind {
@@ -280,6 +288,16 @@ mod tests {
             sample.state,
             CheckState::Failed("gone.service is not-found".into())
         );
+    }
+
+    #[test]
+    fn non_service_units_without_n_restarts_pass() {
+        let target = "LoadState=loaded\nActiveState=active\nSubState=active\nActiveEnterTimestampMonotonic=32584565\n";
+        let sampled = sample("net", "network-online.target", &show(target)).expect("sample");
+        assert_eq!(sampled.kind, CheckKind::LongRunning);
+        assert_eq!(sampled.state, CheckState::Passed);
+        assert_eq!(sampled.n_restarts, 0);
+        assert_eq!(sampled.active_enter_mono, 32584565);
     }
 
     #[test]

@@ -42,8 +42,20 @@ pub(super) fn arm(arm: Arm) -> Result<TrialDir, Failure> {
             .into());
         }
     }
+    // Validate rollback hook unit files before pruning earlier trials or creating any runtime state.
+    worker::hooks(&arm.new, &arm.config.hooks.after_rollback, "validate")?;
     prune()?;
     let dir = new_trial_dir()?;
+    match arm_into(&dir, &arm, old_tools) {
+        Ok(()) => Ok(dir),
+        Err(error) => {
+            cleanup(&dir);
+            Err(error)
+        }
+    }
+}
+
+fn arm_into(dir: &TrialDir, arm: &Arm, old_tools: String) -> Result<(), Failure> {
     let id = dir.id.clone();
     let state = TrialState {
         state_version: STATE_VERSION,
@@ -52,7 +64,7 @@ pub(super) fn arm(arm: Arm) -> Result<TrialDir, Failure> {
         goal: arm.options.goal,
         confirm: arm.options.confirm,
         specialisation: arm.options.specialisation.clone(),
-        parent: arm.parent,
+        parent: arm.parent.clone(),
         old: arm.old.clone(),
         new: arm.new.clone(),
         skip_activation: arm.result == ResultKind::Unconfirmed,
@@ -68,8 +80,8 @@ pub(super) fn arm(arm: Arm) -> Result<TrialDir, Failure> {
         refusal: None,
     };
     dir.write_state(&state)?;
-    gc_root(&dir, "old", &arm.old)?;
-    gc_root(&dir, "new", &arm.new)?;
+    gc_root(dir, "old", &arm.old)?;
+    gc_root(dir, "new", &arm.new)?;
 
     let rollback = script::Rollback {
         id: id.clone(),
@@ -127,7 +139,32 @@ pub(super) fn arm(arm: Arm) -> Result<TrialDir, Failure> {
             &id,
         ],
     )?;
-    Ok(dir)
+    Ok(())
+}
+
+/// Undoes any partial trial state when arming fails before the worker starts.
+fn cleanup(dir: &TrialDir) {
+    let id = &dir.id;
+    let unit_names = [
+        units::trial_service(id),
+        units::rollback_service(id),
+        units::rollback_activation_timer(id),
+        units::rollback_confirm_timer(id),
+    ];
+    let names: Vec<&str> = unit_names.iter().map(String::as_str).collect();
+    let _ = systemd::stop(&names);
+    let _ = systemd::capture(
+        Command::new("systemctl")
+            .args(["reset-failed", "--"])
+            .args(&names),
+    );
+    for name in &unit_names[1..] {
+        let _ = remove_if_present(&Path::new(UNIT_DIR).join(name));
+    }
+    for name in ["old", "new"] {
+        let _ = remove_if_present(&Path::new(GC_ROOTS).join(format!("belay-{id}-{name}")));
+    }
+    let _ = fs::remove_dir_all(&dir.path);
 }
 
 /// A new directory named by the UTC time, with a suffix when a trial started in the same second.

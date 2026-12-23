@@ -249,6 +249,27 @@ pub fn switch_command(toplevel: &str, action: &str, environment: &[(String, Stri
     command
 }
 
+/// Rejects trial IDs that could escape `/run/belay` or inject unit-name syntax.
+pub fn validate_id(id: &str) -> Result<(), Failure> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(Failure::Usage(format!("invalid trial ID `{id}`")));
+    }
+    Ok(())
+}
+
+fn validate_specialisation(name: &str) -> Result<(), Failure> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(Failure::Usage(format!(
+            "invalid specialisation name `{name}`"
+        )));
+    }
+    Ok(())
+}
+
 fn resolve_new(
     toplevel: &Path,
     specialisation: Option<&str>,
@@ -261,6 +282,7 @@ fn resolve_new(
     match specialisation {
         None => Ok((canonical(toplevel)?, None)),
         Some(name) => {
+            validate_specialisation(name)?;
             let path = toplevel.join("specialisation").join(name);
             if !path.exists() {
                 return Err(Failure::Usage(format!(
@@ -445,4 +467,23 @@ pub fn recorded_environment() -> Vec<(String, String)> {
                 .map(|value| (name.to_string(), value))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_trial_ids_and_specialisations() {
+        assert!(validate_id("20261221T101500Z").is_ok());
+        assert!(validate_id("20261221T101500Z-2").is_ok());
+        for bad in ["", ".", "..", "../etc", "/tmp/x", "a/b", "a b", "a;b"] {
+            assert!(validate_id(bad).is_err(), "{bad}");
+        }
+        assert!(validate_specialisation("next").is_ok());
+        assert!(validate_specialisation("my.spec-1").is_ok());
+        for bad in ["", ".", "..", "../other", "/tmp/evil", "a/b"] {
+            assert!(validate_specialisation(bad).is_err(), "{bad}");
+        }
+    }
 }

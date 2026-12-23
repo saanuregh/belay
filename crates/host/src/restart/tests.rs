@@ -183,3 +183,26 @@ fn a_system_that_never_ran_is_owed_a_restart_even_when_nothing_else_differs() {
         [Reason::Kernel]
     );
 }
+
+#[test]
+fn dangling_symlinks_in_units_and_modprobe_do_not_crash() {
+    use std::os::unix::fs::symlink;
+    let dir = std::env::temp_dir().join(format!("belay-dangling-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let a = dir.join("a");
+    let b = dir.join("b");
+    for root in [&a, &b] {
+        fs::create_dir_all(root.join("etc/systemd/system")).unwrap();
+        fs::create_dir_all(root.join("etc/modprobe.d")).unwrap();
+        symlink(
+            "/nonexistent/unit",
+            root.join("etc/systemd/system/broken.service"),
+        )
+        .unwrap();
+    }
+    symlink("/nonexistent/old", a.join("etc/modprobe.d/bad.conf")).unwrap();
+    symlink("/nonexistent/new", b.join("etc/modprobe.d/bad.conf")).unwrap();
+    let reasons = restart_reasons(&a, &b, &everything_runs).expect("handles dangling symlinks");
+    assert_eq!(reasons, [Reason::ModuleOptions]);
+    fs::remove_dir_all(&dir).unwrap();
+}

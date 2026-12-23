@@ -278,10 +278,42 @@ let
       !(refuses (enabledWith {
         boot.protection = "grub-reboot";
       }));
+    "boot check waits for custom efiSysMountPoint" =
+      let
+        customEsp = eval [
+          {
+            belay.enable = true;
+            boot.loader.efi.efiSysMountPoint = "/esp";
+          }
+        ];
+      in
+      builtins.elem "/esp" customEsp.systemd.services.belay-boot-check.unitConfig.RequiresMountsFor;
+    "kexec protection puts kexec-tools on the engine PATH" =
+      let
+        withKexec = eval [
+          {
+            belay = {
+              enable = true;
+              boot.protection = "kexec";
+            };
+            boot.kernelParams = [ "panic=10" ];
+          }
+        ];
+      in
+      lib.hasInfix (builtins.unsafeDiscardStringContext "${pkgs.kexec-tools}/bin") (
+        builtins.unsafeDiscardStringContext withKexec.system.systemBuilderCommands
+      );
   };
 
   failures = lib.attrNames (lib.filterAttrs (_: ok: !ok) expectations);
   configFile = enabled.system.build.belayConfig;
+  customEspConfig =
+    (eval [
+      {
+        belay.enable = true;
+        boot.loader.efi.efiSysMountPoint = "/esp";
+      }
+    ]).system.build.belayConfig;
 in
 pkgs.runCommand "belay-options" { nativeBuildInputs = [ pkgs.jq ]; } ''
   ${lib.concatMapStrings (f: "echo ${lib.escapeShellArg "FAIL: ${f}"}\n") failures}
@@ -291,9 +323,11 @@ pkgs.runCommand "belay-options" { nativeBuildInputs = [ pkgs.jq ]; } ''
     and .activationTimeout == 300 and .timeout == 180 and .stableSeconds == 15
     and .failedUnits == "fail" and .rollbackFailure == "reboot" and .bootProtection == "auto"
     and .bootCheckTimeout == 300 and .shimConfirm == "self" and .restartTriggers == {}
+    and .bootLoader.efiSysMountPoint == "/boot"
     and .checks == [{"name":"app","required":true,"unit":"app.service"},{"name":"site","required":false,"unit":"belay-check-site.service"},{"name":"wan","required":true,"unit":"belay-check-wan.service"}]
     and .hooks == {"beforeTrial":["belay-hook-beforeTrial-snapshot.service"],"afterConfirm":[],"afterRollback":[]}
     and .switchBefore == [{"name":"settings","command":["sync-settings","--ask"]}]
   ' ${configFile} >/dev/null || { echo "FAIL: belay.json content"; cat ${configFile}; exit 1; }
+  jq -e '.bootLoader.efiSysMountPoint == "/esp"' ${customEspConfig} >/dev/null || { echo "FAIL: custom efiSysMountPoint"; cat ${customEspConfig}; exit 1; }
   touch $out
 ''

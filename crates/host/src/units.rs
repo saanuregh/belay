@@ -97,6 +97,26 @@ impl UnitFile {
     pub fn apply(&mut self, text: &str) {
         let mut section: Option<String> = None;
         let mut pending = String::new();
+        let mut apply_line = |line: &str| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                return;
+            }
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                section = Some(name.to_string());
+                return;
+            }
+            let (Some(section), Some((key, value))) = (&section, line.split_once('=')) else {
+                return;
+            };
+            let keys = self.sections.entry(section.clone()).or_default();
+            let (key, value) = (key.trim(), value.trim());
+            if value.is_empty() {
+                keys.remove(key);
+            } else {
+                keys.insert(key.to_string(), value.to_string());
+            }
+        };
         for raw in text.lines() {
             // A trailing backslash continues the line.
             if let Some(start) = raw.strip_suffix('\\') {
@@ -106,24 +126,10 @@ impl UnitFile {
             }
             pending.push_str(raw);
             let line = std::mem::take(&mut pending);
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                continue;
-            }
-            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-                section = Some(name.to_string());
-                continue;
-            }
-            let (Some(section), Some((key, value))) = (&section, line.split_once('=')) else {
-                continue;
-            };
-            let keys = self.sections.entry(section.clone()).or_default();
-            let (key, value) = (key.trim(), value.trim());
-            if value.is_empty() {
-                keys.remove(key);
-            } else {
-                keys.insert(key.to_string(), value.to_string());
-            }
+            apply_line(&line);
+        }
+        if !pending.is_empty() {
+            apply_line(&pending);
         }
     }
 
@@ -167,6 +173,8 @@ mod tests {
         assert_eq!(unit.get("Unit", "X"), None);
         assert_eq!(unit.get("Service", "ExecStart"), Some("/bin/c    --flag"));
         assert_eq!(unit.get("Service", "User"), None);
+        let trailing = UnitFile::parse("[Service]\nX-RestartIfChanged=false\\");
+        assert!(trailing.held_back());
     }
 
     #[test]
