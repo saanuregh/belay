@@ -58,13 +58,26 @@ pub struct Resolved {
     pub warnings: Vec<String>,
 }
 
-/// The warning on the first deploy that adds belay.
+/// The warning on the first deploy that adds belay, where a later restart can be protected.
 pub const NOT_PROTECTED_YET: &str = "this restart is not protected yet: the booted system has no belay engine; the next one will be";
 
 /// Resolves the configured protection against the host. A method the host cannot use resolves to
-/// `none` with a warning saying why. `auto` tries `counting`, `oneshot` (systemd-boot or Limine),
-/// then `grub-reboot`, and never `kexec`.
+/// `none` with a warning saying why, and so does one that must wait for the engine to have booted.
 pub fn resolve_protection(wanted: Protection, facts: &LoaderFacts) -> Resolved {
+    let usable = usable_protection(wanted, facts);
+    if facts.booted_engine || usable.protection == Protection::None {
+        return usable;
+    }
+    Resolved {
+        protection: Protection::None,
+        defers: false,
+        warnings: vec![NOT_PROTECTED_YET.into()],
+    }
+}
+
+/// What the host can use once its booted system has the engine. `auto` tries `counting`, `oneshot`
+/// (systemd-boot or Limine), then `grub-reboot`, and never `kexec`.
+fn usable_protection(wanted: Protection, facts: &LoaderFacts) -> Resolved {
     let counting = facts.loader == LoaderKind::SystemdBoot && facts.counting_enabled;
     let oneshot = matches!(facts.loader, LoaderKind::SystemdBoot | LoaderKind::Limine)
         && facts.efi_vars_writable;
@@ -73,10 +86,6 @@ pub fn resolve_protection(wanted: Protection, facts: &LoaderFacts) -> Resolved {
     let mut warnings = Vec::new();
     let protection = match wanted {
         Protection::None => Protection::None,
-        _ if !facts.booted_engine => {
-            warnings.push(NOT_PROTECTED_YET.into());
-            Protection::None
-        }
         Protection::Auto if counting => Protection::Counting,
         Protection::Auto if oneshot => Protection::Oneshot,
         Protection::Auto if grub_reboot => Protection::GrubReboot,

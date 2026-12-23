@@ -196,12 +196,31 @@ fn a_booted_system_without_the_engine_is_not_protected_yet() {
         booted_engine: false,
         ..counting()
     };
-    for wanted in [P::Auto, P::Counting, P::Oneshot, P::Kexec] {
+    for wanted in [P::Auto, P::Counting, P::Oneshot] {
         let resolved = resolve_protection(wanted, &first);
         assert_eq!(resolved.protection, P::None, "{wanted:?}");
+        assert!(!resolved.defers, "{wanted:?}");
         assert_eq!(resolved.warnings, [NOT_PROTECTED_YET], "{wanted:?}");
     }
     assert!(resolve_protection(P::None, &first).warnings.is_empty());
+}
+
+#[test]
+fn a_booted_system_without_the_engine_promises_no_protection_the_host_cannot_have() {
+    for (wanted, loader) in [
+        (P::Auto, LoaderKind::Limine),
+        (P::Auto, LoaderKind::SystemdBoot),
+        (P::Auto, LoaderKind::Extlinux),
+        (P::Kexec, LoaderKind::Extlinux),
+    ] {
+        let first = LoaderFacts {
+            booted_engine: false,
+            ..facts(loader)
+        };
+        let later = resolve_protection(wanted, &facts(loader));
+        assert_eq!(later.protection, P::None, "{wanted:?} {loader:?}");
+        assert_eq!(resolve_protection(wanted, &first), later);
+    }
 }
 
 #[test]

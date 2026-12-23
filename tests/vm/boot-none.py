@@ -1,9 +1,9 @@
-# No boot protection: the first deploy that adds belay says the restart is not protected yet, and
+# No boot protection: the first deploy that adds belay says so without promising it for later, and
 # `none` (chosen, or `auto` where the loader offers nothing) commits the new system as the default
 # at once and restarts with a plain reboot.
 # ruff: noqa: F821
 
-with subtest("the first deploy that adds belay is not protected yet"):
+with subtest("the first deploy that adds belay says why the host cannot be protected"):
     machine.start(allow_reboot=True)
     machine.wait_for_unit("multi-user.target")
     machine.fail("test -e /run/current-system/belay.json")
@@ -11,7 +11,8 @@ with subtest("the first deploy that adds belay is not protected yet"):
     trial(adopt)
     report = status()
     assert report["boot"]["protection"] == "none", report
-    assert any("not protected yet" in w for w in report["boot"]["warnings"]), report
+    assert len(report["boot"]["warnings"]) == 1, report
+    assert "EFI variables" in report["boot"]["warnings"][0], report
     assert report["boot"].get("staged") is None, report
     assert systemd_boot_default() == adopt
     assert profile() == adopt

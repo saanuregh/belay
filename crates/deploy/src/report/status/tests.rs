@@ -121,6 +121,29 @@ fn notes_name_only_what_needs_attention() {
 }
 
 #[test]
+fn an_unprotected_boot_is_noted_only_while_a_restart_is_needed() {
+    let boot = |warnings: &[&str]| json!({"protection": "none", "resolved_from": "auto", "armed": false, "warnings": warnings});
+    let why =
+        "no boot protection: Limine takes one-time entries only through writable EFI variables";
+    assert_eq!(noted(json!({"boot": boot(&[why])})), "");
+    let details = render(
+        &[machine("gw", report(json!({"boot": boot(&[why])})))],
+        true,
+    );
+    assert!(details.contains(why), "{details}");
+    let kernel = json!({"needed": true, "reasons": [{"kind": "kernel"}]});
+    assert_eq!(
+        noted(json!({"boot": boot(&[why]), "restart": kernel})),
+        "kernel changed; boot warning; see `-v`"
+    );
+    assert_eq!(
+        noted(json!({"boot": boot(&[why, "/s failed its boot check"])})),
+        "boot warning; see `-v`",
+        "a failed boot is always noted"
+    );
+}
+
+#[test]
 fn details_follow_the_table_for_each_machine_that_was_read() {
     let mut full = trial("confirmed", json!({}));
     full["boot"] = json!({"protection": "oneshot", "armed": false});

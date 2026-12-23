@@ -1,6 +1,6 @@
 //! What `belay status` prints: a row per machine, with `-v` its details below, or a `--json` line.
 
-use belay_protocol::{BootCheckState, Phase, Report, TrialReport, exit};
+use belay_protocol::{BootCheckState, BootReport, Phase, Protection, Report, TrialReport, exit};
 use serde_json::json;
 
 use super::{table, word};
@@ -136,7 +136,7 @@ fn notes(report: &Report) -> Vec<String> {
     if report
         .boot
         .as_ref()
-        .is_some_and(|boot| !boot.warnings.is_empty())
+        .is_some_and(|boot| boot.warnings.len() > usize::from(unprotected_but_idle(report, boot)))
     {
         notes.push("boot warning; see `-v`".to_string());
     }
@@ -150,6 +150,14 @@ fn notes(report: &Report) -> Vec<String> {
         )),
     }
     notes
+}
+
+/// Whether one of the boot warnings only says why this host has no protection, while no restart is
+/// needed. The engine gives exactly one when the configured protection resolves to `none`.
+fn unprotected_but_idle(report: &Report, boot: &BootReport) -> bool {
+    boot.protection == Protection::None
+        && boot.resolved_from.is_some()
+        && restart_owed(report).is_none()
 }
 
 /// Whether a trial that is over left the old system as it was: refused before it changed anything,
