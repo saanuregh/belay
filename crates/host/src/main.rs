@@ -391,7 +391,9 @@ fn render_report(report: &Report, lines: &[String], styled: bool) -> String {
         }
     }
 
-    if let Some(checks) = &report.checks {
+    if lines.is_empty()
+        && let Some(checks) = &report.checks
+    {
         for check in checks {
             push_check(&mut out, check, styled);
         }
@@ -528,5 +530,11 @@ mod tests {
         let styled = render_report(&report, &[], true);
         assert!(styled.contains('\x1b'));
         assert!(styled.contains("backup.service"));
+
+        // When `belay-host check` supplies pre-formatted per-unit `lines`, `report.checks` is not
+        // printed a second time.
+        let with_lines = render_report(&report, &["web (nginx.service): passed".into()], false);
+        assert_eq!(with_lines.matches("nginx.service").count(), 1);
+        assert!(!with_lines.contains("check web: passed"), "{with_lines}");
     }
 }
