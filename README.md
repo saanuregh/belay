@@ -162,10 +162,12 @@ The settings name programs that belay runs on your machine, so `belay --flake RE
 
 ### Installing the command
 
-Add `belay.packages.<system>.default` to your machine's packages (dynamic bash, zsh, and fish
-completions are installed automatically; print or install completions for `bash`, `zsh`, `fish`,
-`nu`, `elvish`, or `powershell` with `belay completions <shell> [--install]`). To use it from any
-folder, name your flake once:
+Add `belay.packages.<system>.default` to your machine's packages. `belay` is a single
+self-contained binary with live Nix build graphs (`rom`) and structured package diffs (`dix`)
+compiled in — no separate tools are required. Dynamic bash, zsh, and fish completions and the
+`man belay` manual page are installed automatically; print or install completions for `bash`,
+`zsh`, `fish`, `nu`, `elvish`, or `powershell` with `belay completions <shell> [--install]`. To
+use it from any folder, name your flake once:
 
 ```nix
 environment.variables.BELAY_FLAKE = "/home/me/infra";
@@ -235,40 +237,49 @@ web-1        -         -          -        unreachable
 For other hosts:
 
 ```text
-belay plan    SEL…|--all            what would happen, per wave, and which hosts would change
-belay build   SEL…|--all            build and copy, change nothing
-belay deploy  SEL…|--all [--ask]    build, copy, try, confirm or roll back, wave by wave
-belay restart SEL…                  a protected restart into a staged system
-belay confirm HOST / rollback HOST  settle a trial by hand
-belay exec    SEL… [--sudo] -- CMD  run a command on hosts
+belay plan    SEL…|--all [--diff]          what would happen, per wave, and which hosts would change
+belay build   SEL…|--all                   build and copy, change nothing
+belay deploy  SEL…|--all|--pick [--ask]    build, copy, try, confirm or roll back, wave by wave
+belay restart SEL…|--pick                  a protected restart into a staged system
+belay confirm HOST / rollback HOST         settle a trial by hand
+belay exec    SEL… [--sudo] -- CMD         run a command on hosts
 ```
 
 Utilities & global options:
 
 ```text
-belay help [COMMAND]                           detailed help (or `belay <cmd> --help` / `-h`)
+belay help [COMMAND]                           detailed help (or `belay <cmd> --help` / `-h`, `man belay`)
 belay completions <shell> [--install]          print or install dynamic shell completions
 belay --version                                print version and protocol number
 ```
 
-- **`--ask`** on `belay deploy` previews the rollout plan (waves, changes, build side, boot protection)
-  and asks for confirmation before collecting sudo passwords, building, or activating.
+- **Built-in Nix build graphs & package diffs**: `rom` (live build dependency graphs) and `dix`
+  (package version diffs and closure size deltas) are compiled directly into `belay`. Local
+  switches, local builds, and local-lane fleet builds stream live build graphs on a TTY; `switch`,
+  `build`, `rollback`, `plan --diff`, and `deploy --ask` render structured package diffs (pass `-v`
+  for full minor size/count diffs).
+- **Interactive prompts & fuzzy pickers**: **`belay deploy --ask`** previews the rollout plan (plus
+  package diffs for locally present closures) and confirms before collecting sudo passwords,
+  building, or activating. **`belay deploy --pick`** (`-p`), **`belay restart --pick`** (`-p`), and
+  **`belay rollback --pick`** (`-p`) open `COLORFGBG`-aware interactive fuzzy pickers.
 - **Colors, diagnostics & hierarchical live progress**: on a terminal, belay renders styled
-  `comfy-table` tables, structured `miette` diagnostics with error codes and help footers,
-  hierarchical `Wave → Host` live progress trees (with OSC 9;4 terminal progress bars in Ghostty,
-  VS Code, VTE, and Windows Terminal) during parallel deploys, restarts, and check waits, and
-  adaptive light/dark interactive pickers (`belay rollback --pick`). Respects `NO_COLOR`,
-  `CLICOLOR_FORCE`, `TERM=dumb`, `CLX_NO_PROGRESS`, and `--color auto|always|never`. Piped output
-  and `--json` stay plain and broken-pipe safe.
-- **Typo hints & completions**: mistyped commands, flags, host names, and `@tags` suggest the
-  closest match. Dynamic shell completions work across `bash`, `zsh`, `fish`, `nu`, `elvish`, and
-  `powershell`, and `belay __usage_spec__` exports the CLI's portable KDL spec.
+  `comfy-table` tables, wrapped `-v` details with clickable OSC 8 `file://` store-path links,
+  structured `miette` diagnostics with error codes, highlighted CLI token spans, and help footers,
+  and hierarchical `Wave → Host` live progress trees (with OSC 9;4 terminal progress bars in
+  Ghostty, VS Code, VTE, and Windows Terminal) during parallel deploys, restarts, and check waits.
+  Respects `NO_COLOR`, `CLICOLOR_FORCE`, `TERM=dumb`, `CLX_NO_PROGRESS`, and
+  `--color auto|always|never`. Piped output and `--json` stay plain and broken-pipe safe.
+- **Typo hints & dynamic completions**: mistyped commands, flags, host names, and `@tags` suggest
+  the closest match. Dynamic shell completions complete local generation numbers on
+  `belay rollback --to <TAB>` and cached hosts/`@tags` on selector arguments across `bash`, `zsh`,
+  `fish`, `nu`, `elvish`, and `powershell`, and `belay __usage_spec__` exports the CLI's portable
+  KDL spec.
 
 `belay plan` says `none` under `change` when a deploy would find nothing to do on the host. It compares
 with the flake as it is, or with `requireCommitted` its last commit, without what `beforeBuild` hooks
 change. When it cannot tell, it says `unknown` and exits 1.
 
-`SEL` is a host name, a glob with `*`, or `@tag`. `--json` prints one JSON line per host, then a
+`SEL` is a host name, a glob (`*`, `?`), or `@tag`. `--json` prints one JSON line per host, then a
 summary. Exit codes: 0 as wanted (a needed restart is reported, not a failure), 1 failed and
 cleanly back, 2 usage, 3 refused before any change, 4 needs a human, 130 interrupted.
 
@@ -295,4 +306,8 @@ also accepts `--help` and `--version`.
 
 ## License
 
-MIT
+- The `belay` CLI (`crates/deploy`) is licensed under [`GPL-3.0-only`](LICENSE-GPL-3.0) (it embeds
+  [`dix`](https://github.com/manic-systems/dix) [`GPL-3.0-only`] and
+  [`rom`](https://github.com/manic-systems/rom) [`EUPL-1.2`]).
+- The on-host engine (`crates/host`), wire protocol (`crates/protocol`), and NixOS modules are
+  licensed under [`MIT`](LICENSE).
