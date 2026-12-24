@@ -77,7 +77,7 @@ impl Trial<'_> {
         match engine::call(self.session, self.name(), connection, self.new, args, root) {
             Ok(answer) => Some(answer),
             Err(error) => {
-                eprintln!("belay: {}: {error}", self.name());
+                progress::log_stderr(&format!("belay: {}: {error}", self.name()));
                 None
             }
         }
@@ -143,11 +143,11 @@ impl Trial<'_> {
                 None => self.needs_human(start.report, "the engine started no trial"),
             },
             (Some(exit::NEEDS_REBOOT), _) if goal == DeployGoal::Switch => {
-                eprintln!(
+                progress::log_stderr(&format!(
                     "belay: {}: the new system takes effect only after a reboot; staging it \
                      with `--goal boot`",
                     self.name()
-                );
+                ));
                 self.drive(DeployGoal::Boot)
             }
             // `start` without `--wait` never exits 1: that is sudo or the login refusing.
@@ -286,7 +286,11 @@ impl Trial<'_> {
             Ok(output) if output.success() => {}
             Ok(output) => {
                 let why = format!("a fresh login with sudo failed ({})", output.status());
-                eprintln!("belay: {}: {why}: {}", self.name(), output.stderr.trim());
+                progress::log_stderr(&format!(
+                    "belay: {}: {why}: {}",
+                    self.name(),
+                    output.stderr.trim()
+                ));
                 return Err(why);
             }
             Err(error) => return Err(format!("a fresh login failed: {error}")),
@@ -301,7 +305,7 @@ impl Trial<'_> {
             .and_then(|trial| trial.seconds_left);
         if left.is_some_and(|left| left < CONFIRM_MARGIN) {
             let why = format!("less than {CONFIRM_MARGIN} s were left after the proofs");
-            eprintln!("belay: {}: not confirming: {why}", self.name());
+            progress::log_stderr(&format!("belay: {}: not confirming: {why}", self.name()));
             return Err(why);
         }
         let Some(confirm) = self.call(Connection::Fresh, &["confirm", "--id", id], true) else {
@@ -325,7 +329,7 @@ impl Trial<'_> {
                     }
                     _ => format!("`confirm` failed ({failed})"),
                 };
-                eprintln!("belay: {}: {why}", self.name());
+                progress::log_stderr(&format!("belay: {}: {why}", self.name()));
                 Err(why)
             }
         }
@@ -425,10 +429,10 @@ impl Trial<'_> {
 
     /// Tells the host to roll the trial back because the run was interrupted.
     fn interrupted(&self) -> Driven {
-        eprintln!(
+        progress::log_stderr(&format!(
             "belay: {}: interrupted; telling the host to roll back",
             self.name()
-        );
+        ));
         let answer = self.call(Connection::Fresh, &["rollback"], true);
         let message = match answer.as_ref().and_then(|answer| answer.report.as_ref()) {
             Some(report) => format!(
@@ -532,7 +536,7 @@ pub fn outside_in(host: &Host, address: &str, programs: &Programs) -> Result<(),
             .map_err(|error| format!("the outside-in check `{name}` could not run: {error}"))?;
         if !output.success() {
             for line in output.stdout.lines().chain(output.stderr.lines()) {
-                eprintln!("belay: {}: check {name}: {line}", host.name);
+                progress::log_stderr(&format!("belay: {}: check {name}: {line}", host.name));
             }
             return Err(format!(
                 "the outside-in check `{name}` failed ({})",

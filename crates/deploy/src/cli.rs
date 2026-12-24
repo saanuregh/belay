@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::inventory::{BuildOn, RestartWhen, Selection, Selector, Source};
 use crate::ui::{ColorMode, Palette};
 
-use grammar::{RawCli, RawCommand, extract_color, translate_error};
+use grammar::{RawCli, RawCommand, extract_color, is_valueless_long_flag, translate_error};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cli {
@@ -195,27 +195,21 @@ pub fn render_help(topic: Option<&str>, long: bool, palette: Palette) -> String 
     usage_rs::help::render_styled(RawCli::spec(), target, long, style).unwrap_or_default()
 }
 
+/// Scans raw OS arguments for `--color <mode>` / `--color=<mode>` so top-level error rendering
+/// honors `--color=never` and `--color=always` even when parsing fails.
+pub fn extract_color_os(raw_args: &[OsString]) -> ColorMode {
+    let lossy: Vec<String> = raw_args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    extract_color(&lossy)
+}
+
 /// Parses the arguments after the program name. `here` is this machine's name when it is on belay.
 pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
     for arg in args.iter().take_while(|a| a.as_str() != "--") {
         if let Some((flag, _)) = arg.split_once('=')
-            && matches!(
-                flag,
-                "--help"
-                    | "--version"
-                    | "--verbose"
-                    | "--watch"
-                    | "--json"
-                    | "--non-interactive"
-                    | "--all"
-                    | "--diff"
-                    | "--keep-going"
-                    | "--sudo"
-                    | "--ask"
-                    | "--pick"
-                    | "--install"
-                    | "--force"
-            )
+            && is_valueless_long_flag(flag)
         {
             return Err(Error::usage(format!("`{flag}` takes no value")));
         }

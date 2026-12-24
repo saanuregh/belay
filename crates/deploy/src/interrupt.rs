@@ -34,6 +34,18 @@ pub fn install() -> Result<()> {
     Ok(())
 }
 
+/// Re-installs SIGINT without `SA_RESTART`. Must be called after `demand` prompts, which use
+/// `signal-hook` and overwrite `SIGINT`'s flags with `SA_RESTART`.
+pub fn restore_ctrl_c() {
+    let action = SigAction::new(
+        SigHandler::Handler(on_signal),
+        SaFlags::empty(),
+        SigSet::empty(),
+    );
+    // SAFETY: `on_signal` only stores to an `AtomicBool`, which is async-signal-safe.
+    let _ = unsafe { sigaction(Signal::SIGINT, &action) };
+}
+
 /// Gives SIGTERM its default back, for a switch of this machine: it ends belay, and the trial goes
 /// on. Only Ctrl-C undoes it.
 pub fn only_ctrl_c() -> Result<()> {

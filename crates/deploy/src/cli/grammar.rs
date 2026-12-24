@@ -1,59 +1,81 @@
 //! `usage-rs` declarative CLI grammar for `belay`: single source of truth for parsing,
 //! short/long help, dynamic shell completions (`__complete_word__`), and KDL spec (`__usage_spec__`).
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 
 use usage_rs::completion::Completion;
-use usage_rs::{Args, Cli as UsageCli, Subcommands, ValueEnum};
+use usage_rs::{Args, Cli as UsageCli, Command as UsageCommand, Subcommands, ValueEnum};
 
 use super::DeployGoal;
 use crate::error::Error;
 use crate::inventory::{BuildOn, RestartWhen};
 use crate::ui::{self, ColorMode};
 
-pub(super) const COMMANDS: [&str; 13] = [
-    "switch",
-    "build",
-    "rollback",
-    "generations",
-    "status",
-    "check",
-    "plan",
-    "deploy",
-    "restart",
-    "confirm",
-    "exec",
-    "completions",
-    "help",
-];
+/// Collects every subcommand name (plus built-in `help`) from `RawCli`'s declarative grammar.
+fn command_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = RawCli::command()
+        .subcommands
+        .iter()
+        .map(|sub| sub.name)
+        .collect();
+    if !names.contains(&"help") {
+        names.push("help");
+    }
+    names
+}
 
-const KNOWN_OPTIONS: [&str; 25] = [
-    "--flake",
-    "--file",
-    "--attr",
-    "--json",
-    "--non-interactive",
-    "--color",
-    "--verbose",
-    "--version",
-    "--help",
-    "--all",
-    "--diff",
-    "--keep-going",
-    "--sudo",
-    "--ask",
-    "--watch",
-    "--restart",
-    "--parallel",
-    "--build-on",
-    "--address",
-    "--goal",
-    "--host",
-    "--to",
-    "--pick",
-    "--install",
-    "--force",
-];
+/// Whether `word` matches any declared subcommand or alias in `RawCli`'s grammar.
+fn is_known_subcommand(word: &str) -> bool {
+    if word == "help" {
+        return true;
+    }
+    RawCli::command()
+        .subcommands
+        .iter()
+        .any(|sub| sub.name == word || sub.aliases.contains(&word))
+}
+
+/// Collects every declared `--flag` across the root and all subcommands from `RawCli`'s grammar.
+fn known_long_options() -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    fn visit(cmd: &UsageCommand<'static>, out: &mut BTreeSet<String>) {
+        for flag in cmd.flags {
+            for long in flag.longs {
+                out.insert(format!("--{long}"));
+            }
+        }
+        for sub in cmd.subcommands {
+            visit(sub, out);
+        }
+    }
+    visit(RawCli::command(), &mut seen);
+    for builtin in ["--help", "--version"] {
+        seen.insert(builtin.to_string());
+    }
+    seen.into_iter().collect()
+}
+
+/// Whether `--flag` is a declared boolean/count/action flag that takes no `=VALUE` argument.
+pub(super) fn is_valueless_long_flag(flag_with_dashes: &str) -> bool {
+    let Some(name) = flag_with_dashes.strip_prefix("--") else {
+        return false;
+    };
+    if matches!(name, "help" | "version") {
+        return true;
+    }
+    fn visit(cmd: &UsageCommand<'static>, name: &str) -> bool {
+        if cmd
+            .flags
+            .iter()
+            .any(|flag| !flag.takes_value && flag.longs.contains(&name))
+        {
+            return true;
+        }
+        cmd.subcommands.iter().any(|sub| visit(sub, name))
+    }
+    visit(RawCli::command(), name)
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub(super) enum RawColor {
@@ -381,7 +403,9 @@ pub(super) fn translate_error(
             let raw = String::from_utf8_lossy(token);
             let flag = raw.split_once('=').map_or(raw.as_ref(), |(f, _)| f);
             let mut error = Error::usage(format!("unknown option `{raw}`"));
-            if let Some(close) = ui::suggest(flag, &KNOWN_OPTIONS) {
+            let options = known_long_options();
+            let refs: Vec<&str> = options.iter().map(String::as_str).collect();
+            if let Some(close) = ui::suggest(flag, &refs) {
                 error = error.with_hint(format!("did you mean `{close}`?"));
             }
             attach_cli_span(error, args, &raw, "unknown option")
@@ -391,10 +415,11 @@ pub(super) fn translate_error(
             let has_known_sub = args
                 .iter()
                 .take_while(|a| a.as_str() != "--")
-                .any(|a| COMMANDS.contains(&a.as_str()) || a == "completion");
+                .any(|a| is_known_subcommand(a));
             if !has_known_sub {
                 let mut error = Error::usage(format!("unknown command `{word}`"));
-                if let Some(close) = ui::suggest(&word, &COMMANDS) {
+                let commands = command_names();
+                if let Some(close) = ui::suggest(&word, &commands) {
                     error = error.with_hint(format!("did you mean `belay {close}`?"));
                 }
                 return attach_cli_span(error, args, &word, "unknown command");

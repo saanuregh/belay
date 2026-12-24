@@ -525,6 +525,15 @@ class Usage(unittest.TestCase):
         self.assertEqual(suppressed.code, 0, suppressed.err)
         self.assertNotIn("\x1b[", suppressed.out)
 
+        plain_err = belay("--color=never", "deply", "gw", env={"CLICOLOR_FORCE": "1"})
+        self.assertEqual(plain_err.code, 2)
+        self.assertNotIn("\x1b[", plain_err.err)
+        self.assertNotIn("belay::usage", plain_err.err)
+
+        styled_err = belay("--color=always", "deply", "gw")
+        self.assertEqual(styled_err.code, 2)
+        self.assertIn("belay::usage", styled_err.err)
+
     def test_plan_diff_pick_refusal_wildcards_and_dynamic_completions(self):
         # Single-character `?` glob selects web-1 and web-2.
         globbed = belay("plan", "web-?")

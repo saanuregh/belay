@@ -6,6 +6,7 @@
 //!   reads a best-effort local host/tag cache refreshed whenever `belay` evaluates an inventory.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -67,9 +68,11 @@ pub fn cache_inventory(inventory: &Inventory) {
     let Ok(json) = serde_json::to_vec(&payload) else {
         return;
     };
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, json).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) else {
+        return;
+    };
+    if tmp.write_all(&json).is_ok() {
+        let _ = tmp.persist(&path);
     }
 }
 

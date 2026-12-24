@@ -136,7 +136,7 @@ pub fn build(global: &Global, options: &LocalBuild) -> Result<i32> {
         global.verbose > 0,
         Palette::stdout(global.color),
     );
-    println!("{system}");
+    ui::println_out(&system);
     if err_palette.styled {
         eprintln!(
             "{}",
@@ -286,16 +286,16 @@ fn describe(all: &[Generation], found: &Report, target: &Generation) {
             || format!("{} (no generation)", found.running),
             Generation::describe,
         );
-    println!("runs now:    {runs}");
+    ui::println_out(&format!("runs now:    {runs}"));
     if let Some(trial) = &found.trial
         && trial.phase == Phase::RolledBack
     {
-        println!(
+        ui::println_out(&format!(
             "last switch: to {}, already undone (trial {})",
             trial.new, trial.id
-        );
+        ));
     }
-    println!("goes back to {}", target.describe());
+    ui::println_out(&format!("goes back to {}", target.describe()));
 }
 
 /// Runs the trial and says how it ended.

@@ -125,8 +125,8 @@ pub fn remote(global: &Global, selection: &Selection) -> Result<i32> {
             true,
         )?;
         let code = answer.code().unwrap_or(exit::NEEDS_HUMAN);
-        codes.push(code);
         let Some(report) = answer.report else {
+            codes.push(exit::NEEDS_HUMAN);
             eprintln!(
                 "belay: {}: check gave no report ({})",
                 host.name,
@@ -134,6 +134,7 @@ pub fn remote(global: &Global, selection: &Selection) -> Result<i32> {
             );
             continue;
         };
+        codes.push(code);
         if global.json {
             ui::println_out(&host_check_json(&host.name, code, &report));
         } else {
@@ -147,7 +148,7 @@ pub fn remote(global: &Global, selection: &Selection) -> Result<i32> {
 }
 
 fn worst_exit(codes: &[i32]) -> i32 {
-    [
+    if let Some(known) = [
         exit::NEEDS_HUMAN,
         exit::FAILED,
         exit::PENDING,
@@ -155,7 +156,14 @@ fn worst_exit(codes: &[i32]) -> i32 {
     ]
     .into_iter()
     .find(|code| codes.contains(code))
-    .unwrap_or(exit::OK)
+    {
+        return known;
+    }
+    if codes.iter().any(|&code| code != exit::OK) {
+        exit::FAILED
+    } else {
+        exit::OK
+    }
 }
 
 pub fn host_check_json(host: &str, code: i32, report: &Report) -> String {
@@ -306,5 +314,7 @@ mod tests {
         assert_eq!(worst_exit(&[0, 3]), 3);
         assert_eq!(worst_exit(&[0, 75, 3]), 75);
         assert_eq!(worst_exit(&[0, 75, 4]), 4);
+        assert_eq!(worst_exit(&[255]), exit::FAILED);
+        assert_eq!(worst_exit(&[0, 2]), exit::FAILED);
     }
 }

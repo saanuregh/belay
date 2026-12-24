@@ -124,3 +124,20 @@ fn suggests_likely_typos_and_ignores_unrelated_words() {
     assert_eq!(suggest("canry", &hosts), Some("canary"));
     assert_eq!(suggest("totally-unknown", &hosts), None);
 }
+
+#[test]
+fn wrap_indent_aligns_first_and_continuation_lines_to_width() {
+    let long = "the boot protection could not be armed because the EFI variable storage is full and needs attention";
+    let wrapped = wrap_indent(long, 19, 80);
+    let lines: Vec<&str> = wrapped.lines().collect();
+    assert!(lines.len() >= 2, "{wrapped}");
+    assert!(
+        19 + lines[0].len() <= 80,
+        "line 1 exceeded 80 cols: {:?}",
+        lines[0]
+    );
+    for line in &lines[1..] {
+        assert!(line.starts_with(&" ".repeat(19)), "{line:?}");
+        assert!(line.len() <= 80, "continuation exceeded 80 cols: {line:?}");
+    }
+}

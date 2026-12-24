@@ -113,7 +113,7 @@ impl Error {
             }
             return out;
         }
-        let width = ui::terminal_width().max(100);
+        let width = ui::terminal_width().clamp(40, 120);
         let handler =
             GraphicalReportHandler::new_themed(GraphicalTheme::unicode()).with_width(width);
         let report = StyledReport::from_error(self);

@@ -41,7 +41,7 @@ use crate::inventory::{Selection, Source};
 use crate::reach::Reached;
 use crate::report::BuildRow;
 use crate::setup::{OnDemand, Setup};
-use crate::ui::{ColorMode, Palette};
+use crate::ui::Palette;
 
 fn main() {
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -49,13 +49,14 @@ fn main() {
         ui::print_out(&reply);
         return;
     }
+    let err_color = cli::extract_color_os(&raw_args);
     let code = match sudo::protect_process()
         .and_then(|()| interrupt::install())
         .and_then(|()| run(raw_args))
     {
         Ok(code) => code,
         Err(error) => {
-            let palette = Palette::stderr(ColorMode::Auto);
+            let palette = Palette::stderr(err_color);
             let _ = calm_io::stderr!("{}", error.render(palette));
             error.exit
         }
