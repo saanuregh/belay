@@ -472,19 +472,31 @@ class Usage(unittest.TestCase):
         self.assertEqual(belay("-V").out, ver.out)
 
         for shell, marker in [
-            ("bash", "complete -F _belay belay"),
+            ("bash", "belay __complete_word__ --shell bash"),
             ("zsh", "#compdef belay"),
-            ("fish", "complete -c belay"),
+            ("fish", "belay __complete_word__ --shell fish"),
+            ("nu", "belay __complete_word__ --shell nu"),
+            ("elvish", "edit:completion:arg-completer[belay]"),
+            ("powershell", "Register-ArgumentCompleter"),
         ]:
             comp = belay("completions", shell)
             self.assertEqual(comp.code, 0, (shell, comp.err))
             self.assertIn(marker, comp.out)
             self.assertEqual(comp.calls, [])
 
+        spec = belay("__usage_spec__")
+        self.assertEqual(spec.code, 0, spec.err)
+        self.assertIn("cmd deploy", spec.out)
+
     def test_typo_hints_for_commands_options_and_hosts(self):
         cmd_typo = belay("deply", "web-1")
         self.assertEqual(cmd_typo.code, 2)
         self.assertIn("did you mean `belay deploy`?", cmd_typo.err)
+
+        styled_err = belay("deply", "web-1", env={"CLICOLOR_FORCE": "1"})
+        self.assertEqual(styled_err.code, 2)
+        self.assertIn("belay::usage", styled_err.err)
+        self.assertIn("did you mean `belay deploy`?", styled_err.err)
 
         opt_typo = belay("deploy", "--parralel", "2", "web-1")
         self.assertEqual(opt_typo.code, 2)
