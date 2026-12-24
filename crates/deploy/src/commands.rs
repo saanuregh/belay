@@ -19,7 +19,8 @@ use crate::settle;
 use crate::setup::{OnDemand, Setup};
 use crate::ssh::{Connection, Target};
 use crate::sudo::{self, Login};
-use crate::ui::Palette;
+use crate::ui::progress::{HostJob, SessionGuard};
+use crate::ui::{self, Palette};
 
 /// The selected hosts in wave order.
 fn selected(global: &Global, selection: &Selection) -> Result<Vec<Host>> {
@@ -122,17 +123,20 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
     let on_demand = OnDemand::new(&global.source);
     let runs_checks = !host.deploy.checks.is_empty();
     let reached = with_root(global, &on_demand, runs_checks, &host, contacted)?;
+    let mut progress_session = SessionGuard::start(global.color, global.json);
+    let job = HostJob::standalone(name, "running outside-in proofs…");
     let driver = Trial {
         session: &reached.session,
         programs: &reached.setup.programs,
         host: &host,
         address: &address,
         new: &new,
-        color: global.color,
+        progress: &job,
     };
-    let driven = driver
-        .try_confirm(&id)
-        .map_err(|why| Error::refused(format!("{name}: not confirmed: {why}")))?;
+    let driven = driver.try_confirm(&id);
+    job.hide();
+    progress_session.finish();
+    let driven = driven.map_err(|why| Error::refused(format!("{name}: not confirmed: {why}")))?;
     if global.json {
         println!(
             "{}",
@@ -303,111 +307,124 @@ pub fn restart(global: &Global, selection: &Selection) -> Result<i32> {
         if let Some(why) = restart::unprotected(reached.report.boot.as_ref()) {
             eprintln!("belay: {name}: warning: {why}");
         }
+        let mut progress_session = SessionGuard::start(global.color, global.json);
+        let job = HostJob::standalone(name, "restarting…");
         let code = match restart::restart(
             &reached.session,
             &host,
             engine::CURRENT,
             &reached.report,
-            global.color,
+            &job,
         ) {
             Restarted::Done(report) => {
-                let warning = settle::wait(&reached.session, &host, Instant::now(), global.color);
+                let warning = settle::wait(&reached.session, &host, Instant::now(), &job);
+                job.hide();
+                progress_session.finish();
                 if global.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
+                    ui::println_out(
+                        &serde_json::json!({
                             "type": "restart",
                             "host": name,
                             "status": "done",
                             "warning": warning,
                             "report": report,
                         })
+                        .to_string(),
                     );
                 } else {
                     let note = warning
                         .as_deref()
                         .map_or_else(String::new, |warning| format!("; {warning}"));
                     if palette.styled {
-                        println!(
+                        ui::println_out(&format!(
                             "{} {}: {}: {}{note}",
                             palette.check_mark(),
                             palette.bold(name),
                             palette.ok("restart done"),
                             runs_and_boots(&report)
-                        );
+                        ));
                     } else {
-                        println!("{name}: restart done: {}{note}", runs_and_boots(&report));
+                        ui::println_out(&format!(
+                            "{name}: restart done: {}{note}",
+                            runs_and_boots(&report)
+                        ));
                     }
                 }
                 exit::OK
             }
             Restarted::Refused(why) => {
+                job.hide();
+                progress_session.finish();
                 if global.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
+                    ui::println_out(
+                        &serde_json::json!({
                             "type": "restart",
                             "host": name,
                             "status": "refused",
                             "message": why,
                         })
+                        .to_string(),
                     );
                 } else if palette.styled {
-                    println!(
+                    ui::println_out(&format!(
                         "{} {}: {}; the restart is still needed",
                         palette.warn_mark(),
                         palette.bold(name),
                         palette.warn(&why)
-                    );
+                    ));
                 } else {
-                    println!("{name}: {why}; the restart is still needed");
+                    ui::println_out(&format!("{name}: {why}; the restart is still needed"));
                 }
                 exit::REFUSED
             }
             Restarted::NeedsHuman(report, why) => {
+                job.hide();
+                progress_session.finish();
                 if global.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
+                    ui::println_out(
+                        &serde_json::json!({
                             "type": "restart",
                             "host": name,
                             "status": "needs-human",
                             "message": why,
                             "report": report,
                         })
+                        .to_string(),
                     );
                 } else if palette.styled {
-                    println!(
+                    ui::println_out(&format!(
                         "{} {}: {}; see `belay status {name}`",
                         palette.cross_mark(),
                         palette.bold(name),
                         palette.err(&why)
-                    );
+                    ));
                 } else {
-                    println!("{name}: {why}; see `belay status {name}`");
+                    ui::println_out(&format!("{name}: {why}; see `belay status {name}`"));
                 }
                 exit::NEEDS_HUMAN
             }
             Restarted::Interrupted(why) => {
+                job.hide();
+                progress_session.finish();
                 if global.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
+                    ui::println_out(
+                        &serde_json::json!({
                             "type": "restart",
                             "host": name,
                             "status": "interrupted",
                             "message": why,
                         })
+                        .to_string(),
                     );
                 } else if palette.styled {
-                    println!(
+                    ui::println_out(&format!(
                         "{} {}: {}; see `belay status {name}`",
                         palette.warn_mark(),
                         palette.bold(name),
                         palette.warn(&why)
-                    );
+                    ));
                 } else {
-                    println!("{name}: {why}; see `belay status {name}`");
+                    ui::println_out(&format!("{name}: {why}; see `belay status {name}`"));
                 }
                 exit::INTERRUPTED
             }

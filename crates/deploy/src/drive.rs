@@ -19,7 +19,7 @@ use crate::programs::Programs;
 use crate::report::{Outcome, word};
 use crate::session::Session;
 use crate::ssh::{self, Connection, Stderr};
-use crate::ui::{ColorMode, LiveLine};
+use crate::ui::progress::{self, HostJob};
 
 /// How often a trial is polled.
 pub const POLL: Duration = Duration::from_secs(3);
@@ -61,7 +61,7 @@ pub struct Trial<'a> {
     /// The address that starts the trial; it must also confirm it.
     pub address: &'a str,
     pub new: &'a str,
-    pub color: ColorMode,
+    pub progress: &'a HostJob,
 }
 
 impl Trial<'_> {
@@ -90,7 +90,10 @@ impl Trial<'_> {
             args.extend(["--goal", "boot"]);
         }
         // A periodic `belay-host check` holds `start` until its round ends.
-        eprintln!("belay: {}: starting its trial", self.name());
+        self.progress.message("starting trial…");
+        if !self.progress.is_live() {
+            eprintln!("belay: {}: starting its trial", self.name());
+        }
         let Some(start) = self.call(Connection::Shared, &args, true) else {
             return Driven::new(
                 Outcome::Refused,
@@ -117,12 +120,19 @@ impl Trial<'_> {
             },
             (Some(exit::OK), Some(report)) => match &report.trial {
                 Some(trial) => {
-                    eprintln!(
-                        "belay: {}: trial {} started ({}); waiting for its checks",
-                        self.name(),
+                    self.progress.message(&format!(
+                        "trial {} started ({}); waiting for checks…",
                         trial.id,
                         word(&report.result)
-                    );
+                    ));
+                    if !self.progress.is_live() {
+                        eprintln!(
+                            "belay: {}: trial {} started ({}); waiting for its checks",
+                            self.name(),
+                            trial.id,
+                            word(&report.result)
+                        );
+                    }
                     let id = trial.id.clone();
                     let left = trial.seconds_left;
                     self.follow(&id, left)
@@ -189,26 +199,22 @@ impl Trial<'_> {
         let mut giving_up = false;
         let mut said = BTreeSet::new();
         let mut not_passing = Vec::new();
-        let mut live = LiveLine::new(self.color);
         loop {
             if interrupt::interrupted() {
-                live.clear();
                 return self.interrupted();
             }
             let status = self.call(Connection::Fresh, &["status"], false);
             let report = status.as_ref().and_then(|answer| answer.report.clone());
             let Some(report) = report else {
                 if Instant::now() > deadline + CONTACT_GRACE {
-                    live.clear();
                     let why = status.map_or_else(|| "no answer".to_string(), |answer| answer.why());
                     return self.needs_human(None, &format!("lost contact with the host ({why})"));
                 }
-                live.update(&format!("{}: waiting for host to respond…", self.name()));
+                self.progress.message("waiting for host to respond…");
                 interrupt::sleep(POLL);
                 continue;
             };
             let Some(trial) = report.trial.as_ref().filter(|trial| trial.id == id) else {
-                live.clear();
                 return self
                     .needs_human(Some(report), &format!("trial {id} is gone from the host"));
             };
@@ -220,8 +226,11 @@ impl Trial<'_> {
                 if let Some(message) = &check.message
                     && said.insert((check.name.clone(), message.clone()))
                 {
-                    live.clear();
-                    eprintln!("belay: {}: check {}: {message}", self.name(), check.name);
+                    progress::log_stderr(&format!(
+                        "belay: {}: check {}: {message}",
+                        self.name(),
+                        check.name
+                    ));
                 }
             }
             if !trial.checks.is_empty() {
@@ -229,41 +238,34 @@ impl Trial<'_> {
             }
             match trial.phase {
                 Phase::Confirmed => {
-                    live.clear();
                     return self.kept(report);
                 }
                 Phase::RolledBack => {
-                    live.clear();
                     return self.rolled_back(report, failure, &not_passing);
                 }
                 Phase::AwaitingConfirm if !giving_up => {
                     if trial.seconds_left.is_some_and(|left| left < CONFIRM_MARGIN) {
                         giving_up = true;
-                        live.clear();
-                        eprintln!(
+                        progress::log_stderr(&format!(
                             "belay: {}: not confirming with less than {CONFIRM_MARGIN} s left; \
                              the host's timer rolls the trial back",
                             self.name()
-                        );
-                    } else {
-                        live.update(&format!(
-                            "{}: awaiting-confirm · running outside-in proofs…",
-                            self.name()
                         ));
+                    } else {
+                        self.progress
+                            .message("awaiting-confirm · running outside-in proofs…");
                         match self.try_confirm(id) {
                             Ok(driven) => {
-                                live.clear();
                                 return driven;
                             }
                             Err(why) => {
-                                live.clear();
                                 failure = Some(why);
                             }
                         }
                     }
                 }
                 _ => {
-                    live.update(&trial_progress(self.name(), trial));
+                    self.progress.message(&trial_progress(trial));
                 }
             }
             interrupt::sleep(POLL);
@@ -452,8 +454,8 @@ impl Trial<'_> {
     }
 }
 
-fn trial_progress(host: &str, trial: &TrialReport) -> String {
-    let mut parts = vec![format!("{host}: {}", word(&trial.phase))];
+fn trial_progress(trial: &TrialReport) -> String {
+    let mut parts = vec![word(&trial.phase)];
     if !trial.checks.is_empty() {
         let passed = trial
             .checks

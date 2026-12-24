@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::inventory::{self, Host, Inventory, Selection, Selector, Source};
 use crate::report::status::{self, Found, Status};
 use crate::ssh::Connection;
-use crate::ui::Palette;
+use crate::ui::{self, Palette};
 use crate::{interrupt, local, parallel, reach};
 
 /// How many hosts are read at once. By default sshd starts to drop logins when more than ten are
@@ -69,7 +69,7 @@ pub fn show(
         }
         if global.json {
             for machine in &machines {
-                println!("{}", status::json(machine));
+                ui::println_out(&status::json(machine));
             }
         } else {
             if watch && is_tty {
@@ -80,10 +80,11 @@ pub fn show(
                     palette.dim("belay status --watch (every 3s · Ctrl-C to stop)")
                 );
             }
-            print!(
-                "{}",
-                status::render_styled(&machines, global.verbose > 0, palette)
-            );
+            ui::print_out(&status::render_styled(
+                &machines,
+                global.verbose > 0,
+                palette,
+            ));
             let _ = std::io::stdout().flush();
         }
         if !watch {

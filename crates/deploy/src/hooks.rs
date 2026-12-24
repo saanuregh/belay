@@ -168,6 +168,7 @@ impl Runner<'_> {
             .one_at_a_time
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let _pause = crate::ui::progress::PauseGuard::acquire();
         let (program, arguments) = argv
             .split_first()
             .ok_or_else(|| Error::failed("its command is empty"))?;

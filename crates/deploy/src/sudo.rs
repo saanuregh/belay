@@ -479,6 +479,7 @@ impl Drop for RestoreEcho {
 
 /// Asks for `host`'s sudo password on the terminal with echo off.
 fn prompt(host: &str) -> Result<Secret> {
+    let _pause = crate::ui::progress::PauseGuard::acquire();
     let no_terminal = |source: std::io::Error| {
         Error::refused(format!(
             "{host} needs a sudo password, and there is no terminal to ask for it"

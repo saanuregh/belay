@@ -15,7 +15,7 @@ use crate::report::word;
 use crate::session::Session;
 use crate::ssh::Connection;
 use crate::terminal;
-use crate::ui::{ColorMode, LiveLine};
+use crate::ui::progress::{self, HostJob};
 
 /// How long past `bootCheck.timeout` the deployer waits for the boot check's verdict.
 const BOOT_CHECK_GRACE: u64 = 30;
@@ -153,10 +153,13 @@ pub fn restart(
     host: &Host,
     system: &str,
     before: &Report,
-    color: ColorMode,
+    job: &HostJob,
 ) -> Restarted {
     let name = &host.name;
-    eprintln!("belay: {name}: restarting");
+    job.message("restarting…");
+    if !job.is_live() {
+        eprintln!("belay: {name}: restarting");
+    }
     let answer = match engine::call(session, name, Connection::Fresh, system, &["restart"], true) {
         Ok(answer) => answer,
         Err(error) => return Restarted::NeedsHuman(None, format!("could not restart: {error}")),
@@ -195,23 +198,19 @@ pub fn restart(
     };
     let started = Instant::now();
     let come_back = started + Duration::from_secs(host.deploy.restart.timeout);
-    let mut live = LiveLine::new(color);
     let report = loop {
-        live.update(&format!(
-            "{name}: waiting for new boot ({}s / {}s)…",
+        job.message(&format!(
+            "waiting for new boot ({}s / {}s)…",
             started.elapsed().as_secs(),
             host.deploy.restart.timeout
         ));
         if !interrupt::sleep(POLL) {
-            live.clear();
             return Restarted::Interrupted("interrupted while the host restarted".to_string());
         }
         if let Some(report) = status().filter(|report| report.boot_id != before.boot_id) {
-            live.clear();
             break report;
         }
         if Instant::now() > come_back {
-            live.clear();
             return Restarted::NeedsHuman(
                 None,
                 format!(
@@ -221,24 +220,25 @@ pub fn restart(
             );
         }
     };
-    eprintln!("belay: {name}: back with a new boot; waiting for its boot check");
+    if !job.is_live() {
+        progress::log_stderr(&format!(
+            "belay: {name}: back with a new boot; waiting for its boot check"
+        ));
+    }
     let check_started = Instant::now();
     let verdict = check_started + Duration::from_secs(host.boot_check_timeout + BOOT_CHECK_GRACE);
     let expected = expected_boot(system, before);
     let mut report = report;
     loop {
         if let Some(why) = fell_back(&expected, &report) {
-            live.clear();
             return Restarted::NeedsHuman(Some(report), why);
         }
         let state = report.boot_check.as_ref().map(|check| check.state);
         match state {
             Some(BootCheckState::Passed | BootCheckState::None) | None => {
-                live.clear();
                 return Restarted::Done(report);
             }
             Some(BootCheckState::Failed) => {
-                live.clear();
                 return Restarted::NeedsHuman(
                     Some(report),
                     "the boot check failed after the restart; the host falls back to the old \
@@ -247,7 +247,6 @@ pub fn restart(
                 );
             }
             Some(BootCheckState::Skipped) => {
-                live.clear();
                 return Restarted::NeedsHuman(
                     Some(report),
                     "the boot check was skipped because a trial was pending at boot".to_string(),
@@ -256,18 +255,16 @@ pub fn restart(
             Some(BootCheckState::Pending | BootCheckState::Unknown) => {}
         }
         if Instant::now() > verdict {
-            live.clear();
             return Restarted::NeedsHuman(
                 Some(report),
                 "the boot check gave no verdict in time".to_string(),
             );
         }
-        live.update(&format!(
-            "{name}: waiting for boot check ({}s)…",
+        job.message(&format!(
+            "back with new boot · waiting for boot check ({}s)…",
             check_started.elapsed().as_secs()
         ));
         if !interrupt::sleep(POLL) {
-            live.clear();
             return Restarted::Interrupted(
                 "interrupted while waiting for the boot check".to_string(),
             );

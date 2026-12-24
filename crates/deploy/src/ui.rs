@@ -1,12 +1,18 @@
-//! Unified terminal design system: semantic colors, ANSI-aware tables, single-line live status on
-//! TTY stderr, human durations/ages, and typo suggestions.
+//! Unified terminal design system powered by `console`, `comfy-table`, `demand`, `clx`, and
+//! `calm_io`: semantic colors, Unicode/ANSI-aware tables, adaptive prompt themes, hierarchical
+//! live progress, human durations/ages, and typo suggestions.
 //!
 //! Styling follows `--color`, `NO_COLOR`, `CLICOLOR_FORCE`, `TERM=dumb`, and per-stream TTY
 //! detection. When styling is off (piped output, scripts, tests, `--color=never`), every function
 //! emits plain text with zero escape sequences.
 
-use std::io::{IsTerminal, Write};
+pub mod progress;
+
+use std::io::IsTerminal;
 use std::time::{Duration, SystemTime};
+
+use comfy_table::{Cell, ContentArrangement, Table, presets};
+use console::{Style, Term};
 
 /// When to emit ANSI styling (`--color`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -57,52 +63,52 @@ impl Palette {
         }
     }
 
-    fn paint(self, code: &str, text: &str) -> String {
+    fn apply(self, style: Style, text: &str) -> String {
         if self.styled && !text.is_empty() {
-            format!("\x1b[{code}m{text}\x1b[0m")
+            style.force_styling(true).apply_to(text).to_string()
         } else {
             text.to_string()
         }
     }
 
     pub fn bold(self, text: &str) -> String {
-        self.paint("1", text)
+        self.apply(Style::new().bold(), text)
     }
 
     pub fn dim(self, text: &str) -> String {
-        self.paint("2", text)
+        self.apply(Style::new().dim(), text)
     }
 
     pub fn ok(self, text: &str) -> String {
-        self.paint("32", text)
+        self.apply(Style::new().green(), text)
     }
 
     pub fn ok_bold(self, text: &str) -> String {
-        self.paint("1;32", text)
+        self.apply(Style::new().green().bold(), text)
     }
 
     pub fn warn(self, text: &str) -> String {
-        self.paint("33", text)
+        self.apply(Style::new().yellow(), text)
     }
 
     pub fn warn_bold(self, text: &str) -> String {
-        self.paint("1;33", text)
+        self.apply(Style::new().yellow().bold(), text)
     }
 
     pub fn err(self, text: &str) -> String {
-        self.paint("31", text)
+        self.apply(Style::new().red(), text)
     }
 
     pub fn err_bold(self, text: &str) -> String {
-        self.paint("1;31", text)
+        self.apply(Style::new().red().bold(), text)
     }
 
     pub fn info(self, text: &str) -> String {
-        self.paint("36", text)
+        self.apply(Style::new().cyan(), text)
     }
 
     pub fn accent(self, text: &str) -> String {
-        self.paint("1;36", text)
+        self.apply(Style::new().cyan().bold(), text)
     }
 
     pub fn check_mark(self) -> String {
@@ -160,14 +166,6 @@ impl Palette {
             format!("belay: wave {wave} ({count} {noun}: {list})")
         }
     }
-
-    pub fn command_hint(self, label: &str, command: &str) -> String {
-        if self.styled {
-            format!("{} {}", self.dim(label), self.accent(command))
-        } else {
-            format!("{label} {command}")
-        }
-    }
 }
 
 fn should_style(mode: ColorMode, is_tty: bool) -> bool {
@@ -199,28 +197,67 @@ fn resolve_color(
     }
 }
 
-/// Number of visible characters in `text`, skipping ANSI CSI escape sequences (`\x1b[...m`).
-pub fn visible_len(text: &str) -> usize {
-    let mut len = 0;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for next in chars.by_ref() {
-                if ('@'..='~').contains(&next) {
-                    break;
-                }
-            }
-        } else {
-            len += 1;
-        }
-    }
-    len
+/// Prints `text` to stdout without panicking if the downstream pipe (`head`, `less`, …) closed.
+pub fn print_out(text: &str) {
+    let _ = calm_io::stdout!("{text}");
 }
 
-/// Renders left-aligned columns two spaces apart. Plain mode matches the original plain table
-/// layout byte-for-byte; styled mode adds a bold dimmed header and a subtle horizontal divider.
+/// Prints `text` + newline to stdout without panicking on a broken pipe.
+pub fn println_out(text: &str) {
+    let _ = calm_io::stdoutln!("{text}");
+}
+
+/// True Unicode + ANSI-escape display width via `console`.
+pub fn visible_len(text: &str) -> usize {
+    console::measure_text_width(text)
+}
+
+/// Terminal width in columns from stderr, defaulting to 80.
+pub fn terminal_width() -> usize {
+    Term::stderr()
+        .size_checked()
+        .map_or(80, |(_, cols)| usize::from(cols).max(40))
+}
+
+/// Adaptive `demand::Theme` matching `mise`: unstyled when colors are off, `base16` on light
+/// terminals (`COLORFGBG`), and `charm` on dark terminals.
+pub fn prompt_theme(palette: Palette) -> demand::Theme {
+    let light = std::env::var("COLORFGBG")
+        .ok()
+        .as_deref()
+        .is_some_and(colorfgbg_is_light);
+    select_prompt_theme(palette.styled, light)
+}
+
+fn select_prompt_theme(styled: bool, light_background: bool) -> demand::Theme {
+    if !styled {
+        demand::Theme::new()
+    } else if light_background {
+        demand::Theme::base16()
+    } else {
+        demand::Theme::charm()
+    }
+}
+
+fn colorfgbg_is_light(value: &str) -> bool {
+    value
+        .rsplit(';')
+        .next()
+        .and_then(|bg| bg.trim().parse::<u8>().ok())
+        .is_some_and(|bg| bg == 7 || (10..=15).contains(&bg))
+}
+
+/// Renders left-aligned columns. Plain mode matches the exact 2-space-padded plain layout
+/// byte-for-byte; styled mode uses `comfy-table` with dynamic terminal-width arrangement, a bold
+/// header, and a dimmed horizontal divider rule.
 pub fn table(palette: Palette, header: &[&str], rows: &[Vec<String>]) -> String {
+    if !palette.styled {
+        return plain_table(header, rows);
+    }
+    styled_table(palette, header, rows)
+}
+
+fn plain_table(header: &[&str], rows: &[Vec<String>]) -> String {
     let mut widths: Vec<usize> = header.iter().map(|title| visible_len(title)).collect();
     for row in rows {
         for (width, cell) in widths.iter_mut().zip(row) {
@@ -228,29 +265,15 @@ pub fn table(palette: Palette, header: &[&str], rows: &[Vec<String>]) -> String 
         }
     }
     let mut text = String::new();
-    let header_cells: Vec<String> = header
-        .iter()
-        .map(|title| {
-            if palette.styled {
-                palette.bold(title)
-            } else {
-                (*title).to_string()
-            }
-        })
-        .collect();
-    push_row(&mut text, &header_cells, &widths);
-    if palette.styled {
-        let total: usize = widths.iter().sum::<usize>() + widths.len().saturating_sub(1) * 2;
-        text.push_str(&palette.dim(&"─".repeat(total)));
-        text.push('\n');
-    }
+    let header_cells: Vec<String> = header.iter().map(|title| (*title).to_string()).collect();
+    push_plain_row(&mut text, &header_cells, &widths);
     for row in rows {
-        push_row(&mut text, row, &widths);
+        push_plain_row(&mut text, row, &widths);
     }
     text
 }
 
-fn push_row(out: &mut String, row: &[String], widths: &[usize]) {
+fn push_plain_row(out: &mut String, row: &[String], widths: &[usize]) {
     let last = row.len().min(widths.len()).saturating_sub(1);
     for (index, (cell, width)) in row.iter().zip(widths).enumerate() {
         out.push_str(cell);
@@ -265,88 +288,49 @@ fn push_row(out: &mut String, row: &[String], widths: &[usize]) {
     out.push('\n');
 }
 
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-/// Transient single-line status indicator on TTY stderr; automatically clears on drop or before
-/// permanent output, and is a no-op when stderr is not a terminal.
-pub struct LiveLine {
-    active: bool,
-    palette: Palette,
-    frame: usize,
-    shown: bool,
-}
-
-impl LiveLine {
-    pub fn new(color: ColorMode) -> LiveLine {
-        let is_tty = std::io::stderr().is_terminal();
-        let dumb = std::env::var_os("TERM").is_some_and(|v| v == "dumb");
-        let active = is_tty && !dumb;
-        LiveLine {
-            active,
-            palette: Palette::stderr(color),
-            frame: 0,
-            shown: false,
-        }
+fn styled_table(palette: Palette, header: &[&str], rows: &[Vec<String>]) -> String {
+    let mut table = Table::new();
+    table.load_style(presets::NOTHING).enforce_styling();
+    if let Some((_, cols)) = Term::stdout().size_checked() {
+        table
+            .set_content_arrangement(ContentArrangement::Dynamic)
+            .set_width(cols.max(80));
+    } else {
+        table.set_content_arrangement(ContentArrangement::Disabled);
     }
-
-    pub fn update(&mut self, text: &str) {
-        if !self.active {
-            return;
-        }
-        let spinner = SPINNER[self.frame % SPINNER.len()];
-        self.frame = self.frame.wrapping_add(1);
-        let max_cols = terminal_width().saturating_sub(4).max(20);
-        let clipped = truncate_plain(text, max_cols);
-        let line = if self.palette.styled {
-            format!("\r\x1b[2K{} {}", self.palette.info(spinner), clipped)
+    table.set_header(header.iter().map(|title| Cell::new(palette.bold(title))));
+    for row in rows {
+        table.add_row(row.iter().map(Cell::new));
+    }
+    let last_col = header.len().saturating_sub(1);
+    for (index, col) in table.column_iter_mut().enumerate() {
+        if index < last_col {
+            col.set_padding((0, 2));
         } else {
-            format!("\r\x1b[2K{spinner} {clipped}")
-        };
-        let mut stderr = std::io::stderr().lock();
-        let _ = stderr.write_all(line.as_bytes());
-        let _ = stderr.flush();
-        self.shown = true;
-    }
-
-    pub fn clear(&mut self) {
-        if self.active && self.shown {
-            let mut stderr = std::io::stderr().lock();
-            let _ = stderr.write_all(b"\r\x1b[2K");
-            let _ = stderr.flush();
-            self.shown = false;
+            col.set_padding((0, 0));
         }
     }
-}
-
-impl Drop for LiveLine {
-    fn drop(&mut self) {
-        self.clear();
-    }
-}
-
-fn truncate_plain(text: &str, max_chars: usize) -> String {
+    let rendered = table.to_string();
+    let mut lines = rendered.lines();
     let mut out = String::new();
-    for (i, ch) in text.chars().enumerate() {
-        if i + 1 >= max_chars && text.chars().count() > max_chars {
-            out.push('…');
-            break;
+    if let Some(first) = lines.next() {
+        let trimmed = first.trim_end();
+        out.push_str(trimmed);
+        out.push('\n');
+        let rest: Vec<&str> = lines.map(str::trim_end).collect();
+        let width = std::iter::once(trimmed)
+            .chain(rest.iter().copied())
+            .map(visible_len)
+            .max()
+            .unwrap_or(0);
+        out.push_str(&palette.dim(&"─".repeat(width)));
+        out.push('\n');
+        for line in rest {
+            out.push_str(line);
+            out.push('\n');
         }
-        out.push(ch);
     }
     out
-}
-
-/// Terminal width in columns from stderr, defaulting to 80.
-pub fn terminal_width() -> usize {
-    // SAFETY: TIOCGWINSZ fills `winsize` for a valid fd.
-    unsafe {
-        let mut ws: libc::winsize = std::mem::zeroed();
-        if libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 {
-            usize::from(ws.ws_col)
-        } else {
-            80
-        }
-    }
 }
 
 /// Formats an elapsed duration cleanly: `450ms`, `3.2s`, `42s`, `2m 14s`, `1h 05m`.
