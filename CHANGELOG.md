@@ -34,25 +34,33 @@ First version.
   `belay.switch.before` commands run on the caller's terminal first, and `belay.deploy.enable = false`
   keeps such a machine out of deploys.
 - CLI & UX:
+  - Self-contained single `belay` binary with `rom` (live Nix build dependency graphs) and `dix`
+    (structured package version diffs and closure size deltas, with bundled SQLite) compiled
+    in-process — no external `rom` or `dix` binaries required. Live build graphs run on local
+    switches, local builds, and local-lane fleet builds; package diffs appear on `switch`, `build`,
+    `rollback`, `plan --diff`, and `deploy --ask`.
   - Declarative CLI powered by `usage-rs` (`belay <cmd> --help` / `-h`, `belay help [COMMAND]`,
     `--version` / `-V`, POSIX short-flag bundling like `-vw`, typo suggestions for commands, flags,
-    host names, and `@tags`, dynamic shell completions for `bash`, `zsh`, `fish`, `nu`, `elvish`,
-    and `powershell` via `belay completions <shell> [--install]`, and `belay __usage_spec__` KDL
-    export). Bash, zsh, and fish completions are installed automatically by the Nix package.
+    host names, and `@tags`, dynamic shell completions across `bash`, `zsh`, `fish`, `nu`,
+    `elvish`, and `powershell` including live local generation candidates on `rollback --to <TAB>`
+    and cached host/`@tag` candidates on selector arguments, `belay __usage_spec__` KDL export, and
+    an automatically installed `man belay` page).
   - Semantic terminal styling (`console` + `comfy-table`, `--color auto|always|never`, `NO_COLOR`,
-    `CLICOLOR_FORCE`), structured `miette` diagnostics with error codes/cause chains/help footers
-    on TTYs, hierarchical `Wave → Host` live progress trees with OSC 9;4 terminal progress bars
-    (`clx`) across parallel deploys, restarts, and optional check waits, and broken-pipe safety
-    (`calm_io`). Piped output and `--json` stay plain and machine-readable.
+    `CLICOLOR_FORCE`), wrapped `-v` details (`textwrap`) with OSC 8 `file://` hyperlinks
+    (`supports-hyperlinks`), structured `miette` diagnostics with error codes, underlined CLI token
+    spans, doc links, cause chains, and help footers on TTYs, hierarchical `Wave → Host` live
+    progress trees with OSC 9;4 terminal progress bars (`clx`), and broken-pipe safety (`calm_io`).
+    Piped output and `--json` stay plain and machine-readable.
   - New commands & workflows: `belay generations` (local generation table + `--json` with NixOS
     version, kernel, relative age, and running/booted/next-boot markers), `belay rollback --pick`
-    (`-p`, interactive fuzzy generation picker via `demand` with `COLORFGBG`-aware light/dark
-    theme), `belay check` (local and remote health check runner + `--json`), `belay status --watch`
-    (`-w`, live 3 s refresh) and richer `-v` output (booted diff, trial checks, actionable next
-    step), and `belay deploy --ask` (interactive rollout plan preview and confirmation).
+    (`-p`), `belay deploy --pick` (`-p`) and `belay restart --pick` (`-p`) interactive fuzzy
+    pickers (`demand` with `COLORFGBG`-aware light/dark theme), `belay check` (local and remote
+    health check runner + `--json`), `belay status --watch` (`-w`, live 3 s refresh) and richer
+    `-v` output, `belay plan --diff`, and `belay deploy --ask` (plan preview + confirmation).
   - `belay-host` gains `--help`, `--version`, and richer human-readable status output (running,
     booted, next boot, boot protection/proof/warnings, boot check, trial checks, restart reasons,
-    and failed units) while keeping its dependency graph minimal (`libc`, `serde`, `serde_json`).
+    and failed units) while keeping its dependency graph minimal (`libc`, `serde`, `serde_json`)
+    and `MIT`-licensed (`crates/deploy` is `GPL-3.0-only`).
 - Shim (`belay.shim.enable`): `switch` and `test` from nixos-rebuild, nh, colmena, clan, comin,
   wire, deploy-rs (`activate.custom`, `autoRollback = false`) and `system.autoUpgrade` become
   trials. A system profile entry that wraps the system, as deploy-rs makes, counts as that
