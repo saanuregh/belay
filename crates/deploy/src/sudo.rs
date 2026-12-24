@@ -432,6 +432,7 @@ pub fn settle(
         )));
     };
     for attempt in 1..=ATTEMPTS {
+        interrupt::check()?;
         let typed = prompt()?;
         if verify(&typed)? {
             return Ok(typed);
@@ -476,18 +477,21 @@ fn prompt(host: &str) -> Result<Secret> {
         ))
         .with_source(source)
     };
+    interrupt::restore_ctrl_c();
     let mut tty = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
         .map_err(no_terminal)?;
     let original = tcgetattr(&tty).map_err(|err| no_terminal(err.into()))?;
+    // Clone the fd before disabling echo so `RestoreEcho` is guaranteed to restore it if anything
+    // fails after `tcsetattr`.
+    let dup = tty.as_fd().try_clone_to_owned().map_err(no_terminal)?;
     let mut hidden = original.clone();
     hidden.local_flags.remove(LocalFlags::ECHO);
     hidden.local_flags.insert(LocalFlags::ECHONL);
     // Disable echo before printing the prompt so typeahead never prints on screen.
     tcsetattr(&tty, SetArg::TCSAFLUSH, &hidden).map_err(|err| no_terminal(err.into()))?;
-    let dup = tty.as_fd().try_clone_to_owned().map_err(no_terminal)?;
     let mut guard = RestoreEcho {
         tty: dup,
         original,
@@ -507,7 +511,9 @@ fn read_line(tty: &mut File) -> Result<Secret> {
     let mut password = Secret::with_capacity(MAX_PASSWORD);
     let mut byte = Secret { bytes: vec![0; 1] };
     loop {
-        match tty.read(&mut byte.bytes) {
+        let read = tty.read(&mut byte.bytes);
+        interrupt::check()?;
+        match read {
             Ok(0) if password.as_bytes().is_empty() => {
                 return Err(Error::refused("no password was typed"));
             }

@@ -156,7 +156,7 @@ impl Runner<'_> {
             if point.stops() {
                 return Err(error);
             }
-            eprintln!("belay: warning: {error}");
+            crate::ui::progress::log_stderr(&format!("belay: warning: {error}"));
         }
         Ok(())
     }

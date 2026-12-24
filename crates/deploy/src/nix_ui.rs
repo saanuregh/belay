@@ -105,6 +105,9 @@ fn drive_rom_loop(rx: mpsc::Receiver<Vec<u8>>, ansi: bool) {
     engine
         .engine_mut()
         .set_resolver(FilesystemResolver::with_store("/nix/store"));
+    if let Some(usage) = rom::usage::CpuUsage::detect() {
+        engine.engine_mut().set_usage(usage);
+    }
     let history = BuildReportCache::default_cache_path()
         .ok()
         .map(BuildReportCache::new);
@@ -126,31 +129,26 @@ fn drive_rom_loop(rx: mpsc::Receiver<Vec<u8>>, ansi: bool) {
                 let now = rom::state::current_time();
                 match engine.push_at(&chunk, now) {
                     Ok(processed) => {
+                        dirty |= processed.changed || !processed.output.is_empty();
                         emit_outputs(&mut term, processed.output, &render_cfg);
-                        dirty |= processed.changed;
                     }
                     Err(_) => {
                         let _ = term.write_passthrough(&chunk);
+                        dirty = true;
                     }
                 }
-                let elapsed = last_render.elapsed();
-                if dirty && elapsed >= interval {
-                    let _ = term.render(engine.engine().state(), &render_cfg, now, false);
-                    last_render = Instant::now();
-                    dirty = false;
-                }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let now = rom::state::current_time();
-                dirty |= engine.engine_mut().poll_lookups(now);
-                dirty |= engine.engine_mut().sample_usage(now);
-                if dirty || last_render.elapsed() >= TICK_INTERVAL {
-                    let _ = term.render(engine.engine().state(), &render_cfg, now, false);
-                    last_render = Instant::now();
-                    dirty = false;
-                }
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        let now = rom::state::current_time();
+        dirty |= engine.engine_mut().poll_lookups(now);
+        dirty |= engine.engine_mut().sample_usage(now);
+        let elapsed = last_render.elapsed();
+        if (dirty && elapsed >= interval) || elapsed >= TICK_INTERVAL {
+            let _ = term.render(engine.engine().state(), &render_cfg, now, false);
+            last_render = Instant::now();
+            dirty = false;
         }
     }
 

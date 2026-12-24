@@ -80,9 +80,9 @@ fn print(lines: &[String], code: i32, palette: Palette) {
             } else {
                 line.clone()
             };
-            println!("{prefix} {body}");
+            crate::ui::println_out(&format!("{prefix} {body}"));
         } else {
-            println!("belay: {line}");
+            crate::ui::println_out(&format!("belay: {line}"));
         }
     }
 }

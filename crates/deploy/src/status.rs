@@ -1,7 +1,7 @@
 //! `belay status`: this machine, read without SSH, and the hosts belay deploys. Needs no sudo and no
 //! settings.
 
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::time::Duration;
 
 use belay_protocol::exit;
@@ -44,7 +44,6 @@ pub fn show(
         },
     };
     let palette = Palette::stdout(global.color);
-    let is_tty = std::io::stdout().is_terminal();
     loop {
         let mut code = if eval_failed { exit::FAILED } else { exit::OK };
         let mut machines: Vec<Status> = here
@@ -72,13 +71,11 @@ pub fn show(
                 ui::println_out(&status::json(machine));
             }
         } else {
-            if watch && is_tty {
-                let mut stdout = std::io::stdout().lock();
-                let _ = write!(
-                    stdout,
+            if watch && palette.styled {
+                ui::print_out(&format!(
                     "\x1b[2J\x1b[H{}\n\n",
                     palette.dim("belay status --watch (every 3s · Ctrl-C to stop)")
-                );
+                ));
             }
             ui::print_out(&status::render_styled(
                 &machines,

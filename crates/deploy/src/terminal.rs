@@ -66,7 +66,9 @@ pub fn confirm(question: &str, description: Option<&str>, palette: Palette) -> b
     {
         prompt = prompt.description(desc);
     }
-    match prompt.run() {
+    let result = prompt.run();
+    interrupt::restore_ctrl_c();
+    match result {
         Ok(answer) => !interrupt::interrupted() && answer,
         Err(_) => false,
     }
@@ -98,19 +100,18 @@ pub fn pick_hosts(hosts: &[Host], title: &str, palette: Palette) -> Result<Vec<H
                 .description(&detail)
         })
         .collect();
-    let chosen = MultiSelect::new(title)
+    let result = MultiSelect::new(title)
         .description("Space to toggle, type `/` to filter, Enter to confirm")
         .filterable(true)
         .min(1)
         .options(options)
         .theme(&theme)
-        .run()
-        .map_err(|err| match err.kind() {
-            std::io::ErrorKind::Interrupted => {
-                Error::refused("selection cancelled; nothing changed")
-            }
-            _ => Error::refused("could not read host selection from terminal").with_source(err),
-        })?;
+        .run();
+    interrupt::restore_ctrl_c();
+    let chosen = result.map_err(|err| match err.kind() {
+        std::io::ErrorKind::Interrupted => Error::refused("selection cancelled; nothing changed"),
+        _ => Error::refused("could not read host selection from terminal").with_source(err),
+    })?;
     interrupt::check()?;
     let selected: Vec<Host> = hosts
         .iter()

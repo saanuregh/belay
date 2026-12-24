@@ -365,12 +365,17 @@ pub fn hyperlink(palette: Palette, url: &str, label: &str) -> String {
     }
 }
 
-/// Wraps `text` to `width` columns with subsequent lines indented by `indent` spaces.
+/// Wraps `text` to `width` columns with subsequent lines indented by `indent` spaces. The first
+/// line is assumed to follow a prefix of `indent` visible columns so every line shares the same
+/// right margin.
 pub fn wrap_indent(text: &str, indent: usize, width: usize) -> String {
-    let usable = width.saturating_sub(indent).max(32);
+    let target = width.max(indent + 20);
     let pad = " ".repeat(indent);
-    let options = textwrap::Options::new(usable).subsequent_indent(&pad);
-    textwrap::fill(text, &options)
+    let options = textwrap::Options::new(target)
+        .initial_indent(&pad)
+        .subsequent_indent(&pad);
+    let filled = textwrap::fill(text, &options);
+    filled.strip_prefix(&pad).unwrap_or(&filled).to_string()
 }
 
 /// Human-friendly relative age of `then` compared to `now`: `just now`, `5m ago`, `3h ago`, `4d ago`.

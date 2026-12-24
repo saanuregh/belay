@@ -139,9 +139,8 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
     progress_session.finish();
     let driven = driven.map_err(|why| Error::refused(format!("{name}: not confirmed: {why}")))?;
     if global.json {
-        println!(
-            "{}",
-            serde_json::json!({
+        ui::println_out(
+            &serde_json::json!({
                 "type": "confirm",
                 "host": name,
                 "outcome": driven.outcome,
@@ -149,6 +148,7 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
                 "message": driven.message,
                 "report": driven.report,
             })
+            .to_string(),
         );
     } else {
         let palette = Palette::stdout(global.color);
@@ -169,9 +169,12 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
                 }
                 _ => (palette.warn_mark(), palette.warn(driven.trial)),
             };
-            println!("{mark} {}: {status}: {where_}{message}", palette.bold(name));
+            ui::println_out(&format!(
+                "{mark} {}: {status}: {where_}{message}",
+                palette.bold(name)
+            ));
         } else {
-            println!("{name}: {}: {where_}{message}", driven.trial);
+            ui::println_out(&format!("{name}: {}: {where_}{message}", driven.trial));
         }
     }
     Ok(match driven.outcome {
@@ -214,25 +217,25 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
     match answer.code() {
         Some(exit::FAILED) if clean => {
             if global.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
+                ui::println_out(
+                    &serde_json::json!({
                         "type": "rollback",
                         "host": name,
                         "clean": true,
                         "report": report,
                     })
+                    .to_string(),
                 );
             } else if palette.styled {
-                println!(
+                ui::println_out(&format!(
                     "{} {}: {}: {}",
                     palette.check_mark(),
                     palette.bold(name),
                     palette.ok("rolled back"),
                     runs_and_boots(report)
-                );
+                ));
             } else {
-                println!("{name}: rolled back: {}", runs_and_boots(report));
+                ui::println_out(&format!("{name}: rolled back: {}", runs_and_boots(report)));
             }
             Ok(exit::OK)
         }
@@ -242,28 +245,28 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
         ))),
         _ => {
             if global.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
+                ui::println_out(
+                    &serde_json::json!({
                         "type": "rollback",
                         "host": name,
                         "clean": false,
                         "report": report,
                     })
+                    .to_string(),
                 );
             } else if palette.styled {
-                println!(
+                ui::println_out(&format!(
                     "{} {}: {}: {}; see `belay status {name}`",
                     palette.cross_mark(),
                     palette.bold(name),
                     palette.err("the rollback did not finish cleanly"),
                     runs_and_boots(report)
-                );
+                ));
             } else {
-                println!(
+                ui::println_out(&format!(
                     "{name}: the rollback did not finish cleanly: {}; see `belay status {name}`",
                     runs_and_boots(report)
-                );
+                ));
             }
             Ok(exit::NEEDS_HUMAN)
         }
@@ -298,24 +301,24 @@ pub fn restart(global: &Global, selection: &Selection, pick: bool) -> Result<i32
         let reached = with_root(global, &on_demand, false, &host, contact(&host, None)?)?;
         let Some(owed) = engine::restart_owed(&reached.report) else {
             if global.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
+                ui::println_out(
+                    &serde_json::json!({
                         "type": "restart",
                         "host": name,
                         "status": "not-needed",
                         "report": reached.report,
                     })
+                    .to_string(),
                 );
             } else if palette.styled {
-                println!(
+                ui::println_out(&format!(
                     "{} {}: {}",
                     palette.check_mark(),
                     palette.bold(name),
                     palette.dim("no restart needed")
-                );
+                ));
             } else {
-                println!("{name}: no restart needed");
+                ui::println_out(&format!("{name}: no restart needed"));
             }
             continue;
         };
