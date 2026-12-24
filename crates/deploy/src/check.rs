@@ -27,8 +27,7 @@ pub fn local(global: &Global) -> Result<i32> {
             "this machine is not on belay (`belay.enable` is off)",
         ));
     }
-    // SAFETY: `geteuid` has no preconditions.
-    let is_root = unsafe { libc::geteuid() } == 0;
+    let is_root = nix::unistd::geteuid().is_root();
     let mut command = if is_root {
         Command::new(ENGINE)
     } else {

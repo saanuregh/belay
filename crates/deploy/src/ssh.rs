@@ -130,16 +130,12 @@ pub fn argv(target: &Target, connection: Connection, remote: &[String]) -> Vec<S
 
 /// Joins words into one POSIX shell command line that splits back into the same words.
 pub fn quote(words: &[String]) -> String {
-    let safe =
-        |character: char| character.is_ascii_alphanumeric() || "_-/.:,=@%+".contains(character);
     words
         .iter()
         .map(|word| {
-            if !word.is_empty() && word.chars().all(safe) {
-                word.clone()
-            } else {
-                format!("'{}'", word.replace('\'', r#"'"'"'"#))
-            }
+            shlex::try_quote(word)
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or_else(|_| format!("'{}'", word.replace('\'', r#"'"'"'"#)))
         })
         .collect::<Vec<_>>()
         .join(" ")

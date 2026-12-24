@@ -15,8 +15,24 @@ clx = "=3.0.7"
 comfy-table = { version = "=8.0.1", features = ["custom_styling"] }
 console = "=0.16.8"
 demand = "=2.4.3"
+dix = { version = "=3.0.0", default-features = false, features = ["store"] }
+itertools = "=0.15.0"
+jiff = { version = "=1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 libc = "=0.2.192"
 miette = { version = "=7.6.0", features = ["fancy-no-backtrace"] }
+nix = { version = "=0.32.0", default-features = false, features = ["fs", "process", "resource", "signal", "term", "user"] }
+proptest = "=1.12.0"
+rom = { version = "=0.6.2", default-features = false }
+rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
+shlex = "=2.0.1"
+strsim = "=0.11.1"
+strum = { version = "=0.28.0", features = ["derive"] }
+supports-hyperlinks = "=3.2.0"
+tempfile = "=3.27.0"
+textwrap = "=0.16.4"
+thiserror = "=2.0.24"
 usage-rs = { version = "=7.7.0", features = ["completions"] }
+wildmatch = "=2.7.0"
+zeroize = "=1.9.2"

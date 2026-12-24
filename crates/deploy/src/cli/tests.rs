@@ -31,7 +31,13 @@ fn plan_with_selectors_and_globals_anywhere() {
     let cli =
         run("--json --color always plan gw @web --flake github:o/r web-* -v -v --non-interactive")
             .unwrap();
-    assert_eq!(cli.command, Command::Plan(names(&["gw", "@web", "web-*"])));
+    assert_eq!(
+        cli.command,
+        Command::Plan {
+            selection: names(&["gw", "@web", "web-*"]),
+            diff: false,
+        }
+    );
     assert_eq!(
         cli.global,
         Global {
@@ -51,11 +57,25 @@ fn defaults() {
     assert_eq!(cli.global.source, Source::Flake(".".into()));
     assert_eq!(
         cli.command,
-        Command::Plan(Selection {
-            selectors: vec![],
-            all: true
-        })
+        Command::Plan {
+            selection: Selection {
+                selectors: vec![],
+                all: true
+            },
+            diff: false,
+        }
     );
+    assert_eq!(
+        run("plan --diff --all").unwrap().command,
+        Command::Plan {
+            selection: Selection {
+                selectors: vec![],
+                all: true
+            },
+            diff: true,
+        }
+    );
+    usage_error("plan --diff --json --all");
 }
 
 #[test]
@@ -189,6 +209,7 @@ fn deploy_options() {
                 addresses,
                 goal: DeployGoal::Boot,
                 ask: true,
+                pick: false,
             }
         )
     );
@@ -401,4 +422,111 @@ fn a_host_never_mixes_with_the_options_of_this_machine() {
         run("rollback gw").unwrap().command,
         Command::Rollback { host: "gw".into() }
     );
+}
+
+#[test]
+fn pick_options_and_conflicts() {
+    assert_eq!(
+        run("deploy --pick").unwrap().command,
+        Command::Deploy(
+            Selection::default(),
+            DeployOptions {
+                pick: true,
+                ..DeployOptions::default()
+            }
+        )
+    );
+    assert_eq!(
+        run("deploy -p --ask").unwrap().command,
+        Command::Deploy(
+            Selection::default(),
+            DeployOptions {
+                pick: true,
+                ask: true,
+                ..DeployOptions::default()
+            }
+        )
+    );
+    assert_eq!(
+        run("restart --pick").unwrap().command,
+        Command::Restart {
+            selection: Selection::default(),
+            pick: true,
+        }
+    );
+    assert_eq!(
+        run("restart gw").unwrap().command,
+        Command::Restart {
+            selection: names(&["gw"]),
+            pick: false,
+        }
+    );
+    usage_error("deploy --pick --all");
+    usage_error("deploy --pick gw");
+    usage_error("deploy --pick --json");
+    usage_error("restart --pick gw");
+    usage_error("restart --pick --json");
+}
+
+#[test]
+fn cli_usage_errors_carry_miette_token_spans() {
+    let err = run("deploy gw --parralel 2").unwrap_err();
+    let styled = err.render(Palette::styled());
+    assert!(styled.contains("belay deploy gw --parralel 2"), "{styled}");
+    assert!(styled.contains("unknown option"), "{styled}");
+    assert!(styled.contains("did you mean `--parallel`?"), "{styled}");
+
+    let cmd_err = run("deply gw").unwrap_err();
+    let cmd_styled = cmd_err.render(Palette::styled());
+    assert!(cmd_styled.contains("belay deply gw"), "{cmd_styled}");
+    assert!(cmd_styled.contains("unknown command"), "{cmd_styled}");
+}
+
+#[test]
+fn usage_test_help_tree_and_dynamic_completion_protocol() {
+    let pages = usage_rs::test::help_tree(RawCli::spec(), usage_rs::test::Page::Long);
+    assert!(pages.contains("belay deploy"), "{pages}");
+    assert!(pages.contains("--diff"), "{pages}");
+    assert!(pages.contains("--pick"), "{pages}");
+
+    // Top-level subcommand completion via usage-test.
+    let sub_cands = usage_rs::test::candidates(RawCli::spec(), "belay de");
+    assert_eq!(sub_cands, vec!["deploy"]);
+
+    // Flag completion on `belay plan --di` and `belay deploy --pi`.
+    assert_eq!(
+        usage_rs::test::candidates(RawCli::spec(), "belay plan --di"),
+        vec!["--diff"]
+    );
+    assert_eq!(
+        usage_rs::test::candidates(RawCli::spec(), "belay deploy --pi"),
+        vec!["--pick"]
+    );
+    assert_eq!(
+        usage_rs::test::candidates(RawCli::spec(), "belay deploy --goal "),
+        vec!["boot", "switch"]
+    );
+
+    // Raw __complete_word__ wire protocol used by installed shell scripts.
+    let reply = handle_protocol_requests(&[
+        OsString::from("__complete_word__"),
+        OsString::from("--shell"),
+        OsString::from("zsh"),
+        OsString::from("--line"),
+        OsString::from("belay plan --di"),
+        OsString::from("--cursor"),
+        OsString::from("15"),
+    ])
+    .unwrap();
+    assert!(reply.contains("--diff"), "{reply}");
+}
+
+proptest::proptest! {
+    #[test]
+    fn cli_parse_never_panics_on_arbitrary_argv(
+        args in proptest::collection::vec(".{0,32}", 0..8)
+    ) {
+        let _ = parse(&args, None);
+        let _ = parse(&args, Some("desk"));
+    }
 }

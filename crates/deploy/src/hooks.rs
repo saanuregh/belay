@@ -8,18 +8,21 @@
 //! failing `afterHost` or `afterRun` hook is a warning.
 
 use std::collections::BTreeMap;
+use std::fs::Permissions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
 
 use serde::Serialize;
 use serde_json::json;
+use strum::IntoStaticStr;
+use tempfile::TempDir;
 
 use crate::error::{Error, Result};
 use crate::exec;
@@ -34,7 +37,8 @@ pub const RUN_DIR_ENV: &str = "BELAY_RUN_DIR";
 /// The name in it that belay keeps for itself.
 pub const OWN: &str = ".belay";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoStaticStr)]
+#[strum(serialize_all = "camelCase")]
 pub enum Point {
     BeforeRun,
     BeforeBuild,
@@ -45,13 +49,7 @@ pub enum Point {
 
 impl Point {
     pub fn name(self) -> &'static str {
-        match self {
-            Point::BeforeRun => "beforeRun",
-            Point::BeforeBuild => "beforeBuild",
-            Point::BeforeActivate => "beforeActivate",
-            Point::AfterHost => "afterHost",
-            Point::AfterRun => "afterRun",
-        }
+        self.into()
     }
 
     fn hooks(self, hooks: &Hooks) -> &BTreeMap<String, Hook> {
@@ -247,46 +245,30 @@ fn prefix_lines(name: &str, pipe: Option<impl Read>) {
 /// any name in it but [`OWN`], which holds belay's own files.
 #[derive(Debug)]
 pub struct RunDir {
+    _dir: TempDir,
     pub path: PathBuf,
 }
 
 impl RunDir {
     pub fn create(id: &str) -> Result<RunDir> {
-        let path = std::env::temp_dir().join(format!("belay-{id}-{}", std::process::id()));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("belay-{id}-"))
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
             .map_err(|source| {
-                Error::failed(format!(
-                    "cannot create the run directory {}",
-                    path.display()
-                ))
-                .with_source(source)
+                Error::failed("cannot create the run directory").with_source(source)
             })?;
-        let run_dir = RunDir { path };
-        let own = run_dir.own();
+        let path = dir.path().to_path_buf();
+        let own = path.join(OWN);
         std::fs::create_dir(&own).map_err(|source| {
             Error::failed(format!("cannot create {}", own.display())).with_source(source)
         })?;
-        Ok(run_dir)
+        Ok(RunDir { _dir: dir, path })
     }
 
     /// The folder of belay's own files.
     pub fn own(&self) -> PathBuf {
         self.path.join(OWN)
-    }
-}
-
-impl Drop for RunDir {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!(
-                "belay: warning: cannot remove the run directory {}: {error}",
-                Path::display(&self.path)
-            );
-        }
     }
 }
 

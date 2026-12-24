@@ -1,6 +1,7 @@
 //! Argument parsing and validation backed by `usage-rs` (`cli::grammar`). Every usage mistake
 //! exits 2 (`belay_protocol::exit::USAGE`) with typo hints.
 
+pub mod complete;
 mod grammar;
 
 use std::collections::BTreeMap;
@@ -61,7 +62,10 @@ pub enum Command {
         long: bool,
     },
     Version,
-    Plan(Selection),
+    Plan {
+        selection: Selection,
+        diff: bool,
+    },
     Build(Selection),
     Deploy(Selection, DeployOptions),
     /// Without a selector: every machine.
@@ -77,7 +81,10 @@ pub enum Command {
     Generations,
     /// `completions <shell> [--install] [--force]`.
     Completions(CompletionsOptions),
-    Restart(Selection),
+    Restart {
+        selection: Selection,
+        pick: bool,
+    },
     /// `switch` of this machine.
     Switch(SwitchOptions),
     /// `build` without a selector, or with this machine's name: this machine's system.
@@ -133,6 +140,8 @@ pub struct DeployOptions {
     pub goal: DeployGoal,
     /// Preview the plan and ask for confirmation before building/activating.
     pub ask: bool,
+    /// Choose target hosts interactively with a fuzzy multi-select picker.
+    pub pick: bool,
 }
 
 impl Default for DeployOptions {
@@ -145,6 +154,7 @@ impl Default for DeployOptions {
             addresses: BTreeMap::new(),
             goal: DeployGoal::Switch,
             ask: false,
+            pick: false,
         }
     }
 }
@@ -198,6 +208,7 @@ pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
                     | "--json"
                     | "--non-interactive"
                     | "--all"
+                    | "--diff"
                     | "--keep-going"
                     | "--sudo"
                     | "--ask"
@@ -399,7 +410,13 @@ fn finalize(
         }
         RawCommand::Plan(p) => {
             forbid_dd("plan")?;
-            Ok(Command::Plan(make_selection(p.selectors, p.all)?))
+            if p.diff && global.json {
+                return Err(Error::usage("`--diff` and `--json` exclude each other"));
+            }
+            Ok(Command::Plan {
+                selection: make_selection(p.selectors, p.all)?,
+                diff: p.diff,
+            })
         }
         RawCommand::Status(s) => {
             forbid_dd("status")?;
@@ -413,12 +430,27 @@ fn finalize(
         }
         RawCommand::Restart(r) => {
             forbid_dd("restart")?;
-            Ok(Command::Restart(make_selection(r.selectors, false)?))
+            if r.pick && !r.selectors.is_empty() {
+                return Err(Error::usage("`--pick` excludes naming hosts"));
+            }
+            if r.pick && global.json {
+                return Err(Error::usage("`--pick` and `--json` exclude each other"));
+            }
+            Ok(Command::Restart {
+                selection: make_selection(r.selectors, false)?,
+                pick: r.pick,
+            })
         }
         RawCommand::Deploy(d) => {
             forbid_dd("deploy")?;
             if d.ask && global.json {
                 return Err(Error::usage("`--ask` and `--json` exclude each other"));
+            }
+            if d.pick && (!d.selectors.is_empty() || d.all) {
+                return Err(Error::usage("`--pick` excludes `--all` and naming hosts"));
+            }
+            if d.pick && global.json {
+                return Err(Error::usage("`--pick` and `--json` exclude each other"));
             }
             let selection = make_selection(d.selectors, d.all)?;
             let parallel = match d.parallel {
@@ -455,6 +487,7 @@ fn finalize(
                     addresses,
                     goal: d.goal.map_or(DeployGoal::Switch, DeployGoal::from),
                     ask: d.ask,
+                    pick: d.pick,
                 },
             ))
         }

@@ -28,7 +28,7 @@ fn argv_puts_options_user_address_and_one_quoted_command() {
             "sr",
             "--",
             "gw.example.net",
-            "nix build '/nix/store/x.drv^out' --no-link",
+            "nix build /nix/store/x.drv'^out' --no-link",
         ])
     );
 }
@@ -66,14 +66,32 @@ fn without_a_user_ssh_config_decides() {
 
 #[test]
 fn quote_keeps_every_word_intact_for_a_posix_shell() {
-    assert_eq!(
-        quote(&strings(&["a", "b-c_d/e.f:g,h=i@j%k+l"])),
-        "a b-c_d/e.f:g,h=i@j%k+l"
-    );
+    let cases: &[&[&str]] = &[
+        &["a", "b-c_d/e.f:g,h=i@j%k+l"],
+        &[""],
+        &["it's"],
+        &["$HOME", "a b", "*"],
+        &["--prompt="],
+        &["nix", "build", "/nix/store/x.drv^out", "--no-link"],
+    ];
+    for case in cases {
+        let words = strings(case);
+        let quoted = quote(&words);
+        assert_eq!(shlex::split(&quoted).unwrap(), words, "quoted: {quoted}");
+    }
     assert_eq!(quote(&strings(&[""])), "''");
-    assert_eq!(quote(&strings(&["it's"])), r#"'it'"'"'s'"#);
     assert_eq!(quote(&strings(&["$HOME", "a b", "*"])), "'$HOME' 'a b' '*'");
-    assert_eq!(quote(&strings(&["--prompt="])), "--prompt=");
+}
+
+proptest::proptest! {
+    #[test]
+    fn quote_round_trips_any_non_nul_words(
+        words in proptest::collection::vec("[^\\x00]{0,32}", 1..8)
+    ) {
+        let quoted = quote(&words);
+        let parsed = shlex::split(&quoted);
+        proptest::prop_assert_eq!(parsed, Some(words));
+    }
 }
 
 #[test]

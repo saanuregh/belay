@@ -355,24 +355,58 @@ pub fn format_duration(duration: Duration) -> String {
     format!("{}h {:02}m", secs / 3_600, (secs % 3_600) / 60)
 }
 
+/// Clickable OSC 8 hyperlink when `palette.styled` and stdout supports hyperlinks; plain `label`
+/// otherwise.
+pub fn hyperlink(palette: Palette, url: &str, label: &str) -> String {
+    if palette.styled && supports_hyperlinks::on(supports_hyperlinks::Stream::Stdout) {
+        format!("\x1b]8;;{url}\x1b\\{label}\x1b]8;;\x1b\\")
+    } else {
+        label.to_string()
+    }
+}
+
+/// Wraps `text` to `width` columns with subsequent lines indented by `indent` spaces.
+pub fn wrap_indent(text: &str, indent: usize, width: usize) -> String {
+    let usable = width.saturating_sub(indent).max(32);
+    let pad = " ".repeat(indent);
+    let options = textwrap::Options::new(usable).subsequent_indent(&pad);
+    textwrap::fill(text, &options)
+}
+
 /// Human-friendly relative age of `then` compared to `now`: `just now`, `5m ago`, `3h ago`, `4d ago`.
 pub fn relative_age(then: SystemTime, now: SystemTime) -> String {
-    let Ok(elapsed) = now.duration_since(then) else {
-        return "in the future".to_string();
+    let (Ok(then_ts), Ok(now_ts)) = (
+        jiff::Timestamp::try_from(then),
+        jiff::Timestamp::try_from(now),
+    ) else {
+        return "an unknown time".to_string();
     };
-    let secs = elapsed.as_secs();
+    let secs = now_ts.as_second() - then_ts.as_second();
+    if secs < 0 {
+        return "in the future".to_string();
+    }
+    let secs = secs.cast_unsigned();
     if secs < 45 {
         "just now".to_string()
     } else if secs < 3_600 {
         format!("{}m ago", secs.div_ceil(60).max(1))
     } else if secs < 86_400 {
         format!("{}h ago", secs / 3_600)
-    } else if secs < 86_400 * 30 {
-        format!("{}d ago", secs / 86_400)
-    } else if secs < 86_400 * 365 {
-        format!("{}mo ago", secs / (86_400 * 30))
     } else {
-        format!("{}y ago", secs / (86_400 * 365))
+        let tz = jiff::tz::TimeZone::UTC;
+        let span = then_ts
+            .to_zoned_datetime(tz.clone())
+            .until((jiff::Unit::Year, &now_ts.to_zoned_datetime(tz)))
+            .ok();
+        if let Some(span) = span {
+            if span.get_years() > 0 {
+                return format!("{}y ago", span.get_years());
+            }
+            if span.get_months() > 0 {
+                return format!("{}mo ago", span.get_months());
+            }
+        }
+        format!("{}d ago", secs / 86_400)
     }
 }
 
@@ -390,7 +424,7 @@ pub fn suggest<'a>(input: &str, candidates: &[&'a str]) -> Option<&'a str> {
     let input_lower = input.to_ascii_lowercase();
     let mut best: Option<(&'a str, usize)> = None;
     for &candidate in candidates {
-        let distance = edit_distance(&input_lower, &candidate.to_ascii_lowercase());
+        let distance = strsim::osa_distance(&input_lower, &candidate.to_ascii_lowercase());
         if distance <= max_distance {
             match best {
                 Some((_, prev)) if distance >= prev => {}
@@ -399,33 +433,6 @@ pub fn suggest<'a>(input: &str, candidates: &[&'a str]) -> Option<&'a str> {
         }
     }
     best.map(|(candidate, _)| candidate)
-}
-
-/// Optimal string alignment (restricted Damerau-Levenshtein) distance.
-fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let (m, n) = (a.len(), b.len());
-    let mut dp = vec![vec![0usize; n + 1]; m + 1];
-    for (i, row) in dp.iter_mut().enumerate() {
-        row[0] = i;
-    }
-    for (j, cell) in dp[0].iter_mut().enumerate() {
-        *cell = j;
-    }
-    for i in 1..=m {
-        for j in 1..=n {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            let mut best = (dp[i - 1][j] + 1)
-                .min(dp[i][j - 1] + 1)
-                .min(dp[i - 1][j - 1] + cost);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                best = best.min(dp[i - 2][j - 2] + 1);
-            }
-            dp[i][j] = best;
-        }
-    }
-    dp[m][n]
 }
 
 #[cfg(test)]

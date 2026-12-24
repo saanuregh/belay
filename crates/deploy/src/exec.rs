@@ -11,11 +11,12 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::{FromRawFd, RawFd};
+use std::os::fd::{BorrowedFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Mutex, PoisonError};
 
 use belay_protocol::exit;
+use nix::sys::stat::{SFlag, fstat};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -134,10 +135,11 @@ fn through_session(fd: &str, selection: &Selection, sudo: bool, argv: &[String])
         .ok_or_else(|| Error::usage(format!("{ENV}={fd} is not a valid session descriptor")))?;
     // Verify `fd` is an open socket before taking ownership so an invalid env var cannot close
     // an unrelated file descriptor.
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `fstat` only reads metadata for `fd` into our stack-allocated `stat`.
-    if unsafe { libc::fstat(fd, &mut stat) } != 0 || (stat.st_mode & libc::S_IFMT) != libc::S_IFSOCK
-    {
+    // SAFETY: `fstat` only queries metadata on `fd` without taking ownership.
+    let stat = fstat(unsafe { BorrowedFd::borrow_raw(fd) })
+        .ok()
+        .filter(|stat| SFlag::from_bits_truncate(stat.st_mode).contains(SFlag::S_IFSOCK));
+    if stat.is_none() {
         return Err(Error::usage(format!(
             "{ENV}={fd} is not an open session socket"
         )));
