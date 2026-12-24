@@ -78,7 +78,8 @@ is involved, uncommitted changes are fine, and `belaySettings` are not read.
 - **`--ask`** asks after the package diff. **`--goal boot`** uses the new system from the next boot on.
 - **`belay rollback`** shows both systems and asks, then goes back to the one before. Run it again to
   return. While a switch runs, it undoes that switch. Inspect available generations with
-  **`belay generations`**, or jump directly with **`belay rollback --to GENERATION`**.
+  **`belay generations`**, pick one interactively with **`belay rollback --pick`** (`-p`), or jump
+  directly with **`belay rollback --to GENERATION`**.
 - **A service that cannot start undoes the whole switch.** To run the new system anyway, use the
   `nixos-rebuild` command that belay prints; it does not go through belay.
 - **The configuration** is the one named like the machine; `--host NAME` picks another.
@@ -161,9 +162,10 @@ The settings name programs that belay runs on your machine, so `belay --flake RE
 
 ### Installing the command
 
-Add `belay.packages.<system>.default` to your machine's packages (bash, zsh, and fish completions
-are installed automatically, or print them with `belay completions bash|zsh|fish`). To use it from
-any folder, name your flake once:
+Add `belay.packages.<system>.default` to your machine's packages (dynamic bash, zsh, and fish
+completions are installed automatically; print or install completions for `bash`, `zsh`, `fish`,
+`nu`, `elvish`, or `powershell` with `belay completions <shell> [--install]`). To use it from any
+folder, name your flake once:
 
 ```nix
 environment.variables.BELAY_FLAKE = "/home/me/infra";
@@ -194,11 +196,11 @@ refused, because Nix reads a commit without them.
 For the machine you are on ([above](#switching-the-machine-you-are-on)):
 
 ```text
-belay switch      [--goal switch|boot] [--ask]  build, show the changes, try, keep or undo
-belay build                                     build and show the changes, change nothing
-belay rollback    [--to GENERATION]             undo the running switch, or go back one system
-belay generations [--json]                      list system generations with versions and markers
-belay check       [--json]                      run this machine's declared health checks once
+belay switch      [--goal switch|boot] [--ask]    build, show the changes, try, keep or undo
+belay build                                       build and show the changes, change nothing
+belay rollback    [--to GENERATION | --pick]      undo the running switch, or go back a generation
+belay generations [--json]                        list system generations with versions and markers
+belay check       [--json]                        run this machine's declared health checks once
 ```
 
 `belay build`, `belay rollback` and `belay check` do the same with this machine's own name. belay
@@ -244,17 +246,23 @@ belay exec    SEL… [--sudo] -- CMD  run a command on hosts
 Utilities & global options:
 
 ```text
-belay help [COMMAND]                detailed help, examples, and exit codes (or `belay <cmd> --help`)
-belay completions bash|zsh|fish     print shell completion script
-belay --version                     print version and protocol number
+belay help [COMMAND]                           detailed help (or `belay <cmd> --help` / `-h`)
+belay completions <shell> [--install]          print or install dynamic shell completions
+belay --version                                print version and protocol number
 ```
 
 - **`--ask`** on `belay deploy` previews the rollout plan (waves, changes, build side, boot protection)
   and asks for confirmation before collecting sudo passwords, building, or activating.
-- **Colors & live progress**: on a terminal, belay uses semantic colors, wave banners, and live
-  single-line progress during trial polling, restarts, and optional check waits. Respects `NO_COLOR`,
-  `CLICOLOR_FORCE`, `TERM=dumb`, and `--color auto|always|never`. Piped output and `--json` stay plain.
-- **Typo hints**: mistyped commands, flags, host names, and `@tags` suggest the closest match.
+- **Colors, diagnostics & hierarchical live progress**: on a terminal, belay renders styled
+  `comfy-table` tables, structured `miette` diagnostics with error codes and help footers,
+  hierarchical `Wave → Host` live progress trees (with OSC 9;4 terminal progress bars in Ghostty,
+  VS Code, VTE, and Windows Terminal) during parallel deploys, restarts, and check waits, and
+  adaptive light/dark interactive pickers (`belay rollback --pick`). Respects `NO_COLOR`,
+  `CLICOLOR_FORCE`, `TERM=dumb`, `CLX_NO_PROGRESS`, and `--color auto|always|never`. Piped output
+  and `--json` stay plain and broken-pipe safe.
+- **Typo hints & completions**: mistyped commands, flags, host names, and `@tags` suggest the
+  closest match. Dynamic shell completions work across `bash`, `zsh`, `fish`, `nu`, `elvish`, and
+  `powershell`, and `belay __usage_spec__` exports the CLI's portable KDL spec.
 
 `belay plan` says `none` under `change` when a deploy would find nothing to do on the host. It compares
 with the flake as it is, or with `requireCommitted` its last commit, without what `beforeBuild` hooks
