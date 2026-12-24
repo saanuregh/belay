@@ -12,6 +12,7 @@ pub fn present() -> bool {
 
 /// Asks `question` on the terminal. No terminal, Ctrl-C, or any answer but yes means no.
 pub fn yes(question: &str) -> bool {
+    let _pause = crate::ui::progress::PauseGuard::acquire();
     let Ok(mut tty) = OpenOptions::new().read(true).write(true).open("/dev/tty") else {
         return false;
     };

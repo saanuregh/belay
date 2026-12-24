@@ -12,7 +12,7 @@ use crate::interrupt;
 use crate::inventory::Host;
 use crate::session::Session;
 use crate::ssh::Connection;
-use crate::ui::{ColorMode, LiveLine};
+use crate::ui::progress::{self, HostJob};
 
 /// How often the checks run: each round starts their units on the host.
 const ROUND: Duration = Duration::from_secs(5);
@@ -20,38 +20,30 @@ const ROUND: Duration = Duration::from_secs(5);
 /// Runs the host's checks until all pass, for up to `bootCheck.timeout` from `since`. Returns the
 /// warning about those that do not; `None` when all pass, when the host has no check to wait for,
 /// or when its engine does not report them.
-pub fn wait(session: &Session, host: &Host, since: Instant, color: ColorMode) -> Option<String> {
+pub fn wait(session: &Session, host: &Host, since: Instant, job: &HostJob) -> Option<String> {
     if !host.optional_checks || interrupt::interrupted() {
         return None;
     }
     let timeout = host.boot_check_timeout;
     let mut shown = None;
-    let mut live = LiveLine::new(color);
     loop {
-        let Some(Failing { checks, why }) = round(session, host) else {
-            live.clear();
-            return None;
-        };
+        let Failing { checks, why } = round(session, host)?;
         if since.elapsed() >= Duration::from_secs(timeout) {
-            live.clear();
             return Some(format!("not passing after {timeout} s: {why}"));
         }
         // What a check says may change every round, so only another set of checks is shown again.
         if shown.as_ref() != Some(&checks) {
-            live.clear();
-            eprintln!(
+            progress::log_stderr(&format!(
                 "belay: {}: waiting up to {timeout} s for its checks: {why}",
                 host.name
-            );
+            ));
             shown = Some(checks);
         }
-        live.update(&format!(
-            "{}: waiting for checks ({}s / {timeout}s): {why}",
-            host.name,
+        job.message(&format!(
+            "waiting for checks ({}s / {timeout}s): {why}",
             since.elapsed().as_secs()
         ));
         if !interrupt::sleep(ROUND) {
-            live.clear();
             return Some(format!("interrupted while waiting for its checks: {why}"));
         }
     }

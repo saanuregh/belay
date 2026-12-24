@@ -4,12 +4,10 @@ mod build;
 mod check;
 mod cli;
 mod commands;
-mod completions;
 mod drive;
 mod engine;
 mod error;
 mod exec;
-mod help;
 mod hooks;
 mod interrupt;
 mod inventory;
@@ -45,24 +43,19 @@ use crate::setup::{OnDemand, Setup};
 use crate::ui::{ColorMode, Palette};
 
 fn main() {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(reply) = cli::handle_protocol_requests(&raw_args) {
+        ui::print_out(&reply);
+        return;
+    }
     let code = match sudo::protect_process()
         .and_then(|()| interrupt::install())
-        .and_then(|()| run())
+        .and_then(|()| run(raw_args))
     {
         Ok(code) => code,
         Err(error) => {
             let palette = Palette::stderr(ColorMode::Auto);
-            if palette.styled {
-                eprintln!("{} {error}", palette.err_bold("belay:"));
-            } else {
-                eprintln!("belay: {error}");
-            }
-            if let Some(hint) = &error.hint {
-                eprintln!("  {}", palette.command_hint("hint:", hint));
-            }
-            if error.exit == exit::USAGE {
-                eprintln!("run `belay --help` for usage");
-            }
+            let _ = calm_io::stderr!("{}", error.render(palette));
             error.exit
         }
     };
@@ -74,9 +67,9 @@ fn main() {
     });
 }
 
-fn run() -> Result<i32> {
-    let args = std::env::args_os()
-        .skip(1)
+fn run(raw_args: Vec<std::ffi::OsString>) -> Result<i32> {
+    let args = raw_args
+        .into_iter()
         .map(|arg| {
             arg.into_string()
                 .map_err(|arg| Error::usage(format!("argument {arg:?} is not valid UTF-8")))
@@ -89,24 +82,28 @@ fn run() -> Result<i32> {
         mut global,
         command,
     } = cli::parse(&args, here)?;
-    match &command {
-        Command::Help(topic) => {
-            print!(
-                "{}",
-                help::render(topic.as_deref(), Palette::stdout(global.color))
-            );
+    match command {
+        Command::Help { topic, long } => {
+            ui::print_out(&cli::render_help(
+                topic.as_deref(),
+                long,
+                Palette::stdout(global.color),
+            ));
             return Ok(exit::OK);
         }
         Command::Version => {
-            println!(
+            ui::println_out(&format!(
                 "belay {} (protocol {})",
                 env!("CARGO_PKG_VERSION"),
                 belay_protocol::PROTOCOL
-            );
+            ));
             return Ok(exit::OK);
         }
-        Command::Completions(shell) => {
-            print!("{}", completions::generate(*shell));
+        Command::Completions(options) => {
+            options
+                .into_usage()
+                .run_split("belay", &mut std::io::stdout(), &mut std::io::stderr())
+                .map_err(|err| Error::failed(format!("cannot generate completions: {err}")))?;
             return Ok(exit::OK);
         }
         _ => {}
@@ -115,7 +112,7 @@ fn run() -> Result<i32> {
         // Inside a hook it goes through the running deploy.
         Command::Exec { .. } => std::env::var_os(exec::ENV).is_none(),
         Command::Status { selection, .. } => !status::only_here(selection, here),
-        Command::Help(_)
+        Command::Help { .. }
         | Command::Version
         | Command::Completions(_)
         | Command::Generations
@@ -152,13 +149,13 @@ fn run() -> Result<i32> {
     }
     let source = source_known.then_some(&global.source);
     match command {
-        Command::Help(_) | Command::Version | Command::Completions(_) => Ok(exit::OK),
+        Command::Help { .. } | Command::Version | Command::Completions(_) => Ok(exit::OK),
         Command::Generations => local::generations(&global),
         Command::CheckHere => check::local(&global),
         Command::Check(selection) => check::remote(&global, &selection),
         Command::Switch(options) => local::switch(&global, &options),
         Command::BuildHere(options) => local::build(&global, &options),
-        Command::RollbackHere { to } => local::rollback(&global, source, to),
+        Command::RollbackHere { to, pick } => local::rollback(&global, source, to, pick),
         Command::Plan(selection) => plan(&global, &selection),
         Command::Build(selection) => build(&global, &selection),
         Command::Deploy(selection, options) => run::deploy(&global, &selection, &options),
@@ -208,12 +205,12 @@ fn plan(global: &Global, selection: &Selection) -> Result<i32> {
     });
     let rows = report::plan_rows(&reached, &toplevels);
     if global.json {
-        println!("{}", report::plan_json(&rows));
+        ui::println_out(&report::plan_json(&rows));
     } else {
-        print!(
-            "{}",
-            report::render_plan_styled(&rows, Palette::stdout(global.color))
-        );
+        ui::print_out(&report::render_plan_styled(
+            &rows,
+            Palette::stdout(global.color),
+        ));
     }
     let known = rows.iter().all(|row| row.change.is_some());
     Ok(if known { exit::OK } else { exit::FAILED })
@@ -274,12 +271,12 @@ fn build(global: &Global, selection: &Selection) -> Result<i32> {
         })
         .collect();
     if global.json {
-        println!("{}", report::build_json(&rows));
+        ui::println_out(&report::build_json(&rows));
     } else {
-        print!(
-            "{}",
-            report::render_build_styled(&rows, Palette::stdout(global.color))
-        );
+        ui::print_out(&report::render_build_styled(
+            &rows,
+            Palette::stdout(global.color),
+        ));
     }
     Ok(if failed { exit::FAILED } else { exit::OK })
 }

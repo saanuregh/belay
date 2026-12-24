@@ -1,38 +1,19 @@
-//! Hand-written argument parsing. Global options go anywhere before `--`; every mistake is a
-//! usage error (exit 2) with typo suggestions.
+//! Argument parsing and validation backed by `usage-rs` (`cli::grammar`). Every usage mistake
+//! exits 2 (`belay_protocol::exit::USAGE`) with typo hints.
+
+mod grammar;
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 
-use crate::completions::Shell;
+use usage_rs::completion::Completion;
+use usage_rs::help::Style as HelpStyle;
+
 use crate::error::{Error, Result};
-use crate::help::COMMANDS;
 use crate::inventory::{BuildOn, RestartWhen, Selection, Selector, Source};
-use crate::ui::{self, ColorMode};
+use crate::ui::{ColorMode, Palette};
 
-const KNOWN_OPTIONS: [&str; 22] = [
-    "--flake",
-    "--file",
-    "--attr",
-    "--json",
-    "--non-interactive",
-    "--color",
-    "--verbose",
-    "--version",
-    "--help",
-    "--all",
-    "--keep-going",
-    "--sudo",
-    "--ask",
-    "--watch",
-    "--restart",
-    "--parallel",
-    "--build-on",
-    "--address",
-    "--goal",
-    "--host",
-    "--to",
-    "-v",
-];
+use grammar::{RawCli, RawCommand, extract_color, translate_error};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cli {
@@ -56,9 +37,29 @@ pub struct Global {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionsOptions {
+    pub shell: String,
+    pub install: bool,
+    pub force: bool,
+}
+
+impl CompletionsOptions {
+    pub fn into_usage(self) -> Completion {
+        Completion {
+            shell: self.shell,
+            install: self.install,
+            force: self.force,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Global help (`None`) or dedicated help for one subcommand (`Some`).
-    Help(Option<String>),
+    Help {
+        topic: Option<String>,
+        long: bool,
+    },
     Version,
     Plan(Selection),
     Build(Selection),
@@ -74,8 +75,8 @@ pub enum Command {
     CheckHere,
     /// `generations`: list system generations on this machine.
     Generations,
-    /// `completions bash|zsh|fish`.
-    Completions(Shell),
+    /// `completions <shell> [--install] [--force]`.
+    Completions(CompletionsOptions),
     Restart(Selection),
     /// `switch` of this machine.
     Switch(SwitchOptions),
@@ -85,6 +86,8 @@ pub enum Command {
     RollbackHere {
         /// The generation to go to, instead of the previous system.
         to: Option<u64>,
+        /// Choose a generation interactively with a fuzzy picker.
+        pick: bool,
     },
     Confirm {
         host: String,
@@ -152,76 +155,40 @@ pub enum DeployGoal {
     Boot,
 }
 
+/// Answers `usage-rs` hidden protocol endpoints (`__complete_word__` for dynamic tab completion,
+/// `__usage_spec__` for portable KDL spec export) before normal parsing.
+pub fn handle_protocol_requests(raw_args: &[OsString]) -> Option<String> {
+    if let Some(reply) = RawCli::completion_request(raw_args) {
+        return Some(reply);
+    }
+    let refs: Vec<&OsStr> = raw_args.iter().map(OsString::as_os_str).collect();
+    RawCli::spec_request(&refs)
+}
+
+/// Renders styled or plain help generated directly from `RawCli`'s `usage-rs` spec.
+pub fn render_help(topic: Option<&str>, long: bool, palette: Palette) -> String {
+    let style = if palette.styled {
+        HelpStyle::COLOURED
+    } else {
+        HelpStyle::PLAIN
+    };
+    let root = RawCli::command();
+    let target = match topic {
+        None => root,
+        Some(name) => root
+            .subcommands
+            .iter()
+            .copied()
+            .find(|sub| sub.name == name || sub.aliases.contains(&name))
+            .unwrap_or(root),
+    };
+    usage_rs::help::render_styled(RawCli::spec(), target, long, style).unwrap_or_default()
+}
+
 /// Parses the arguments after the program name. `here` is this machine's name when it is on belay.
 pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
-    let mut global = Global::default();
-    let (mut flake, mut file, mut attr) = (None, None, None);
-    let mut help = false;
-    let mut version = false;
-    let mut words: Vec<String> = Vec::new();
-    let mut options: Vec<(String, Option<String>)> = Vec::new();
-    let mut after_separator: Option<Vec<String>> = None;
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        index += 1;
-        if arg == "--" {
-            after_separator = Some(args[index..].to_vec());
-            break;
-        }
-        if !arg.starts_with('-') || arg == "-" {
-            words.push(arg.clone());
-            continue;
-        }
-        let (flag, inline) = match arg.split_once('=') {
-            Some((flag, value)) if arg.starts_with("--") => (flag, Some(value.to_string())),
-            _ => (arg.as_str(), None),
-        };
-        let mut value = || -> Result<String> {
-            if let Some(value) = &inline {
-                return Ok(value.clone());
-            }
-            let value = args
-                .get(index)
-                .ok_or_else(|| Error::usage(format!("`{flag}` needs a value")))?;
-            index += 1;
-            Ok(value.clone())
-        };
-        match flag {
-            "-h" | "--help" => help = true,
-            "-V" | "--version" => version = true,
-            "--flake" => flake = Some(value()?),
-            "--file" => file = Some(value()?),
-            "--attr" => attr = Some(value()?),
-            "--color" => {
-                let raw = value()?;
-                global.color = ColorMode::parse(&raw).ok_or_else(|| {
-                    Error::usage(format!(
-                        "`--color` takes `auto`, `always`, or `never`, not `{raw}`"
-                    ))
-                })?;
-            }
-            "--json" => global.json = true,
-            "--non-interactive" => global.non_interactive = true,
-            "-v" | "--verbose" => global.verbose = global.verbose.saturating_add(1),
-            "-w" | "--watch" => options.push(("--watch".to_string(), None)),
-            "--all" | "--keep-going" | "--sudo" | "--ask" => {
-                options.push((flag.to_string(), None));
-            }
-            "--restart" | "--parallel" | "--build-on" | "--address" | "--goal" | "--host"
-            | "--to" => {
-                let value = value()?;
-                options.push((flag.to_string(), Some(value)));
-            }
-            _ => {
-                let mut error = Error::usage(format!("unknown option `{arg}`"));
-                if let Some(close) = ui::suggest(flag, &KNOWN_OPTIONS) {
-                    error = error.with_hint(format!("did you mean `{close}`?"));
-                }
-                return Err(error);
-            }
-        }
-        if inline.is_some()
+    for arg in args.iter().take_while(|a| a.as_str() != "--") {
+        if let Some((flag, _)) = arg.split_once('=')
             && matches!(
                 flag,
                 "--help"
@@ -234,31 +201,43 @@ pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
                     | "--keep-going"
                     | "--sudo"
                     | "--ask"
+                    | "--pick"
+                    | "--install"
+                    | "--force"
             )
         {
             return Err(Error::usage(format!("`{flag}` takes no value")));
         }
     }
-    if help {
-        let topic = words
-            .first()
-            .filter(|word| COMMANDS.contains(&word.as_str()))
-            .cloned();
-        return Ok(Cli {
-            source_given: false,
-            global,
-            command: Command::Help(topic),
-        });
-    }
-    if version {
-        return Ok(Cli {
-            source_given: false,
-            global,
-            command: Command::Version,
-        });
-    }
-    let source_given = flake.is_some() || file.is_some();
-    global.source = match (flake, file, attr) {
+    let argv: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    let has_double_dash = args.iter().any(|arg| arg == "--");
+    let raw = match RawCli::parse_from(&argv) {
+        Ok(raw) => raw,
+        Err(usage_rs::Error::Help { cmd, long }) => {
+            return Ok(Cli {
+                source_given: false,
+                global: Global {
+                    color: extract_color(args),
+                    ..Global::default()
+                },
+                command: Command::Help {
+                    topic: (cmd.name != "belay").then(|| cmd.name.to_string()),
+                    long,
+                },
+            });
+        }
+        Err(usage_rs::Error::Version { .. }) => {
+            return Ok(Cli {
+                source_given: false,
+                global: Global::default(),
+                command: Command::Version,
+            });
+        }
+        Err(err) => return Err(translate_error(args, &argv, &err)),
+    };
+
+    let source_given = raw.flake.is_some() || raw.file.is_some();
+    let source = match (raw.flake, raw.file, raw.attr) {
         (None, None, None) => Source::default(),
         (Some(reference), None, None) => Source::Flake(reference),
         (None, Some(path), Some(attr)) => Source::File { path, attr },
@@ -269,240 +248,251 @@ pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
         }
         _ => return Err(Error::usage("`--file` and `--attr` go together")),
     };
-    if words.is_empty() {
+    let global = Global {
+        source,
+        json: raw.json,
+        non_interactive: raw.non_interactive,
+        verbose: raw.verbose,
+        color: raw.color.map_or(ColorMode::Auto, ColorMode::from),
+    };
+    let Some(sub) = raw.command else {
         return Err(Error::usage(
             "no command given; see the usage with `belay --help`",
         ));
-    }
-    let name = words.remove(0);
-    if name == "help" {
-        if !options.is_empty() || after_separator.is_some() || words.len() > 1 {
-            return Err(Error::usage("`belay help` takes at most one command name"));
-        }
-        if let Some(topic) = words.first()
-            && !COMMANDS.contains(&topic.as_str())
-        {
-            let mut error = Error::usage(format!("unknown command `{topic}`"));
-            if let Some(close) = ui::suggest(topic, &COMMANDS) {
-                error = error.with_hint(format!("did you mean `{close}`?"));
-            }
-            return Err(error);
-        }
-        return Ok(Cli {
-            source_given: false,
-            global,
-            command: Command::Help(words.into_iter().next()),
-        });
-    }
-    if name == "completions" {
-        if !options.is_empty() || after_separator.is_some() {
-            return Err(Error::usage(
-                "`belay completions` takes only bash, zsh, or fish",
-            ));
-        }
-        let [shell_name] = <[String; 1]>::try_from(words)
-            .map_err(|_| Error::usage("`belay completions` needs one shell: bash, zsh, or fish"))?;
-        let shell = Shell::parse(&shell_name).ok_or_else(|| {
-            let mut error = Error::usage(format!(
-                "`belay completions` does not know `{shell_name}` (use bash, zsh, or fish)"
-            ));
-            if let Some(close) = ui::suggest(&shell_name, &["bash", "zsh", "fish"]) {
-                error = error.with_hint(format!("did you mean `{close}`?"));
-            }
-            error
-        })?;
-        return Ok(Cli {
-            source_given: false,
-            global,
-            command: Command::Completions(shell),
-        });
-    }
-    if name == "generations" {
-        if !options.is_empty() || !words.is_empty() || after_separator.is_some() {
-            return Err(Error::usage("`belay generations` takes no arguments"));
-        }
-        return Ok(Cli {
-            source_given: false,
-            global,
-            command: Command::Generations,
-        });
-    }
-    if name == "switch" && !words.is_empty() {
-        return Err(Error::usage(format!(
-            "`belay switch` switches the machine you are on; deploy another host with `belay \
-             deploy {0}`, or use the configuration of that name here with `--host {0}`",
-            words[0]
-        )));
-    }
-    let all = options.iter().any(|(flag, _)| flag == "--all");
-    // `--json` output is only made for other hosts, so there the name goes the long way.
-    if matches!(name.as_str(), "build" | "rollback" | "check")
-        && matches!(words.as_slice(), [only] if Some(only.as_str()) == here)
-        && !all
-        && !global.json
-    {
-        words.clear();
-    }
-    let for_this_machine = match name.as_str() {
-        "switch" => true,
-        "build" | "rollback" | "check" => words.is_empty() && !all,
-        _ => false,
     };
-    let allowed: &[&str] = match name.as_str() {
-        "switch" => &["--goal", "--ask", "--host"],
-        "build" if for_this_machine => &["--host"],
-        "rollback" if for_this_machine => &["--to"],
-        "check" if for_this_machine => &[],
-        "plan" | "build" | "check" => &["--all"],
-        "deploy" => &[
-            "--all",
-            "--ask",
-            "--restart",
-            "--parallel",
-            "--keep-going",
-            "--build-on",
-            "--address",
-            "--goal",
-        ],
-        "status" => &["--watch"],
-        "confirm" => &["--address"],
-        "exec" => &["--sudo"],
-        "restart" | "rollback" => &[],
-        _ => {
-            let mut error = Error::usage(format!("unknown command `{name}`"));
-            if let Some(close) = ui::suggest(&name, &COMMANDS) {
-                error = error.with_hint(format!("did you mean `belay {close}`?"));
-            }
-            return Err(error);
-        }
-    };
-    if let Some((flag, _)) = options
-        .iter()
-        .find(|(flag, _)| !allowed.contains(&flag.as_str()))
-    {
-        return Err(Error::usage(format!("`belay {name}` takes no `{flag}`")));
-    }
-    let takes_words =
-        name == "exec" || (for_this_machine && matches!(name.as_str(), "switch" | "build"));
-    if !takes_words && after_separator.is_some() {
-        return Err(Error::usage(format!(
-            "`belay {name}` takes nothing after `--`"
-        )));
-    }
-    if for_this_machine {
-        if global.json && name != "check" {
-            return Err(Error::usage(format!(
-                "`belay {name}` of this machine takes no `--json`"
-            )));
-        }
-        return Ok(Cli {
-            source_given,
-            global,
-            command: command_here(&name, &options, after_separator.unwrap_or_default())?,
-        });
-    }
-    let has = |wanted: &str| options.iter().any(|(flag, _)| flag == wanted);
-    let selection = Selection {
-        selectors: words.iter().map(|word| Selector::parse(word)).collect(),
-        all: has("--all"),
-    };
-    if selection.all && !selection.selectors.is_empty() {
-        return Err(Error::usage("`--all` excludes naming hosts"));
-    }
-    let command = match name.as_str() {
-        "plan" => Command::Plan(selection),
-        "build" => Command::Build(selection),
-        "check" => Command::Check(selection),
-        "status" => {
-            let watch = has("--watch");
-            if watch && global.json {
-                return Err(Error::usage("`--watch` and `--json` exclude each other"));
-            }
-            Command::Status { selection, watch }
-        }
-        "restart" => Command::Restart(selection),
-        "deploy" => {
-            let deploy = deploy_options(&options)?;
-            if deploy.ask && global.json {
-                return Err(Error::usage("`--ask` and `--json` exclude each other"));
-            }
-            Command::Deploy(selection, deploy)
-        }
-        "confirm" => {
-            let address = options.into_iter().find_map(|(_, value)| value);
-            if let Some(address) = &address {
-                crate::ssh::validate_address(address)?;
-            }
-            Command::Confirm {
-                host: one_host(&name, words)?,
-                address,
-            }
-        }
-        "rollback" => Command::Rollback {
-            host: one_host(&name, words)?,
-        },
-        _ => {
-            if global.json {
-                return Err(Error::usage("`belay exec` takes no `--json`"));
-            }
-            let argv = after_separator.unwrap_or_default();
-            if argv.is_empty() {
-                return Err(Error::usage("`belay exec` needs a command after `--`"));
-            }
-            Command::Exec {
-                selection,
-                sudo: has("--sudo"),
-                argv,
-            }
-        }
-    };
+
+    let command = finalize(sub, &global, here, has_double_dash)?;
     Ok(Cli {
-        source_given,
+        source_given: source_given
+            && !matches!(
+                command,
+                Command::Help { .. }
+                    | Command::Version
+                    | Command::Completions(_)
+                    | Command::Generations
+            ),
         global,
         command,
     })
 }
 
-/// A command for the machine belay runs on.
-fn command_here(
-    name: &str,
-    options: &[(String, Option<String>)],
-    nix_args: Vec<String>,
+fn finalize(
+    sub: RawCommand,
+    global: &Global,
+    here: Option<&str>,
+    has_double_dash: bool,
 ) -> Result<Command> {
-    let value = |wanted: &str| {
-        let found = options.iter().rev().find(|(flag, _)| flag == wanted);
-        found.and_then(|(_, value)| value.clone())
+    let forbid_dd = |name: &str| -> Result<()> {
+        if has_double_dash {
+            return Err(Error::usage(format!(
+                "`belay {name}` takes nothing after `--`"
+            )));
+        }
+        Ok(())
     };
-    let build = LocalBuild {
-        host: value("--host"),
-        nix_args,
-    };
-    Ok(match name {
-        "switch" => Command::Switch(SwitchOptions {
-            build,
-            goal: value("--goal").map_or(Ok(DeployGoal::Switch), |goal| deploy_goal(&goal))?,
-            ask: options.iter().any(|(flag, _)| flag == "--ask"),
-        }),
-        "build" => Command::BuildHere(build),
-        "check" => Command::CheckHere,
-        _ => Command::RollbackHere {
-            to: value("--to")
-                .map(|text| {
-                    text.parse().map_err(|_| {
-                        Error::usage(format!("`--to` takes a generation number, not `{text}`"))
+    match sub {
+        RawCommand::Completions(comp) => {
+            forbid_dd("completions")?;
+            Ok(Command::Completions(CompletionsOptions {
+                shell: comp.shell,
+                install: comp.install,
+                force: comp.force,
+            }))
+        }
+        RawCommand::Generations(_) => {
+            forbid_dd("generations")?;
+            Ok(Command::Generations)
+        }
+        RawCommand::Switch(sw) => {
+            if let Some(first) = sw.unexpected.first() {
+                return Err(Error::usage(format!(
+                    "`belay switch` switches the machine you are on; deploy another host with \
+                     `belay deploy {first}`, or use the configuration of that name here with \
+                     `--host {first}`"
+                )));
+            }
+            if global.json {
+                return Err(Error::usage(
+                    "`belay switch` of this machine takes no `--json`",
+                ));
+            }
+            Ok(Command::Switch(SwitchOptions {
+                build: LocalBuild {
+                    host: sw.host,
+                    nix_args: sw.nix_args,
+                },
+                goal: sw.goal.map_or(DeployGoal::Switch, DeployGoal::from),
+                ask: sw.ask,
+            }))
+        }
+        RawCommand::Build(mut b) => {
+            if matches!(b.selectors.as_slice(), [only] if Some(only.as_str()) == here)
+                && !b.all
+                && !global.json
+            {
+                b.selectors.clear();
+            }
+            let local = b.selectors.is_empty() && !b.all;
+            if local {
+                if global.json {
+                    return Err(Error::usage(
+                        "`belay build` of this machine takes no `--json`",
+                    ));
+                }
+                return Ok(Command::BuildHere(LocalBuild {
+                    host: b.host,
+                    nix_args: b.nix_args,
+                }));
+            }
+            if b.host.is_some() {
+                return Err(Error::usage("`belay build` takes no `--host`"));
+            }
+            forbid_dd("build")?;
+            Ok(Command::Build(make_selection(b.selectors, b.all)?))
+        }
+        RawCommand::Rollback(mut r) => {
+            forbid_dd("rollback")?;
+            if matches!(r.selectors.as_slice(), [only] if Some(only.as_str()) == here)
+                && !global.json
+            {
+                r.selectors.clear();
+            }
+            if r.selectors.is_empty() {
+                if global.json {
+                    return Err(Error::usage(
+                        "`belay rollback` of this machine takes no `--json`",
+                    ));
+                }
+                let to =
+                    r.to.map(|text| {
+                        text.parse().map_err(|_| {
+                            Error::usage(format!("`--to` takes a generation number, not `{text}`"))
+                        })
                     })
-                })
-                .transpose()?,
-        },
-    })
+                    .transpose()?;
+                return Ok(Command::RollbackHere { to, pick: r.pick });
+            }
+            if r.to.is_some() {
+                return Err(Error::usage("`belay rollback` takes no `--to`"));
+            }
+            if r.pick {
+                return Err(Error::usage(
+                    "`--pick` only applies to rolling back this machine",
+                ));
+            }
+            Ok(Command::Rollback {
+                host: one_host("rollback", r.selectors)?,
+            })
+        }
+        RawCommand::Check(mut c) => {
+            forbid_dd("check")?;
+            if matches!(c.selectors.as_slice(), [only] if Some(only.as_str()) == here)
+                && !c.all
+                && !global.json
+            {
+                c.selectors.clear();
+            }
+            if c.selectors.is_empty() && !c.all {
+                return Ok(Command::CheckHere);
+            }
+            Ok(Command::Check(make_selection(c.selectors, c.all)?))
+        }
+        RawCommand::Plan(p) => {
+            forbid_dd("plan")?;
+            Ok(Command::Plan(make_selection(p.selectors, p.all)?))
+        }
+        RawCommand::Status(s) => {
+            forbid_dd("status")?;
+            if s.watch && global.json {
+                return Err(Error::usage("`--watch` and `--json` exclude each other"));
+            }
+            Ok(Command::Status {
+                selection: make_selection(s.selectors, false)?,
+                watch: s.watch,
+            })
+        }
+        RawCommand::Restart(r) => {
+            forbid_dd("restart")?;
+            Ok(Command::Restart(make_selection(r.selectors, false)?))
+        }
+        RawCommand::Deploy(d) => {
+            forbid_dd("deploy")?;
+            if d.ask && global.json {
+                return Err(Error::usage("`--ask` and `--json` exclude each other"));
+            }
+            let selection = make_selection(d.selectors, d.all)?;
+            let parallel = match d.parallel {
+                None => 1,
+                Some(value) => value
+                    .parse()
+                    .ok()
+                    .filter(|count| *count > 0)
+                    .ok_or_else(|| Error::usage(format!("`--parallel` does not take `{value}`")))?,
+            };
+            let mut addresses = BTreeMap::new();
+            for entry in d.address {
+                let (host, address) = entry
+                    .split_once('=')
+                    .filter(|(host, address)| !host.is_empty() && !address.is_empty())
+                    .ok_or_else(|| {
+                        Error::usage(format!("`--address` takes HOST=ADDR, not `{entry}`"))
+                    })?;
+                crate::ssh::validate_address(address)?;
+                if addresses
+                    .insert(host.to_string(), address.to_string())
+                    .is_some()
+                {
+                    return Err(Error::usage(format!("`--address` names `{host}` twice")));
+                }
+            }
+            Ok(Command::Deploy(
+                selection,
+                DeployOptions {
+                    restart: d.restart.map(RestartWhen::from),
+                    parallel,
+                    keep_going: d.keep_going,
+                    build_on: d.build_on.map(BuildOn::from),
+                    addresses,
+                    goal: d.goal.map_or(DeployGoal::Switch, DeployGoal::from),
+                    ask: d.ask,
+                },
+            ))
+        }
+        RawCommand::Confirm(c) => {
+            forbid_dd("confirm")?;
+            if let Some(address) = &c.address {
+                crate::ssh::validate_address(address)?;
+            }
+            Ok(Command::Confirm {
+                host: one_host("confirm", c.hosts)?,
+                address: c.address,
+            })
+        }
+        RawCommand::Exec(e) => {
+            if global.json {
+                return Err(Error::usage("`belay exec` takes no `--json`"));
+            }
+            if e.argv.is_empty() {
+                return Err(Error::usage("`belay exec` needs a command after `--`"));
+            }
+            Ok(Command::Exec {
+                selection: make_selection(e.selectors, false)?,
+                sudo: e.sudo,
+                argv: e.argv,
+            })
+        }
+    }
 }
 
-fn deploy_goal(text: &str) -> Result<DeployGoal> {
-    match text {
-        "switch" => Ok(DeployGoal::Switch),
-        "boot" => Ok(DeployGoal::Boot),
-        _ => Err(Error::usage(format!("`--goal` does not take `{text}`"))),
+fn make_selection(words: Vec<String>, all: bool) -> Result<Selection> {
+    let selection = Selection {
+        selectors: words.iter().map(|word| Selector::parse(word)).collect(),
+        all,
+    };
+    if selection.all && !selection.selectors.is_empty() {
+        return Err(Error::usage("`--all` excludes naming hosts"));
     }
+    Ok(selection)
 }
 
 fn one_host(command: &str, words: Vec<String>) -> Result<String> {
@@ -512,60 +502,6 @@ fn one_host(command: &str, words: Vec<String>) -> Result<String> {
             "`belay {command}` takes exactly one host name"
         ))),
     }
-}
-
-fn deploy_options(options: &[(String, Option<String>)]) -> Result<DeployOptions> {
-    let mut deploy = DeployOptions::default();
-    for (flag, value) in options {
-        let value = value.as_deref().unwrap_or_default();
-        let invalid = || Error::usage(format!("`{flag}` does not take `{value}`"));
-        match flag.as_str() {
-            "--keep-going" => deploy.keep_going = true,
-            "--ask" => deploy.ask = true,
-            "--restart" => {
-                deploy.restart = Some(match value {
-                    "ask" => RestartWhen::Ask,
-                    "auto" => RestartWhen::Auto,
-                    "never" => RestartWhen::Never,
-                    _ => return Err(invalid()),
-                });
-            }
-            "--build-on" => {
-                deploy.build_on = Some(match value {
-                    "auto" => BuildOn::Auto,
-                    "local" => BuildOn::Local,
-                    "target" => BuildOn::Target,
-                    _ => return Err(invalid()),
-                });
-            }
-            "--goal" => deploy.goal = deploy_goal(value)?,
-            "--parallel" => {
-                deploy.parallel = value
-                    .parse()
-                    .ok()
-                    .filter(|count| *count > 0)
-                    .ok_or_else(invalid)?;
-            }
-            "--address" => {
-                let (host, address) = value
-                    .split_once('=')
-                    .filter(|(host, address)| !host.is_empty() && !address.is_empty())
-                    .ok_or_else(|| {
-                        Error::usage(format!("`--address` takes HOST=ADDR, not `{value}`"))
-                    })?;
-                crate::ssh::validate_address(address)?;
-                if deploy
-                    .addresses
-                    .insert(host.to_string(), address.to_string())
-                    .is_some()
-                {
-                    return Err(Error::usage(format!("`--address` names `{host}` twice")));
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(deploy)
 }
 
 #[cfg(test)]

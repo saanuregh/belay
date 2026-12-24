@@ -64,10 +64,10 @@ pub fn local(global: &Global) -> Result<i32> {
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "localhost".to_string());
     if global.json {
-        println!("{}", host_check_json(&host, code, &report));
+        ui::println_out(&host_check_json(&host, code, &report));
     } else {
         let palette = Palette::stdout(global.color);
-        print!("{}", render_host_checks(&host, &report, palette));
+        ui::print_out(&render_host_checks(&host, &report, palette));
     }
     Ok(code)
 }
@@ -136,12 +136,12 @@ pub fn remote(global: &Global, selection: &Selection) -> Result<i32> {
             continue;
         };
         if global.json {
-            println!("{}", host_check_json(&host.name, code, &report));
+            ui::println_out(&host_check_json(&host.name, code, &report));
         } else {
             if index > 0 {
-                println!();
+                ui::println_out("");
             }
-            print!("{}", render_host_checks(&host.name, &report, palette));
+            ui::print_out(&render_host_checks(&host.name, &report, palette));
         }
     }
     Ok(worst_exit(&codes))

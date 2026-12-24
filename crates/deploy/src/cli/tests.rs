@@ -87,14 +87,26 @@ fn source_mistakes() {
 
 #[test]
 fn help_version_and_completions() {
-    assert_eq!(run("--help").unwrap().command, Command::Help(None));
+    assert_eq!(
+        run("--help").unwrap().command,
+        Command::Help {
+            topic: None,
+            long: true,
+        }
+    );
     assert_eq!(
         run("deploy -h").unwrap().command,
-        Command::Help(Some("deploy".into()))
+        Command::Help {
+            topic: Some("deploy".into()),
+            long: false,
+        }
     );
     assert_eq!(
         run("help switch").unwrap().command,
-        Command::Help(Some("switch".into()))
+        Command::Help {
+            topic: Some("switch".into()),
+            long: true,
+        }
     );
     assert_eq!(run("--version").unwrap().command, Command::Version);
     assert_eq!(run("-V").unwrap().command, Command::Version);
@@ -109,14 +121,40 @@ fn help_version_and_completions() {
     );
     assert_eq!(
         run("completions zsh").unwrap().command,
-        Command::Completions(Shell::Zsh)
+        Command::Completions(CompletionsOptions {
+            shell: "zsh".into(),
+            install: false,
+            force: false,
+        })
+    );
+    assert_eq!(
+        run("completion fish --install --force").unwrap().command,
+        Command::Completions(CompletionsOptions {
+            shell: "fish".into(),
+            install: true,
+            force: true,
+        })
     );
     usage_error("completions csh");
+    usage_error("completions zsh --force");
     usage_error("generations extra");
     let typo = run("deply gw").unwrap_err();
     assert_eq!(typo.hint.as_deref(), Some("did you mean `belay deploy`?"));
     let opt_typo = run("deploy gw --parralel 2").unwrap_err();
     assert_eq!(opt_typo.hint.as_deref(), Some("did you mean `--parallel`?"));
+
+    let overview = render_help(None, true, Palette::plain());
+    assert!(overview.contains("belay deploy"), "{overview}");
+    assert!(overview.contains("belay switch"), "{overview}");
+    assert!(overview.contains("belay generations"), "{overview}");
+    assert!(overview.contains("belay check"), "{overview}");
+    assert!(!overview.contains('\x1b'));
+    let styled_help = render_help(Some("deploy"), true, Palette::styled());
+    assert!(styled_help.contains('\x1b'));
+    assert!(styled_help.contains("--parallel"));
+
+    let spec = handle_protocol_requests(&[OsString::from("__usage_spec__")]).unwrap();
+    assert!(spec.contains("cmd deploy"), "{spec}");
 }
 
 #[test]
@@ -254,12 +292,34 @@ fn without_a_host_the_command_is_for_this_machine() {
     );
     assert_eq!(
         run("rollback").unwrap().command,
-        Command::RollbackHere { to: None }
+        Command::RollbackHere {
+            to: None,
+            pick: false,
+        }
     );
     assert_eq!(
         run("rollback --to 12").unwrap().command,
-        Command::RollbackHere { to: Some(12) }
+        Command::RollbackHere {
+            to: Some(12),
+            pick: false,
+        }
     );
+    assert_eq!(
+        run("rollback --pick").unwrap().command,
+        Command::RollbackHere {
+            to: None,
+            pick: true,
+        }
+    );
+    assert_eq!(
+        run("rollback -p").unwrap().command,
+        Command::RollbackHere {
+            to: None,
+            pick: true,
+        }
+    );
+    usage_error("rollback --pick --to 12");
+    usage_error("rollback gw --pick");
 }
 
 #[test]
@@ -301,6 +361,15 @@ fn status_without_a_selector_is_every_machine() {
     );
     assert_eq!(
         run("status -w gw").unwrap().command,
+        Command::Status {
+            selection: names(&["gw"]),
+            watch: true,
+        }
+    );
+    let bundled = run("status -vw gw").unwrap();
+    assert_eq!(bundled.global.verbose, 1);
+    assert_eq!(
+        bundled.command,
         Command::Status {
             selection: names(&["gw"]),
             watch: true,

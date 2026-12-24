@@ -133,17 +133,20 @@ pub fn generations(global: &Global) -> Result<i32> {
     let report = own_report().ok();
     let context = HostContext::from_report(report.as_ref());
     if global.json {
-        println!("{}", generations::render_json(&all, current, &context));
+        ui::println_out(&generations::render_json(&all, current, &context));
     } else {
         let palette = Palette::stdout(global.color);
-        print!(
-            "{}",
-            generations::render_table(&all, current, &context, SystemTime::now(), palette)
-        );
+        ui::print_out(&generations::render_table(
+            &all,
+            current,
+            &context,
+            SystemTime::now(),
+            palette,
+        ));
         if palette.styled && all.len() > 1 {
-            println!(
-                "{}",
-                palette.dim("Roll back to any generation with `belay rollback --to <GEN>`.")
+            ui::println_out(
+                &palette
+                    .dim("Roll back with `belay rollback --to <GEN>` or `belay rollback --pick`."),
             );
         }
     }
@@ -165,13 +168,18 @@ pub fn own_report() -> Result<Report> {
 }
 
 /// `belay rollback` of this machine: undoes the trial that runs, or goes back to the system
-/// before the current one, or to the generation `to`.
-pub fn rollback(global: &Global, source: Option<&Source>, to: Option<u64>) -> Result<i32> {
+/// before the current one, or to the generation `to` (or lets the operator pick interactively).
+pub fn rollback(
+    global: &Global,
+    source: Option<&Source>,
+    to: Option<u64>,
+    pick: bool,
+) -> Result<i32> {
     interrupt::only_ctrl_c()?;
     let helper = helper()?;
     let found = status(&helper)?;
     if pending(&found) {
-        if to.is_some() {
+        if to.is_some() || pick {
             return Err(Error::refused(
                 "a switch still runs here; undo it with `belay rollback`, or wait for it, and then \
                  name the generation",
@@ -181,7 +189,23 @@ pub fn rollback(global: &Global, source: Option<&Source>, to: Option<u64>) -> Re
         return outcome::tell_undone(code, report.as_ref(), Palette::stdout(global.color));
     }
     let (all, current) = generations::read()?;
-    let target = generations::choose(&all, current, &found.running, to)?;
+    let chosen_to = if pick {
+        if global.non_interactive || !terminal::present() {
+            return Err(Error::refused(
+                "`--pick` needs an interactive terminal; pass `--to <GEN>` instead",
+            ));
+        }
+        let context = HostContext::from_report(Some(&found));
+        Some(generations::pick_interactive(
+            &all,
+            current,
+            &context,
+            Palette::stderr(global.color),
+        )?)
+    } else {
+        to
+    };
+    let target = generations::choose(&all, current, &found.running, chosen_to)?;
     let plain = generations::plain_rollback(target, "switch");
     if !Path::new(&target.system).join("bin/belay-host").exists() {
         return Err(Error::refused(format!(
@@ -190,7 +214,7 @@ pub fn rollback(global: &Global, source: Option<&Source>, to: Option<u64>) -> Re
             target.number
         )));
     }
-    if to.is_none() && (global.non_interactive || !terminal::present()) {
+    if chosen_to.is_none() && (global.non_interactive || !terminal::present()) {
         return Err(Error::refused(format!(
             "no terminal to ask on; pass `--to {}` to go back without a question",
             target.number
@@ -198,7 +222,7 @@ pub fn rollback(global: &Global, source: Option<&Source>, to: Option<u64>) -> Re
     }
     describe(&all, &found, target);
     show::diff(Path::new(CURRENT), &target.system);
-    if to.is_none() && !terminal::yes(&format!("Go back to generation {}?", target.number)) {
+    if chosen_to.is_none() && !terminal::yes(&format!("Go back to generation {}?", target.number)) {
         interrupt::check()?;
         return Err(Error::refused("not going back; nothing changed"));
     }

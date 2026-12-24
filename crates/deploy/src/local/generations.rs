@@ -228,6 +228,66 @@ fn short_hash(system: &str) -> &str {
         .unwrap_or(system)
 }
 
+/// Opens a fuzzy-searchable `demand::Select` menu listing every generation newest-first and
+/// returns the chosen generation number.
+pub fn pick_interactive(
+    all: &[Generation],
+    current: Option<u64>,
+    context: &HostContext,
+    palette: Palette,
+) -> Result<u64> {
+    if all.is_empty() {
+        return Err(Error::refused("no system generations found"));
+    }
+    let now = SystemTime::now();
+    let theme = ui::prompt_theme(palette);
+    let mut select = demand::Select::new("Roll back to generation")
+        .description("Type to filter, ↑/↓ to choose, Enter to confirm, Esc to cancel")
+        .filterable(true)
+        .theme(&theme);
+    for entry in all.iter().rev() {
+        let mut tags = Vec::new();
+        if context.running.as_deref() == Some(entry.system.as_str()) {
+            tags.push("running");
+        }
+        if context.booted.as_deref() == Some(entry.system.as_str()) {
+            tags.push("booted");
+        }
+        if Some(entry.number) == current && !tags.contains(&"running") {
+            tags.push("profile");
+        }
+        if !entry.has_engine {
+            tags.push("no belay");
+        }
+        let age = ui::relative_age(entry.made, now);
+        let badge = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", tags.join(", "))
+        };
+        let label = format!(
+            "#{}  {} ({age}){badge}",
+            entry.number,
+            local_time(entry.made)
+        );
+        let desc = format!(
+            "NixOS {} · kernel {} · {}",
+            entry.nixos_version.as_deref().unwrap_or("-"),
+            entry.kernel.as_deref().unwrap_or("-"),
+            short_hash(&entry.system)
+        );
+        select = select.option(
+            demand::DemandOption::new(entry.number)
+                .label(&label)
+                .description(&desc),
+        );
+    }
+    let _pause = ui::progress::PauseGuard::acquire();
+    select
+        .run()
+        .map_err(|err| Error::refused(format!("no generation selected ({err})")))
+}
+
 /// Where a rollback goes: the generation `to`; else, when the running system is in no generation
 /// (`nixos-rebuild test`), the profile's own; else the newest one before the profile's that holds
 /// another system. Two generations may hold the same system, and after a rollback the newest does.
