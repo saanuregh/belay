@@ -40,6 +40,13 @@ pub fn yes(question: &str) -> bool {
         && (reply.eq_ignore_ascii_case(b"y") || reply.eq_ignore_ascii_case(b"yes"))
 }
 
+/// Restores terminal cursor visibility and `belay`'s non-`SA_RESTART` `SIGINT` handler after any
+/// `demand` widget returns (even on Ctrl-C across consecutive prompts in one process).
+pub fn finish_demand() {
+    let _ = console::Term::stderr().show_cursor();
+    interrupt::restore_ctrl_c();
+}
+
 /// Styled yes/no confirmation backed by `demand::Confirm` when running on a styled terminal,
 /// falling back to plain [`yes`] when unstyled. Always defaults to No for safety.
 pub fn confirm(question: &str, description: Option<&str>, palette: Palette) -> bool {
@@ -67,7 +74,7 @@ pub fn confirm(question: &str, description: Option<&str>, palette: Palette) -> b
         prompt = prompt.description(desc);
     }
     let result = prompt.run();
-    interrupt::restore_ctrl_c();
+    finish_demand();
     match result {
         Ok(answer) => !interrupt::interrupted() && answer,
         Err(_) => false,
@@ -107,7 +114,7 @@ pub fn pick_hosts(hosts: &[Host], title: &str, palette: Palette) -> Result<Vec<H
         .options(options)
         .theme(&theme)
         .run();
-    interrupt::restore_ctrl_c();
+    finish_demand();
     let chosen = result.map_err(|err| match err.kind() {
         std::io::ErrorKind::Interrupted => Error::refused("selection cancelled; nothing changed"),
         _ => Error::refused("could not read host selection from terminal").with_source(err),
