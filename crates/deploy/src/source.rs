@@ -28,7 +28,8 @@ pub fn default_source(
             None => Err(Error::usage(format!(
                 "no flake.nix in this folder or above; pass `--flake REF`, or set {FLAKE_ENV} to \
                  your flake's absolute path or URL to use belay from any folder"
-            ))),
+            ))
+            .with_url("https://github.com/saanuregh/belay#readme")),
         };
     };
     let reference = value

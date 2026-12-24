@@ -12,6 +12,7 @@ mod hooks;
 mod interrupt;
 mod inventory;
 mod local;
+mod nix_ui;
 mod parallel;
 mod programs;
 mod reach;
@@ -156,13 +157,13 @@ fn run(raw_args: Vec<std::ffi::OsString>) -> Result<i32> {
         Command::Switch(options) => local::switch(&global, &options),
         Command::BuildHere(options) => local::build(&global, &options),
         Command::RollbackHere { to, pick } => local::rollback(&global, source, to, pick),
-        Command::Plan(selection) => plan(&global, &selection),
+        Command::Plan { selection, diff } => plan(&global, &selection, diff),
         Command::Build(selection) => build(&global, &selection),
         Command::Deploy(selection, options) => run::deploy(&global, &selection, &options),
         Command::Status { selection, watch } => {
             status::show(&global, source, &selection, here, watch)
         }
-        Command::Restart(selection) => commands::restart(&global, &selection),
+        Command::Restart { selection, pick } => commands::restart(&global, &selection, pick),
         Command::Confirm { host, address } => commands::confirm(&global, &host, address.as_deref()),
         Command::Rollback { host } => commands::rollback(&global, &host),
         Command::Exec {
@@ -192,7 +193,7 @@ fn reach_selected(
 /// Prints what a deploy would do: per host its wave, whether it changes the host, the address, build
 /// side and reason, restart policy and current boot protection. Exit 1 when it cannot tell for a
 /// host what would change.
-fn plan(global: &Global, selection: &Selection) -> Result<i32> {
+fn plan(global: &Global, selection: &Selection, diff: bool) -> Result<i32> {
     let on_demand = OnDemand::new(&global.source);
     let reached = reach_selected(global, selection, &on_demand)?;
     let names = names(&reached);
@@ -207,10 +208,11 @@ fn plan(global: &Global, selection: &Selection) -> Result<i32> {
     if global.json {
         ui::println_out(&report::plan_json(&rows));
     } else {
-        ui::print_out(&report::render_plan_styled(
-            &rows,
-            Palette::stdout(global.color),
-        ));
+        let palette = Palette::stdout(global.color);
+        ui::print_out(&report::render_plan_styled(&rows, palette));
+        if diff {
+            nix_ui::print_plan_diffs(&reached, &toplevels, global.verbose > 0, true, palette);
+        }
     }
     let known = rows.iter().all(|row| row.change.is_some());
     Ok(if known { exit::OK } else { exit::FAILED })
@@ -237,7 +239,7 @@ fn names(reached: &[Reached]) -> Vec<String> {
 fn build(global: &Global, selection: &Selection) -> Result<i32> {
     let reached = reach_selected(global, selection, &OnDemand::new(&global.source))?;
     let toplevels = build::evaluate(&global.source, &names(&reached))?;
-    let mut results = build::build_and_copy(&reached, &toplevels);
+    let mut results = build::build_and_copy(&reached, &toplevels, global.color);
     let mut failed = false;
     let rows: Vec<BuildRow> = reached
         .iter()

@@ -178,12 +178,17 @@ pub fn render_table(
                 local_time(entry.made),
                 ui::relative_age(entry.made, now)
             );
+            let hash_cell = ui::hyperlink(
+                palette,
+                &format!("file://{}", entry.system),
+                &palette.dim(short_hash(&entry.system)),
+            );
             vec![
                 num,
                 date,
                 entry.nixos_version.clone().unwrap_or_else(|| "-".into()),
                 entry.kernel.clone().unwrap_or_else(|| "-".into()),
-                palette.dim(short_hash(&entry.system)),
+                hash_cell,
                 tags.join(", "),
             ]
         })
@@ -341,26 +346,12 @@ pub fn plain_rollback(target: &Generation, action: &str) -> String {
 
 /// `2026-12-21 10:15` in this machine's time zone.
 fn local_time(time: SystemTime) -> String {
-    let seconds = time
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    let seconds = libc::time_t::try_from(seconds).unwrap_or(libc::time_t::MAX);
-    // SAFETY: `tm` is plain data, and `localtime_r` only writes the one it is given.
-    let parts = unsafe {
-        let mut parts: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&seconds, &mut parts).is_null() {
-            return "an unknown time".into();
-        }
-        parts
+    let Ok(ts) = jiff::Timestamp::try_from(time) else {
+        return "an unknown time".into();
     };
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        parts.tm_year + 1900,
-        parts.tm_mon + 1,
-        parts.tm_mday,
-        parts.tm_hour,
-        parts.tm_min
-    )
+    ts.to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("%Y-%m-%d %H:%M")
+        .to_string()
 }
 
 #[cfg(test)]

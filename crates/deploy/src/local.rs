@@ -5,7 +5,7 @@
 //! engine's, run by the installed `belay-host local` through one sudo call. So the trial goes on
 //! and settles when belay ends, and only Ctrl-C undoes it.
 
-mod generations;
+pub mod generations;
 mod outcome;
 mod show;
 
@@ -51,11 +51,22 @@ pub fn switch(global: &Global, options: &SwitchOptions) -> Result<i32> {
             err_palette.step_heading(&format!("Building configuration `{host}`"))
         );
     }
-    let system = show::build(&global.source, &host, &options.build.nix_args, &run_dir)?;
+    let system = show::build(
+        &global.source,
+        &host,
+        &options.build.nix_args,
+        &run_dir,
+        global.color,
+    )?;
     if err_palette.styled {
         eprintln!("{}", err_palette.step_heading("Package changes"));
     }
-    show::diff(Path::new(CURRENT), &system);
+    show::diff(
+        Path::new(CURRENT),
+        &system,
+        global.verbose > 0,
+        Palette::stdout(global.color),
+    );
     let attempt = Attempt {
         system: &system,
         goal: options.goal,
@@ -109,11 +120,22 @@ pub fn build(global: &Global, options: &LocalBuild) -> Result<i32> {
             err_palette.step_heading(&format!("Building configuration `{host}`"))
         );
     }
-    let system = show::build(&global.source, &host, &options.nix_args, &run_dir)?;
+    let system = show::build(
+        &global.source,
+        &host,
+        &options.nix_args,
+        &run_dir,
+        global.color,
+    )?;
     if err_palette.styled {
         eprintln!("{}", err_palette.step_heading("Package changes"));
     }
-    show::diff(Path::new(CURRENT), &system);
+    show::diff(
+        Path::new(CURRENT),
+        &system,
+        global.verbose > 0,
+        Palette::stdout(global.color),
+    );
     println!("{system}");
     if err_palette.styled {
         eprintln!(
@@ -221,7 +243,12 @@ pub fn rollback(
         )));
     }
     describe(&all, &found, target);
-    show::diff(Path::new(CURRENT), &target.system);
+    show::diff(
+        Path::new(CURRENT),
+        &target.system,
+        global.verbose > 0,
+        Palette::stdout(global.color),
+    );
     if chosen_to.is_none() && !terminal::yes(&format!("Go back to generation {}?", target.number)) {
         interrupt::check()?;
         return Err(Error::refused("not going back; nothing changed"));
@@ -290,8 +317,7 @@ fn activate(global: &Global, helper: &Path, attempt: &Attempt) -> Result<i32> {
 /// Runs `belay-host local …` as root. sudo asks for its password on the terminal; the trial's
 /// journal goes to stderr.
 fn as_root(global: &Global, helper: &Path, arguments: &[&str]) -> Result<(i32, Option<Report>)> {
-    // SAFETY: `geteuid` only reads the process's user and cannot fail.
-    let is_root = unsafe { libc::geteuid() } == 0;
+    let is_root = nix::unistd::geteuid().is_root();
     let mut command = if is_root {
         Command::new(helper)
     } else {

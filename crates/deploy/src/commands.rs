@@ -19,6 +19,7 @@ use crate::settle;
 use crate::setup::{OnDemand, Setup};
 use crate::ssh::{Connection, Target};
 use crate::sudo::{self, Login};
+use crate::terminal;
 use crate::ui::progress::{HostJob, SessionGuard};
 use crate::ui::{self, Palette};
 
@@ -272,11 +273,26 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
 /// `belay restart`: restarts each selected host that owes a restart, one at a time, and waits
 /// for its new boot, its boot check and the checks that do not decide. An unprotected restart is
 /// announced, not refused: the operator asked for it.
-pub fn restart(global: &Global, selection: &Selection) -> Result<i32> {
+pub fn restart(global: &Global, selection: &Selection, pick: bool) -> Result<i32> {
+    if pick && (global.non_interactive || !terminal::present()) {
+        return Err(Error::refused(
+            "`--pick` needs an interactive terminal; pass host selectors instead",
+        ));
+    }
     let palette = Palette::stdout(global.color);
     let mut codes = Vec::new();
     let on_demand = OnDemand::new(&global.source);
-    for host in selected(global, selection)? {
+    let hosts = if pick {
+        let all = inventory::all_deployable(&global.source)?;
+        terminal::pick_hosts(
+            &all,
+            "Select hosts to restart",
+            Palette::stderr(global.color),
+        )?
+    } else {
+        selected(global, selection)?
+    };
+    for host in hosts {
         interrupt::check()?;
         let name = &host.name;
         let reached = with_root(global, &on_demand, false, &host, contact(&host, None)?)?;

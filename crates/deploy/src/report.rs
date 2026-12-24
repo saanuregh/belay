@@ -6,6 +6,7 @@ pub mod status;
 use std::collections::BTreeMap;
 
 use belay_protocol::{Protection, Report, exit};
+use itertools::Itertools;
 use serde::Serialize;
 use serde_json::json;
 
@@ -210,8 +211,7 @@ pub fn render_plan_styled(rows: &[PlanRow], palette: Palette) -> String {
 }
 
 fn plan_footer(rows: &[PlanRow], palette: Palette) -> String {
-    let mut waves: Vec<i64> = rows.iter().map(|row| row.wave).collect();
-    waves.dedup();
+    let waves = rows.iter().map(|row| row.wave).unique().count();
     let updating = rows
         .iter()
         .filter(|r| r.change == Some(Change::Yes))
@@ -232,12 +232,12 @@ fn plan_footer(rows: &[PlanRow], palette: Palette) -> String {
         parts.push(palette.warn(&format!("{unknown} unknown")));
     }
     let host_word = if rows.len() == 1 { "host" } else { "hosts" };
-    let wave_word = if waves.len() == 1 { "wave" } else { "waves" };
+    let wave_word = if waves == 1 { "wave" } else { "waves" };
     format!(
         "\n{} {} across {} {}: {}\n",
         palette.bold(&rows.len().to_string()),
         host_word,
-        waves.len(),
+        waves,
         wave_word,
         parts.join(&palette.dim(", "))
     )

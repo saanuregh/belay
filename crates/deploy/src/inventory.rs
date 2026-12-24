@@ -130,7 +130,7 @@ impl Selector {
     pub fn parse(text: &str) -> Selector {
         if let Some(tag) = text.strip_prefix('@') {
             Selector::Tag(tag.to_string())
-        } else if text.contains('*') {
+        } else if text.contains(['*', '?']) {
             Selector::Glob(text.to_string())
         } else {
             Selector::Name(text.to_string())
@@ -291,7 +291,23 @@ pub fn evaluate(source: &Source, names: Option<&[String]>) -> Result<Inventory> 
     }
     let text = String::from_utf8(output.stdout)
         .map_err(|source| Error::failed("`nix eval` printed invalid UTF-8").with_source(source))?;
-    parse(&text, source)
+    let inventory = parse(&text, source)?;
+    if names.is_none() {
+        crate::cli::complete::cache_inventory(&inventory);
+    }
+    Ok(inventory)
+}
+
+/// Evaluates every deployable host in `source` (for interactive `--pick`), returning them in wave
+/// order or a usage error if none exist.
+pub fn all_deployable(source: &Source) -> Result<Vec<Host>> {
+    let inventory = evaluate(source, None)?;
+    if inventory.hosts.is_empty() {
+        return Err(Error::usage(
+            "no host has both `belay.enable = true` and `belay.deploy.enable = true`",
+        ));
+    }
+    Ok(in_wave_order(inventory.hosts))
 }
 
 /// Reads the evaluation's JSON; `source` is where it came from.
@@ -447,24 +463,9 @@ pub fn select(inventory: &Inventory, selection: &Selection) -> Result<Vec<Host>>
         .collect())
 }
 
-/// Whether `name` matches `pattern`, where `*` matches any run of characters.
+/// Whether `name` matches `pattern`, supporting `*` and `?` wildcards.
 fn glob_matches(pattern: &str, name: &str) -> bool {
-    let mut parts = pattern.split('*');
-    let first = parts.next().unwrap_or_default();
-    let Some(mut rest) = name.strip_prefix(first) else {
-        return false;
-    };
-    let middle: Vec<&str> = parts.collect();
-    let Some((last, middle)) = middle.split_last() else {
-        return rest.is_empty();
-    };
-    for part in middle {
-        match rest.find(part) {
-            Some(index) => rest = &rest[index + part.len()..],
-            None => return false,
-        }
-    }
-    rest.ends_with(last)
+    wildmatch::WildMatch::new(pattern).matches(name)
 }
 
 /// Refuses hosts whose engine does not speak this build's protocol.

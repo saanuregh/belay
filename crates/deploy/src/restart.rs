@@ -15,6 +15,7 @@ use crate::report::word;
 use crate::session::Session;
 use crate::ssh::Connection;
 use crate::terminal;
+use crate::ui::Palette;
 use crate::ui::progress::{self, HostJob};
 
 /// How long past `bootCheck.timeout` the deployer waits for the boot check's verdict.
@@ -118,32 +119,33 @@ fn reasons(restart: &RestartReport) -> String {
 }
 
 /// Asks on the terminal whether to restart `host` now. No terminal, or Ctrl-C, means no.
-pub fn ask(host: &Host, report: &Report) -> bool {
+pub fn ask(host: &Host, report: &Report, palette: Palette) -> bool {
     if !terminal::present() {
         return false;
     }
-    let mut text = String::new();
+    let mut lines = Vec::new();
     if let Some(message) = &host.deploy.restart.message {
-        text.push_str(&format!("{message}\n"));
+        lines.push(message.clone());
     }
     if let Some(restart) = engine::restart_owed(report) {
-        text.push_str(&format!(
-            "{}: restart needed: {}\n",
-            host.name,
-            why(restart)
-        ));
+        lines.push(format!("{}: restart needed: {}", host.name, why(restart)));
     }
     match unprotected(report.boot.as_ref()) {
-        Some(why) => text.push_str(&format!("warning: {why}\n")),
+        Some(why) => lines.push(format!("warning: {why}")),
         None => {
             let protection = report
                 .boot
                 .as_ref()
                 .map_or_else(String::new, |boot| word(&boot.protection));
-            text.push_str(&format!("boot protection: {protection}\n"));
+            lines.push(format!("boot protection: {protection}"));
         }
     }
-    terminal::yes(&format!("{text}Restart {} now?", host.name))
+    let description = lines.join("\n");
+    terminal::confirm(
+        &format!("Restart {} now?", host.name),
+        Some(&description),
+        palette,
+    )
 }
 
 /// Restarts the host with `<system>/bin/belay-host restart`, then waits for a new boot ID and

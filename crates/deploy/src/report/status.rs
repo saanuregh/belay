@@ -287,25 +287,40 @@ fn phase(trial: &TrialReport) -> String {
 }
 
 fn detailed(machine: &Status, report: &Report, palette: Palette) -> Vec<(&'static str, String)> {
-    let mut lines = vec![("runs", report.running.clone())];
+    let width = ui::terminal_width();
+    let wrap = |text: &str| {
+        if palette.styled {
+            ui::wrap_indent(text, 19, width)
+        } else {
+            text.to_string()
+        }
+    };
+    let path_display = |path: &str| {
+        if machine.here && path.starts_with('/') {
+            ui::hyperlink(palette, &format!("file://{path}"), path)
+        } else {
+            path.to_string()
+        }
+    };
+    let mut lines = vec![("runs", path_display(&report.running))];
     if !report.booted.is_empty() && report.booted != report.running {
-        lines.push(("booted", report.booted.clone()));
+        lines.push(("booted", path_display(&report.booted)));
     }
     lines.push((
         "next boot",
-        next_boot(report).unwrap_or("unknown").to_string(),
+        next_boot(report).map_or_else(|| "unknown".to_string(), path_display),
     ));
     lines.push((
         "restart",
         restart_owed(report).map_or_else(
             || palette.ok("not needed"),
-            |owed| palette.warn(&format!("needed: {}", restart::why(owed))),
+            |owed| palette.warn(&wrap(&format!("needed: {}", restart::why(owed)))),
         ),
     ));
     if let Some(trial) = &report.trial {
         lines.push(("last switch", format!("{}, {}", trial.id, phase(trial))));
-        lines.push(("  from", trial.old.clone()));
-        lines.push(("  to", trial.new.clone()));
+        lines.push(("  from", path_display(&trial.old)));
+        lines.push(("  to", path_display(&trial.new)));
         for check in &trial.checks {
             let state = match check.state {
                 CheckStatus::Passed => palette.ok("passed"),
@@ -320,9 +335,14 @@ fn detailed(machine: &Status, report: &Report, palette: Palette) -> Vec<(&'stati
                 .unwrap_or_default();
             lines.push(("  check", format!("{} ({state}){detail}", check.name)));
         }
-        lines.extend(trial.message.clone().map(|message| ("  message", message)));
+        lines.extend(
+            trial
+                .message
+                .as_deref()
+                .map(|message| ("  message", wrap(message))),
+        );
         let refusal = report.refusal.as_ref();
-        lines.extend(refusal.map(|refusal| ("  refused", refusal.output.trim().to_string())));
+        lines.extend(refusal.map(|refusal| ("  refused", wrap(refusal.output.trim()))));
     }
     if let Some(boot) = &report.boot {
         lines.push(("boot protection", word(&boot.protection)));
@@ -332,11 +352,11 @@ fn detailed(machine: &Status, report: &Report, palette: Palette) -> Vec<(&'stati
             } else {
                 "without an armed one-time entry"
             };
-            lines.push(("staged", format!("{staged} ({starts})")));
+            lines.push(("staged", format!("{} ({starts})", path_display(staged))));
         }
-        lines.extend(boot.proof.iter().map(|proof| ("  proof", proof.clone())));
+        lines.extend(boot.proof.iter().map(|proof| ("  proof", wrap(proof))));
         let warnings = boot.warnings.iter();
-        lines.extend(warnings.map(|warning| ("  warning", palette.warn(warning))));
+        lines.extend(warnings.map(|warning| ("  warning", palette.warn(&wrap(warning)))));
     }
     if let Some(check) = &report.boot_check {
         let state = match check.state {

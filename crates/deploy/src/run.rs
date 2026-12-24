@@ -18,6 +18,7 @@ use crate::error::{Error, Result};
 use crate::hooks::{self, HookHost, Point, RunDir, Runner};
 use crate::interrupt;
 use crate::inventory::{self, BuildOn, Selection};
+use crate::nix_ui;
 use crate::parallel;
 use crate::reach::{self, Reached};
 use crate::report::{self, HostOutcome, Outcome, RestartStep};
@@ -120,10 +121,24 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
             "`--ask` needs a terminal to ask on; nothing changed",
         ));
     }
+    if options.pick && (global.non_interactive || !terminal::present()) {
+        return Err(Error::refused(
+            "`--pick` needs an interactive terminal; pass host selectors or `--all` instead",
+        ));
+    }
     // First, so that a committed-only deploy reads the hosts and settings of the commit it fixes, or
     // finds that the checkout moved on.
     let flake = Flake::of(&global.source)?;
-    let hosts = inventory::selected(&global.source, selection)?;
+    let hosts = if options.pick {
+        let all = inventory::all_deployable(&global.source)?;
+        terminal::pick_hosts(
+            &all,
+            "Select hosts to deploy",
+            Palette::stderr(global.color),
+        )?
+    } else {
+        inventory::selected(&global.source, selection)?
+    };
     inventory::check_protocols(&global.source, &hosts)?;
     if let Some(unknown) = options
         .addresses
@@ -264,8 +279,9 @@ fn confirm_plan(
         });
     interrupt::check()?;
     let rows = report::plan_rows(reached, &toplevels);
-    print!("{}", report::render_plan_styled(&rows, palette));
-    if !terminal::yes("Proceed with deploy?") {
+    ui::print_out(&report::render_plan_styled(&rows, palette));
+    nix_ui::print_plan_diffs(reached, &toplevels, global.verbose > 0, false, palette);
+    if !terminal::confirm("Proceed with deploy?", None, Palette::stderr(global.color)) {
         interrupt::check()?;
         return Err(Error::refused("deploy cancelled; nothing changed"));
     }
@@ -286,7 +302,7 @@ fn build_all(global: &Global, pinned: Option<&Pinned>, runs: &mut [HostRun]) {
     let names: Vec<String> = building.iter().map(|host| host.host.name.clone()).collect();
     let source = pinned.map_or_else(|| Ok(global.source.clone()), Pinned::source);
     let mut results = match source.and_then(|source| build::evaluate(&source, &names)) {
-        Ok(toplevels) => build::build_and_copy(&building, &toplevels),
+        Ok(toplevels) => build::build_and_copy(&building, &toplevels, global.color),
         Err(error) => names
             .iter()
             .map(|name| (name.clone(), Err(Error::failed(error.to_string()))))
@@ -483,7 +499,7 @@ fn restart_host(global: &Global, options: &DeployOptions, session: &Session, hos
         Plan::Ask if global.non_interactive => {
             Some(Err("not asked with --non-interactive".to_string()))
         }
-        Plan::Ask if restart::ask(config, &report) => Some(Ok(())),
+        Plan::Ask if restart::ask(config, &report, Palette::stderr(global.color)) => Some(Ok(())),
         Plan::Ask => Some(Err("not restarted now".to_string())),
         Plan::Restart => Some(Ok(())),
     };

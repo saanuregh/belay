@@ -13,8 +13,10 @@ use serde::Deserialize;
 use crate::error::{Error, Result};
 use crate::interrupt;
 use crate::inventory::{self, Outputs, Source};
+use crate::nix_ui;
 use crate::reach::{Reached, Side};
 use crate::ssh::{self, Connection, Stderr, Target};
+use crate::ui::ColorMode;
 
 /// What Nix prints when a store refuses a path for its signatures.
 const SIGNATURE_ERRORS: [&str; 3] = [
@@ -167,6 +169,7 @@ pub fn check_built(stdout: &str, toplevel: &Toplevel, host: &str) -> Result<()> 
 pub fn build_and_copy(
     hosts: &[Reached],
     toplevels: &BTreeMap<String, Toplevel>,
+    color: ColorMode,
 ) -> BTreeMap<String, Result<Built>> {
     let nix_sshopts = ssh::nix_sshopts(std::env::var("NIX_SSHOPTS").ok().as_deref());
     let (local, target): (Vec<&Reached>, Vec<&Reached>) = hosts
@@ -185,6 +188,10 @@ pub fn build_and_copy(
     let lane = Lane {
         toplevels,
         nix_sshopts: &nix_sshopts,
+        color,
+        // Use the live `rom` build graph only when the local lane owns stderr (no target builds
+        // interleaved on the same terminal).
+        live_local: target.is_empty() && nix_ui::use_live_monitor(color),
     };
     std::thread::scope(|scope| {
         let local = scope.spawn(|| lane.local(&local));
@@ -207,6 +214,8 @@ pub fn build_and_copy(
 struct Lane<'a> {
     toplevels: &'a BTreeMap<String, Toplevel>,
     nix_sshopts: &'a str,
+    color: ColorMode,
+    live_local: bool,
 }
 
 impl Lane<'_> {
@@ -237,7 +246,19 @@ impl Lane<'_> {
             .iter()
             .map(|name| Ok(self.toplevel(name)?.drv.clone()))
             .collect();
-        let built = drvs.and_then(|drvs| self.nix(&local_build_command(&drvs), Stderr::Inherit));
+        let built = drvs.and_then(|drvs| {
+            let mut argv = local_build_command(&drvs);
+            if self.live_local {
+                argv.extend(["--log-format", "internal-json", "--verbose"].map(String::from));
+                let mut command = Command::new(&argv[0]);
+                command
+                    .args(&argv[1..])
+                    .env("NIX_SSHOPTS", self.nix_sshopts);
+                nix_ui::run_monitored_nix(command, self.color)
+            } else {
+                self.nix(&argv, Stderr::Inherit)
+            }
+        });
         let stdout = match built {
             Ok(output) if output.success() => output.stdout,
             failed => {

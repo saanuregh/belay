@@ -9,8 +9,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::process::{Command, Stdio};
+
+use nix::sys::resource::{Resource, setrlimit};
+use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
+use zeroize::Zeroize;
 
 use crate::error::{Error, Result};
 use crate::interrupt;
@@ -87,13 +91,9 @@ impl Secret {
 
     /// Zeroes the whole buffer, spare capacity included, and empties it.
     pub fn wipe(&mut self) {
-        let start = self.bytes.as_mut_ptr();
-        for offset in 0..self.bytes.capacity() {
-            // SAFETY: `offset` is inside the allocation; volatile writes are not optimised away.
-            unsafe { start.add(offset).write_volatile(0) };
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-        self.bytes.clear();
+        // Fill spare capacity without reallocating, then volatile-zero the entire allocation.
+        self.bytes.resize(self.bytes.capacity(), 0);
+        self.bytes.zeroize();
     }
 
     #[cfg(test)]
@@ -113,16 +113,10 @@ impl Drop for Secret {
 /// Turns off core dumps and makes the process non-dumpable, so no password ends up in a core
 /// file or in a same-user debugger.
 pub fn protect_process() -> Result<()> {
-    let limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: plain system calls with valid arguments.
-    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
-        return Err(Error::refused("cannot turn off core dumps")
-            .with_source(std::io::Error::last_os_error()));
-    }
-    // SAFETY: as above.
+    setrlimit(Resource::RLIMIT_CORE, 0, 0).map_err(|source| {
+        Error::refused("cannot turn off core dumps").with_source(std::io::Error::from(source))
+    })?;
+    // SAFETY: plain Linux prctl with a constant integer flag and value.
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) } != 0 {
         return Err(Error::refused("cannot mark the process non-dumpable")
             .with_source(std::io::Error::last_os_error()));
@@ -452,8 +446,8 @@ pub fn settle(
 }
 
 struct RestoreEcho {
-    descriptor: libc::c_int,
-    original: libc::termios,
+    tty: OwnedFd,
+    original: Termios,
     restored: bool,
 }
 
@@ -463,11 +457,7 @@ impl RestoreEcho {
             return Ok(());
         }
         self.restored = true;
-        // SAFETY: `descriptor` is an open tty and `original` came from `tcgetattr`.
-        if unsafe { libc::tcsetattr(self.descriptor, libc::TCSAFLUSH, &self.original) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
+        tcsetattr(&self.tty, SetArg::TCSAFLUSH, &self.original).map_err(std::io::Error::from)
     }
 }
 
@@ -491,23 +481,15 @@ fn prompt(host: &str) -> Result<Secret> {
         .write(true)
         .open("/dev/tty")
         .map_err(no_terminal)?;
-    let descriptor = tty.as_raw_fd();
-    // SAFETY: `termios` is plain data that `tcgetattr` fills.
-    let mut original: libc::termios = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid descriptor and pointer.
-    if unsafe { libc::tcgetattr(descriptor, &mut original) } != 0 {
-        return Err(no_terminal(std::io::Error::last_os_error()));
-    }
-    let mut hidden = original;
-    hidden.c_lflag &= !libc::ECHO;
-    hidden.c_lflag |= libc::ECHONL;
+    let original = tcgetattr(&tty).map_err(|err| no_terminal(err.into()))?;
+    let mut hidden = original.clone();
+    hidden.local_flags.remove(LocalFlags::ECHO);
+    hidden.local_flags.insert(LocalFlags::ECHONL);
     // Disable echo before printing the prompt so typeahead never prints on screen.
-    // SAFETY: as above.
-    if unsafe { libc::tcsetattr(descriptor, libc::TCSAFLUSH, &hidden) } != 0 {
-        return Err(no_terminal(std::io::Error::last_os_error()));
-    }
+    tcsetattr(&tty, SetArg::TCSAFLUSH, &hidden).map_err(|err| no_terminal(err.into()))?;
+    let dup = tty.as_fd().try_clone_to_owned().map_err(no_terminal)?;
     let mut guard = RestoreEcho {
-        descriptor,
+        tty: dup,
         original,
         restored: false,
     };
