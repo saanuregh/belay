@@ -223,6 +223,17 @@ fn wait(engine: &Engine, undoes: bool) -> Result<Option<Ran>, Error> {
         })?;
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
+    // Kill and reap `child` on any early return (e.g. rollback or `try_wait` error) before
+    // `thread::scope` joins the pipe-reader threads, otherwise the scope would block on live pipes.
+    struct KillChild(Option<std::process::Child>);
+    impl Drop for KillChild {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
     let read_pipe = |pipe: Option<&mut dyn std::io::Read>| -> String {
         let mut bytes = Vec::new();
         if let Some(pipe) = pipe {
@@ -235,17 +246,23 @@ fn wait(engine: &Engine, undoes: bool) -> Result<Option<Ran>, Error> {
             scope.spawn(move || read_pipe(stdout.as_mut().map(|p| p as &mut dyn std::io::Read)));
         let err =
             scope.spawn(move || read_pipe(stderr.as_mut().map(|p| p as &mut dyn std::io::Read)));
+        let mut guard = KillChild(Some(child));
         let mut undoing = false;
         let status = loop {
-            if let Some(status) = child.try_wait().map_err(|source| Error::Command {
-                command: format!("{} status --wait --json", engine.program.display()),
-                message: format!("cannot wait: {source}"),
-            })? {
+            if let Some(status) = guard
+                .0
+                .as_mut()
+                .expect("child present until wait finishes")
+                .try_wait()
+                .map_err(|source| Error::Command {
+                    command: format!("{} status --wait --json", engine.program.display()),
+                    message: format!("cannot wait: {source}"),
+                })?
+            {
+                guard.0 = None;
                 break status;
             }
             if ENDED.load(Ordering::SeqCst) {
-                let _ = child.kill();
-                let _ = child.wait();
                 return Ok(None);
             }
             if undoes && !undoing && INTERRUPTED.load(Ordering::SeqCst) {

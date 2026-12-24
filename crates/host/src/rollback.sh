@@ -107,7 +107,7 @@ clear_oneshot() {
       grub-editenv "$env" unset next_entry || return 1
       ! grub-editenv "$env" list | grep -q '^next_entry=.'
       ;;
-    kexec | extlinux) return 0 ;;
+    extlinux) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -135,7 +135,7 @@ record() {
         staged=$(cat /var/lib/belay/staged.json)
         if [ "$(staged_field default "$staged")" != "$old" ]; then
           echo "the rollback failed, and a staged system would boot instead of $old; not rebooting" >&2
-        elif ! clear_oneshot "$(staged_field loader "$staged")"; then
+        elif [ "$(staged_field protection "$staged")" != kexec ] && ! clear_oneshot "$(staged_field loader "$staged")"; then
           echo "the rollback failed, and the one-time boot entry could not be cleared; not rebooting" >&2
         else
           echo "cleared the one-time boot entry; the boot loader starts $old by default"

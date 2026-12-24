@@ -144,27 +144,7 @@ fn arm_into(dir: &TrialDir, arm: &Arm, old_tools: String) -> Result<(), Failure>
 
 /// Undoes any partial trial state when arming fails before the worker starts.
 fn cleanup(dir: &TrialDir) {
-    let id = &dir.id;
-    let unit_names = [
-        units::trial_service(id),
-        units::rollback_service(id),
-        units::rollback_activation_timer(id),
-        units::rollback_confirm_timer(id),
-    ];
-    let names: Vec<&str> = unit_names.iter().map(String::as_str).collect();
-    let _ = systemd::stop(&names);
-    let _ = systemd::capture(
-        Command::new("systemctl")
-            .args(["reset-failed", "--"])
-            .args(&names),
-    );
-    for name in &unit_names[1..] {
-        let _ = remove_if_present(&Path::new(UNIT_DIR).join(name));
-    }
-    for name in ["old", "new"] {
-        let _ = remove_if_present(&Path::new(GC_ROOTS).join(format!("belay-{id}-{name}")));
-    }
-    let _ = fs::remove_dir_all(&dir.path);
+    let _ = teardown_trial(dir, true);
 }
 
 /// A new directory named by the UTC time, with a suffix when a trial started in the same second.
@@ -205,29 +185,48 @@ fn gc_root(dir: &TrialDir, name: &str, system: &str) -> Result<(), Error> {
 /// units are stopped, their unit files and GC roots removed.
 fn prune() -> Result<(), Error> {
     for dir in TrialDir::all()? {
-        let id = &dir.id;
-        let unit_names = [
-            units::trial_service(id),
-            units::rollback_service(id),
-            units::rollback_activation_timer(id),
-            units::rollback_confirm_timer(id),
-        ];
-        let names: Vec<&str> = unit_names.iter().map(String::as_str).collect();
-        if let Err(error) = systemd::stop(&names) {
-            eprintln!("belay-host: {error}");
+        teardown_trial(&dir, false)?;
+    }
+    Ok(())
+}
+
+/// Stops a trial's units and removes its unit files, GC roots, and state directory. With
+/// `best_effort`, every step is attempted and errors are ignored (used when rolling back partial
+/// arming).
+fn teardown_trial(dir: &TrialDir, best_effort: bool) -> Result<(), Error> {
+    let id = &dir.id;
+    let unit_names = [
+        units::trial_service(id),
+        units::rollback_service(id),
+        units::rollback_activation_timer(id),
+        units::rollback_confirm_timer(id),
+    ];
+    let names: Vec<&str> = unit_names.iter().map(String::as_str).collect();
+    if let Err(error) = systemd::stop(&names)
+        && !best_effort
+    {
+        eprintln!("belay-host: {error}");
+    }
+    let _ = systemd::capture(
+        Command::new("systemctl")
+            .args(["reset-failed", "--"])
+            .args(&names),
+    );
+    for name in &unit_names[1..] {
+        let result = remove_if_present(&Path::new(UNIT_DIR).join(name));
+        if !best_effort {
+            result?;
         }
-        let _ = systemd::capture(
-            Command::new("systemctl")
-                .args(["reset-failed", "--"])
-                .args(&names),
-        );
-        for name in &unit_names[1..] {
-            remove_if_present(&Path::new(UNIT_DIR).join(name))?;
+    }
+    for name in ["old", "new"] {
+        let result = remove_if_present(&Path::new(GC_ROOTS).join(format!("belay-{id}-{name}")));
+        if !best_effort {
+            result?;
         }
-        for name in ["old", "new"] {
-            remove_if_present(&Path::new(GC_ROOTS).join(format!("belay-{id}-{name}")))?;
-        }
-        fs::remove_dir_all(&dir.path).map_err(Error::io("remove", &dir.path))?;
+    }
+    let result = fs::remove_dir_all(&dir.path).map_err(Error::io("remove", &dir.path));
+    if !best_effort {
+        result?;
     }
     Ok(())
 }
