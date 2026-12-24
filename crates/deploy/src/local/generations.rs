@@ -289,7 +289,7 @@ pub fn pick_interactive(
     }
     let _pause = ui::progress::PauseGuard::acquire();
     let result = select.run();
-    crate::interrupt::restore_ctrl_c();
+    crate::terminal::finish_demand();
     crate::interrupt::check()?;
     result.map_err(|err| Error::refused(format!("no generation selected ({err})")))
 }
