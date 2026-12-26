@@ -158,7 +158,19 @@ with subtest("a healthy test is kept but never made the boot default"):
     trial = last_trial()
     assert trial["goal"] == "test" and trial["phase"] == "confirmed", trial
     no_pending()
+
+with subtest("a system that was only tested gets no generation from a rollback to it"):
+    status, output = stc(steady, "test")
+    assert status == 0 and current() == steady, (status, output)
+    set_profile(unhealthy)
+    status, output = stc(unhealthy, "switch")
+    assert status == 4 and current() == steady, (status, output, current())
+    held = machine.succeed(f"readlink -f {PROFILE}-*-link").split()
+    assert steady not in held, "the rollback made the tested system the boot default"
+    wait_until_settled()
     set_profile(base)
+    status, output = stc(base, "switch")
+    assert status == 0 and current() == base, (status, output)
 
 with subtest("a specialisation is tried through the parent the profile points at"):
     status, output = stc(f"{base}/specialisation/good", "switch")

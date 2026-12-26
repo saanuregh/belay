@@ -142,6 +142,10 @@ pub struct Rollback {
     /// What the generation to point the profile back at holds: the old system, or its parent when it
     /// is a specialisation.
     pub old_target: String,
+    /// The old system is the boot default or staged, so when no generation holds it, a garbage
+    /// collection deleted that, and the rollback makes one. A system that was only tested gets none,
+    /// because its `boot` would then make it the default.
+    pub old_kept: bool,
     /// How many of the newest generations the old system's boot menu lists, when not all.
     pub menu_limit: Option<usize>,
     /// `rollbackFailure = "reboot"`.
@@ -259,6 +263,7 @@ pub fn rollback_script(rollback: &Rollback) -> String {
             &[
                 ("OLD_TARGET", &quote(&rollback.old_target)),
                 ("MENU_LIMIT", &limit),
+                ("OLD_KEPT", if rollback.old_kept { "yes" } else { "no" }),
             ],
         ));
     }

@@ -14,7 +14,7 @@ use belay_host::script::{self, TimerKind, UNIT_DIR};
 use belay_host::state::{STATE_VERSION, TrialState};
 use belay_protocol::{Phase, ResultKind, units};
 
-use super::profile::{generation_target, profile_points_at};
+use super::profile::{generation_target, profile_points_at, profile_system};
 use super::{StartOptions, TrialDir, real_switch};
 use crate::{Failure, loader, systemd, worker};
 
@@ -117,6 +117,9 @@ fn arm_into(dir: &TrialDir, arm: &Arm) -> Result<(), Error> {
         } else {
             arm.old.clone()
         },
+        // Another profile than the system profile is the tool's to repair.
+        old_kept: profile_system().as_deref() == Some(arm.target.as_str())
+            && loader::is_kept(&arm.old, arm.config.boot_loader.kind),
         menu_limit: state
             .profile_had_new
             .then(|| loader::menu_limit(&arm.old, arm.config.boot_loader.kind))

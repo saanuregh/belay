@@ -73,12 +73,15 @@ generation_number() {
   case $number in '' | *[!0-9]*) return 1 ;; esac
 }
 
-# Points the system profile back at the newest generation that holds the old system, or at a new one.
+# Points the system profile back at the newest generation that holds the old system, or at a new one
+# when it needs one.
 restore_profile() {
   # The old system, or the parent whose specialisation it is: a generation holds the parent.
   old_target=@OLD_TARGET@
   # How many of the newest generations the old system's boot menu lists; 0 for all.
   menu_limit=@MENU_LIMIT@
+  # Whether the old system is the boot default or staged, and was not only tested.
+  old_kept=@OLD_KEPT@
   best=
   best_number=0
   newest_number=0
@@ -91,6 +94,10 @@ restore_profile() {
       best_number=$number
     fi
   done
+  if [ -z "$best" ] && [ "$old_kept" = no ]; then
+    echo "no generation of the system profile holds $old_target; the profile stays" >&2
+    return 1
+  fi
   newer=0
   for link in /nix/var/nix/profiles/system-*-link; do
     generation_number "$link" && [ "$number" -gt "$best_number" ] && newer=$((newer + 1))

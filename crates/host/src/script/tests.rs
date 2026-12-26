@@ -78,6 +78,7 @@ fn rollback() -> Rollback {
         tools: "/nix/store/old/sw/bin".into(),
         restore_profile: false,
         old_target: "/nix/store/old".into(),
+        old_kept: true,
         menu_limit: None,
         leave_loader: false,
         reboot_on_failure: true,
