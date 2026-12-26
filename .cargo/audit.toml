@@ -1,0 +1,7 @@
+[advisories]
+ignore = [
+  # In the SQLite that `rusqlite` bundles, held back by `dix`. The Nix package links nixpkgs' patched
+  # SQLite instead, and belay opens only the local Nix store's own database. Remove this once `dix`
+  # allows a newer `rusqlite`.
+  "RUSTSEC-2026-0459",
+]
