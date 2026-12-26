@@ -400,6 +400,13 @@ pub fn rollback_leaves_loader(old: &str, new: &str, kind: LoaderKind) -> bool {
     boot::rollback_leaves_loader(default.as_deref(), old, new, staged, untested)
 }
 
+/// Whether `system` is known to be kept here: the loader, of the given `kind`, starts it by default, or it
+/// waits for the boot that tries it. One that was only tested is not.
+pub fn is_kept(system: &str, kind: LoaderKind) -> bool {
+    staged().is_some_and(|staged| staged.system == system)
+        || default_system(kind).is_ok_and(|default| default.as_deref() == Some(system))
+}
+
 /// The system that stays the boot default while `new` is staged, and that a failed boot trial goes
 /// back to: what the loader starts now, usually the last system confirmed, when its boot inputs are
 /// those of the booted system. Otherwise its kernel or initrd is untested here, and the booted

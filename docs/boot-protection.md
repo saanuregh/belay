@@ -130,7 +130,9 @@ default), it reports that the new system failed and exits 4.
 A tool that uses the shim has already pointed the system profile at the new system. The rollback points
 it back and installs the boot loader of the old system. When systemd-boot's `configurationLimit` would
 leave the old system out of the menu, or a garbage collection deleted its generation, the rollback makes it
-the newest generation, as staging does. When
+the newest generation, as staging does. An old system that was only tested, as with `nixos-rebuild test`,
+gets no generation and does not become the boot default: the profile then stays, and the trial says that
+the rollback was not clean. When
 the old system is a specialisation, the profile goes back to its parent, the system that has it.
 
 The boot loader of the old system is not installed when its kernel or initrd has never booted here and
