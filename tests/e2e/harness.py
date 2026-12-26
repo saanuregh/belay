@@ -11,8 +11,10 @@ import fcntl
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 BELAY = os.environ["BELAY"]
@@ -243,6 +245,41 @@ def belay(*args, program=BELAY, stdin=None, cwd=None, **options):
         )
         calls = calls_in(log)
     return Run(process, calls)
+
+
+def during(*args, when, act, timeout=60, stderr=subprocess.PIPE, **options):
+    """Runs belay in its own process group, as a terminal's foreground job, and calls `act` with its
+    process once `when` holds for the calls so far."""
+    with prepared(**options) as (environment, log):
+        process = subprocess.Popen(
+            [BELAY, *args],
+            env=environment,
+            cwd=repository(log),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 60
+            while not when(calls_in(log)):
+                if time.monotonic() > deadline:
+                    raise AssertionError("belay never came to that point")
+                time.sleep(0.05)
+            act(process)
+            process.stdout, process.stderr = process.communicate(timeout=timeout)
+        finally:
+            if process.returncode is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+        calls = calls_in(log)
+    return Run(process, calls)
+
+
+def ctrl_c(process):
+    """The terminal's Ctrl-C reaches every process of the foreground group."""
+    os.killpg(process.pid, signal.SIGINT)
 
 
 def table(text):

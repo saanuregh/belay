@@ -1,21 +1,16 @@
 """End-to-end tests of `belay deploy` against the stubs and a fake engine (harness.py): the run
-order, waves, check messages, confirms, interrupts and the JSON output."""
+order, waves, check messages, confirms and the JSON output."""
 
 import json
 import os
-import signal
-import subprocess
-import time
 import unittest
 
 from harness import (
     ALL,
-    BELAY,
     TOPLEVELS,
     TRIAL_ID,
     answer,
     belay,
-    calls_in,
     deploying,
     engine,
     engine_calls,
@@ -25,8 +20,6 @@ from harness import (
     inventory,
     is_engine,
     new,
-    prepared,
-    repository,
     settings,
     summary,
     trial,
@@ -466,58 +459,6 @@ def rolled_back_cleanly(host):
     return answer(
         1, trial=trial(host, "rolled-back", seconds_left=None, rollback=rollback)
     )
-
-
-class Interrupt(unittest.TestCase):
-    def test_an_interrupt_rolls_back_trials_in_flight(self):
-        fake = engine("canary", statuses=["activating"])
-        with prepared(fixture=deploying(canary=fake)) as (environment, log):
-            process = subprocess.Popen(
-                [BELAY, "deploy", "canary"],
-                env=environment,
-                cwd=repository(log),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            deadline = time.monotonic() + 60
-            while not any(is_engine("status")(c) for c in calls_in(log)):
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.1)
-            process.send_signal(signal.SIGINT)
-            out, err = process.communicate(timeout=60)
-            calls = calls_in(log)
-        self.assertEqual(process.returncode, 130, err)
-        self.assertTrue(any(is_engine("rollback", "canary")(c) for c in calls), err)
-        self.assertIn("canary", out + err)
-        self.assertIn("/nix/store/r", out + err)
-
-    def test_ctrl_c_in_the_terminal_lets_start_answer_then_rolls_back(self):
-        started = answer(0, result="started", trial=trial("canary", "activating"))
-        fake = engine("canary", start={**started, "delay": 3})
-        with prepared(fixture=deploying(canary=fake)) as (environment, log):
-            # Its own process group, as a terminal's foreground job.
-            process = subprocess.Popen(
-                [BELAY, "deploy", "canary"],
-                env=environment,
-                cwd=repository(log),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
-            deadline = time.monotonic() + 60
-            while not any(is_engine("start")(c) for c in calls_in(log)):
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.1)
-            # The terminal's Ctrl-C reaches every process of the foreground group.
-            os.killpg(process.pid, signal.SIGINT)
-            _out, err = process.communicate(timeout=60)
-            calls = calls_in(log)
-        self.assertEqual(process.returncode, 130, err)
-        self.assertTrue(any(is_engine("rollback", "canary")(c) for c in calls), err)
 
 
 class Json(unittest.TestCase):

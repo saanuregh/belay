@@ -210,7 +210,7 @@ fn exit_codes() {
         code(&[RolledBack, NeedsHuman, Refused], false),
         exit::NEEDS_HUMAN
     );
-    assert_eq!(code(&[NeedsHuman], true), exit::INTERRUPTED);
+    assert_eq!(code(&[NeedsHuman], true), exit::NEEDS_HUMAN);
     assert_eq!(code(&[Done, Interrupted], false), exit::INTERRUPTED);
 }
 

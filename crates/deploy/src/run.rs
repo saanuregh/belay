@@ -92,9 +92,16 @@ impl HostRun {
             }
         };
         let kept = matches!(outcome, Outcome::Done | Outcome::RestartOwed);
-        let runs = report.map_or("old", |report| name(&report.running));
+        // Without a report, only a host on which nothing was started is known to be as it was.
+        let in_doubt = matches!(outcome, Outcome::NeedsHuman | Outcome::Interrupted);
+        let runs = match report {
+            Some(report) => name(&report.running),
+            None if in_doubt => "unknown",
+            None => "old",
+        };
         let boots = match report.and_then(|report| report.boot_default.as_deref()) {
             Some(path) => name(path),
+            None if in_doubt => "unknown",
             None if kept => "-",
             None => "old",
         };
@@ -537,7 +544,7 @@ fn restart_host(global: &Global, options: &DeployOptions, session: &Session, hos
                 }
                 Restarted::NeedsHuman(after, why) => {
                     settled.outcome = Outcome::NeedsHuman;
-                    settled.report = after.or_else(|| Some(report.clone()));
+                    settled.report = after;
                     add_message(
                         settled,
                         &format!("{why}; see `belay status {}`", config.name),
@@ -546,6 +553,7 @@ fn restart_host(global: &Global, options: &DeployOptions, session: &Session, hos
                 }
                 Restarted::Interrupted(why) => {
                     settled.outcome = Outcome::Interrupted;
+                    settled.report = None;
                     add_message(
                         settled,
                         &format!("{why}; see `belay status {}`", config.name),

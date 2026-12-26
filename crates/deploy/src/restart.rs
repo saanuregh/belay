@@ -158,6 +158,9 @@ pub fn restart(
     job: &HostJob,
 ) -> Restarted {
     let name = &host.name;
+    if interrupt::interrupted() {
+        return Restarted::Refused("interrupted before the restart".to_string());
+    }
     job.message("restarting…");
     if !job.is_live() {
         eprintln!("belay: {name}: restarting");
