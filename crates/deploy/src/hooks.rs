@@ -20,6 +20,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use belay_protocol::exit;
 use serde::Serialize;
 use serde_json::json;
 use strum::IntoStaticStr;
@@ -134,7 +135,8 @@ impl Runner<'_> {
     }
 
     /// Runs the hooks at `point` in name order. Before a change, the first failure stops and is
-    /// returned; after one, every hook runs and failures are printed as warnings.
+    /// returned, as the interruption when belay was told to stop, which ends hooks too; after one,
+    /// every hook runs and failures are printed as warnings.
     pub fn run(
         &self,
         point: Point,
@@ -155,12 +157,19 @@ impl Runner<'_> {
             let Err(error) = ran else {
                 continue;
             };
+            if point.stops() && error.exit == exit::INTERRUPTED {
+                return Err(error);
+            }
             let error = Error::refused(format!("the {} hook `{name}`{on} failed", point.name()))
                 .with_source(error);
+            if point.stops() && interrupt::interrupted() {
+                errln!("belay: {error}");
+                return Err(interrupt::error());
+            }
             if point.stops() {
                 return Err(error);
             }
-            crate::ui::progress::log_stderr(&format!("belay: warning: {error}"));
+            errln!("belay: warning: {error}");
         }
         Ok(())
     }

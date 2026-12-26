@@ -69,6 +69,20 @@ impl HostRun {
         self.settled = Some(Driven::new(outcome, trial, None, details));
     }
 
+    /// Settles a host for which a hook before its change did not succeed.
+    fn stopped_by_hook(&mut self, error: &Error) {
+        if error.exit == exit::INTERRUPTED {
+            self.untouched(
+                Outcome::Skipped,
+                "skipped",
+                "the run was interrupted".into(),
+            );
+            return;
+        }
+        errln!("belay: {}: {error}", self.name());
+        self.untouched(Outcome::Refused, "refused", error.to_string());
+    }
+
     fn failed(&self) -> bool {
         self.settled.as_ref().is_some_and(|settled| {
             !matches!(
@@ -252,8 +266,7 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
             break;
         }
         if let Err(error) = runner.run(Point::BeforeBuild, Some(&host.hook_host()), None, None) {
-            errln!("belay: {}: {error}", host.name());
-            host.untouched(Outcome::Refused, "refused", error.to_string());
+            host.stopped_by_hook(&error);
         }
     }
     if !interrupt::interrupted() {
@@ -457,8 +470,7 @@ fn activate(options: &DeployOptions, session: &Session, runner: &Runner, host: &
         Some(&new),
         None,
     ) {
-        errln!("belay: {}: {error}", host.name());
-        host.untouched(Outcome::Refused, "refused", error.to_string());
+        host.stopped_by_hook(&error);
         return;
     }
     let trial = Trial {

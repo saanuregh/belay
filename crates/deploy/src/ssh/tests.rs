@@ -159,4 +159,14 @@ fn the_reason_is_what_ssh_said_last_without_the_address() {
         "root@gw: Permission denied (publickey)."
     );
     assert_eq!(reason(""), "ssh gave no reason");
+    let held = "To authenticate, visit: https://x Connection to 192.0.2.7 port 22 timed out\n";
+    assert_eq!(reason(held), "the login was not finished in time");
+    for none in [refused, held, "Timeout, server gw not responding.\n"] {
+        assert!(no_connection(none), "{none}");
+    }
+    // A login that may ask can still get in, whatever the server's own message says.
+    let banner = "Idle sessions are timed out after 10 minutes.\n";
+    assert!(!no_connection(&format!(
+        "{banner}gw: Permission denied (publickey).\n"
+    )));
 }

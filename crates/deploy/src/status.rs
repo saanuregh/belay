@@ -187,7 +187,7 @@ fn read_here(name: &str) -> Status {
 }
 
 fn read(host: &Host, connection: Connection) -> Status {
-    let contacted = reach::try_contact(host, None, connection);
+    let contacted = reach::try_contact(host, &host.deploy.addresses, connection);
     let mut address = host.deploy.addresses.join(" ");
     let found = match contacted {
         Ok(Contact::Answered(target, probe)) => {
