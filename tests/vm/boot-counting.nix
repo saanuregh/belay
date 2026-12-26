@@ -6,6 +6,16 @@ vm.mkTest {
   machine = {
     imports = [ (vm.bootMachine { loader = "systemd-boot"; }) ];
     boot.loader.systemd-boot.bootCounting.enable = true;
+    # Checks that pass only once the boot check no longer holds up multi-user.target.
+    belay.checks = {
+      booted.unit = "multi-user.target";
+      late.unit = "late.service";
+    };
+    systemd.services.late = {
+      wantedBy = [ "multi-user.target" ];
+      after = [ "multi-user.target" ];
+      serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+    };
   };
   candidates = vm.bootCandidates;
   values.loader = "systemd-boot";

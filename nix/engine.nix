@@ -483,7 +483,18 @@ in
           description = "belay boot check";
           wantedBy = [ "multi-user.target" ];
           restartIfChanged = false;
+          # The default dependencies without the one that makes multi-user.target wait for this unit:
+          # a check may need that target, or a unit ordered after it. This unit does not wait for the
+          # target either, so a boot that never reaches it is still judged.
+          requires = [ "sysinit.target" ];
+          after = [
+            "sysinit.target"
+            "basic.target"
+          ];
+          conflicts = [ "shutdown.target" ];
+          before = [ "shutdown.target" ] ++ lib.optional usesCounting "boot-complete.target";
           unitConfig = {
+            DefaultDependencies = false;
             RequiresMountsFor = lib.unique [
               "/boot"
               config.boot.loader.efi.efiSysMountPoint
@@ -501,7 +512,6 @@ in
         }
         // lib.optionalAttrs usesCounting {
           requiredBy = [ "boot-complete.target" ];
-          before = [ "boot-complete.target" ];
           environment = bootPartition;
         };
       }

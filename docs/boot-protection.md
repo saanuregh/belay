@@ -78,7 +78,8 @@ nothing.
 1. It clears any one-time entry, so a failure cannot loop.
 2. If a trial is pending, it records `skipped`.
 3. It runs the host's `belay.checks` until they pass, or until `belay.bootCheck.timeout` (300 s by
-   default). Checks with `required = false` are left out, and other failed units are logged, not
+   default), when a check that still runs counts as failed. A check may be `multi-user.target` or a
+   unit ordered after it, because the boot does not wait for the boot check. Checks with `required = false` are left out, and other failed units are logged, not
    fatal.
 4. If the booted system is the staged one and the checks pass, it commits it: profile, boot
    default, and a readback of the loader configuration.

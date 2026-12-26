@@ -309,6 +309,7 @@ fn sample_one(
 ) -> Result<CheckSample, String> {
     let unit = check.unit.as_str();
     let mut properties = systemd::show(unit, checks::PROPERTIES).map_err(|e| e.to_string())?;
+    let mut ended = true;
     if checks::kind(&properties) == CheckKind::Rerun {
         // Clears an earlier failure and the start limit, so neither decides this round.
         reset_failed(unit);
@@ -318,7 +319,7 @@ fn sample_one(
         }
         let _guard = RunningCheckGuard(running);
         let cursor = systemd::journal_cursor();
-        systemd::start_and_wait(unit, limit).map_err(|e| e.to_string())?;
+        ended = systemd::start_and_wait(unit, limit).map_err(|e| e.to_string())?;
         if let Some(cursor) = cursor {
             *output = systemd::journal_since(unit, &cursor);
         }
@@ -327,7 +328,12 @@ fn sample_one(
         reset_failed(unit);
         properties = shown.map_err(|e| e.to_string())?;
     }
-    checks::sample(&check.name, unit, &properties)
+    let mut sample = checks::sample(&check.name, unit, &properties)?;
+    if !ended && sample.passed() {
+        // A unit that has not even started looks like one that passed.
+        sample.state = CheckState::Pending(format!("{unit} did not end in time"));
+    }
+    Ok(sample)
 }
 
 fn reset_failed(unit: &str) {
