@@ -27,8 +27,8 @@ pub fn confirm_unit(id: &str) -> Result<i32, Error> {
         && !matches!(state.phase, Phase::AwaitingConfirm | Phase::Confirming)
     {
         eprintln!(
-            "belay-host: trial {id} is not healthy yet ({:?})",
-            state.phase
+            "belay-host: trial {id} is not healthy yet ({})",
+            crate::name(&state.phase)
         );
         return Ok(exit::PENDING);
     }
@@ -44,7 +44,10 @@ pub fn confirm_unit(id: &str) -> Result<i32, Error> {
     match dir.claim(DecisionLink::Confirmed)? {
         None | Some(DecisionLink::Confirmed) => {}
         Some(held) => {
-            eprintln!("belay-host: trial {id} is already decided ({held:?}); not confirming");
+            eprintln!(
+                "belay-host: trial {id} is already decided ({}); not confirming",
+                crate::name(&held)
+            );
             return Ok(exit::FAILED);
         }
     }

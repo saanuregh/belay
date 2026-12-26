@@ -335,6 +335,8 @@ fn explain(state: &TrialState, files: &TrialFiles) {
                 state.new
             );
         }
+        // The message has said why the new system is not kept as asked.
+        Phase::Confirmed if files.confirm.as_ref().is_some_and(|c| c.exit != exit::OK) => {}
         Phase::Confirmed => eprintln!("belay: trial {id} kept {}", state.new),
         Phase::RolledBack if state.refusal.is_some() => {
             if let Some(refusal) = &state.refusal {
@@ -350,14 +352,13 @@ fn explain(state: &TrialState, files: &TrialFiles) {
                 eprintln!("belay: trial {id} rolled back to {}", state.old);
             }
             record => eprintln!(
-                "belay: trial {id} was rolled back to {}, but not cleanly (exit {:?}, failed \
-                 units: {:?}); check the host with belay-host status",
+                "belay: trial {id} was rolled back to {}, but not cleanly ({}); check the host \
+                 with belay-host status",
                 state.old,
-                record.as_ref().and_then(|r| r.exit),
-                record
-                    .as_ref()
-                    .map(|r| r.failed_units.clone())
-                    .unwrap_or_default()
+                record.as_ref().map_or_else(
+                    || "it left no record".to_string(),
+                    |record| crate::rollback_trouble(&record.report())
+                )
             ),
         },
         phase => eprintln!("belay: trial {id} is {}", crate::name(&phase)),

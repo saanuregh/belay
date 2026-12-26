@@ -64,14 +64,23 @@ held_system() {
 #@section restore-profile
 #@ Only when the system profile held the new system when the trial started.
 
+# Sets `number` to the number of a generation's link.
+generation_number() {
+  number=${1##*/system-}
+  number=${number%-link}
+  case $number in '' | *[!0-9]*) return 1 ;; esac
+}
+
 # Points the system profile back at the newest generation that holds the old system.
 restore_profile() {
+  # How many of the newest generations the old system's boot menu lists; 0 for all.
+  menu_limit=@MENU_LIMIT@
   best=
   best_number=0
+  newest_number=0
   for link in /nix/var/nix/profiles/system-*-link; do
-    number=${link##*/system-}
-    number=${number%-link}
-    case $number in '' | *[!0-9]*) continue ;; esac
+    generation_number "$link" || continue
+    [ "$number" -gt "$newest_number" ] && newest_number=$number
     [ "$(held_system "$link")" = "$old" ] || continue
     if [ "$number" -gt "$best_number" ]; then
       best=$link
@@ -82,6 +91,20 @@ restore_profile() {
     echo "no generation of the system profile holds $old; the profile stays" >&2
     return 1
   fi
+  newer=0
+  for link in /nix/var/nix/profiles/system-*-link; do
+    generation_number "$link" && [ "$number" -gt "$best_number" ] && newer=$((newer + 1))
+  done
+  if [ "$menu_limit" -gt 0 ] && [ "$newer" -ge "$menu_limit" ]; then
+    # The menu would not list the old system, and would start the newest generation, the rejected
+    # one. So the old system becomes the newest, by a link such as nix-env makes.
+    link=/nix/var/nix/profiles/system-$((newest_number + 1))-link
+    if ! ln -sT "$(readlink "$best")" "$link"; then
+      echo "cannot make $old the newest generation, which the boot menu needs; the profile stays" >&2
+      return 1
+    fi
+    best=$link
+  fi
   ln -sfn "${best##*/}" "/nix/var/nix/profiles/.system-belay-$id" &&
     mv -T "/nix/var/nix/profiles/.system-belay-$id" /nix/var/nix/profiles/system
 }
@@ -91,7 +114,12 @@ restore_profile() {
 
 # A string field of the staged record, which belay-host writes on one line.
 staged_field() {
-  printf '%s\n' "$2" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"
+  case $2 in
+    *"\"$1\":\""*\"*)
+      value=${2##*"\"$1\":\""}
+      printf '%s\n' "${value%%\"*}"
+      ;;
+  esac
 }
 
 # Clears the loader's one-time boot entry and checks that none is left.
@@ -108,7 +136,9 @@ clear_oneshot() {
       env=/boot/grub/grubenv
       [ -e "$env" ] || return 0
       grub-editenv "$env" unset next_entry || return 1
-      ! grub-editenv "$env" list | grep -q '^next_entry=.'
+      grub-editenv "$env" list | while IFS= read -r line; do
+        case $line in next_entry=?*) exit 1 ;; esac
+      done
       ;;
     extlinux) return 0 ;;
     *) return 1 ;;

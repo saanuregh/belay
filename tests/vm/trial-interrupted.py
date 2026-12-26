@@ -20,6 +20,63 @@ with subtest("a slow beforeTrial hook does not use up the activation timeout"):
     assert status == 1 and current() == before, (status, report)
     wait_until_settled()
 
+with subtest("a failure before anything changed is refused, not a host in need"):
+    # The lock cannot be opened.
+    machine.succeed(
+        "test $(stat -c %a /run/belay/lock) = 600",
+        "rm /run/belay/lock",
+        "mkdir /run/belay/lock",
+    )
+    status, output = machine.execute(
+        f"{belay(base, 'start', '--confirm', 'self')} 2>&1"
+    )
+    machine.succeed("rmdir /run/belay/lock")
+    assert status == 3 and "/run/belay/lock" in output, (status, output)
+    no_pending()
+
+with subtest("a confirm that was killed ends every wait and can be finished"):
+    machine.sleep(1)
+    trial = start(base, "--confirm", "remote")
+    settle(base, 0, "awaiting-confirm")
+    machine.succeed("touch /run/belay-test/hold-confirm")
+    confirm = belay(base, "confirm", "--id", trial["id"])
+    machine.succeed(f"systemd-run --quiet --collect --unit=planted-confirm {confirm}")
+    hook = f"belay-hook-afterConfirm-note-{trial['id']}.service"
+    machine.wait_until_succeeds(
+        f"systemctl show -P ActiveState {hook} | grep -qx activating", timeout=60
+    )
+    status, report = call(base, "status")
+    assert status == 75 and report["trial"]["phase"] == "confirming", (status, report)
+    machine.succeed(f"systemctl kill --signal=KILL belay-confirm-{trial['id']}.service")
+    report = settle(base, 4, "confirmed")
+    assert f"confirm --id {trial['id']}" in report["trial"]["message"], report
+    # `belay deploy` asks without --wait.
+    status, report = call(base, "status")
+    assert status == 0 and report["trial"]["confirm_exit"] == 4, (status, report)
+    machine.succeed("rm /run/belay-test/hold-confirm")
+    wait_until_settled()
+    status, report = call(base, "confirm", "--id", trial["id"])
+    assert status == 0 and report["trial"]["confirm_exit"] == 0, (status, report)
+    assert current() == base and profile() == base, (current(), profile())
+    no_pending()
+
+with subtest("an isolate ends the worker but not the timer, which still rolls back"):
+    machine.sleep(1)
+    trial = start(good, "--confirm", "remote", "--timeout", "60")
+    settle(good, 0, "awaiting-confirm")
+    machine.succeed("systemctl isolate multi-user.target")
+    machine.fail(f"systemctl is-active belay-trial-{trial['id']}.service")
+    machine.succeed(f"systemctl is-active belay-rollback-{trial['id']}-confirm.timer")
+    wait_for_running(base, timeout=90)
+    wait_until_settled()
+    status, report = call(base, "status")
+    assert report["trial"]["phase"] == "rolled-back", (status, report)
+    assert profile() == base, profile()
+
+with subtest("the next trial is kept"):
+    status, report = call(good, "start", "--confirm", "self", "--wait")
+    assert status == 0 and current() == good, (status, report)
+
 with subtest("confirm racing a fired timer: exactly one wins"):
     machine.sleep(1)
     trial = start(base, "--confirm", "remote")

@@ -58,11 +58,6 @@ pub fn utc_stamp(unix_seconds: u64) -> String {
     )
 }
 
-/// Whether `unit` is a rollback timer of any trial, from any engine version.
-pub fn is_rollback_timer(unit: &str) -> bool {
-    unit.starts_with(ROLLBACK_PREFIX) && unit.ends_with(".timer")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,13 +100,5 @@ mod tests {
         assert_eq!(utc_stamp(951_782_400), "20000229T000000Z");
         assert_eq!(utc_stamp(1_797_848_100), "20261221T101500Z");
         assert_eq!(utc_stamp(4_102_444_799), "20991231T235959Z");
-    }
-
-    #[test]
-    fn both_timers_are_found_by_the_cross_version_prefix() {
-        assert!(is_rollback_timer(&rollback_activation_timer(ID)));
-        assert!(is_rollback_timer(&rollback_confirm_timer(ID)));
-        assert!(!is_rollback_timer(&rollback_service(ID)));
-        assert!(!is_rollback_timer("belay-trial-x.timer"));
     }
 }

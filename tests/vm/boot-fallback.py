@@ -63,3 +63,17 @@ with subtest("a check that hangs does not outlive the boot check's timeout"):
     assert booted() == good
     report = wait_for_boot_check()
     assert any(hang in warning for warning in report["boot"]["warnings"]), report
+
+with subtest("a tool's switch that is rolled back leaves the old system in the menu"):
+    old, rejected = running(), candidates["rejected"]
+    assert boot_default() == old, boot_default()
+    # Two newer generations push the old system off the menu that its own installer writes.
+    for name in ("crash", "rejected"):
+        machine.succeed(f"nix-env -p {PROFILE} --set {candidates[name]}")
+    code, output = machine.execute(
+        f"{rejected}/bin/switch-to-configuration switch 2>&1"
+    )
+    assert code == 4 and "rolled back to" in output, (code, output)
+    assert running() == old and profile() == old, (running(), profile())
+    assert boot_default() == old, "a rejected system is the boot default"
+    assert status()["trial"]["rollback"]["clean"], status()

@@ -148,7 +148,7 @@ fn judge(config: &BelayConfig) -> (bool, Vec<CheckSample>) {
         let observations = Observations {
             activation: Activation::Exited(0),
             checks,
-            new_failed_units: Vec::new(),
+            new_failed_units: Some(Vec::new()),
             now_mono: systemd::monotonic_now(),
         };
         window = next_window(window.as_ref(), &observations);
@@ -156,13 +156,13 @@ fn judge(config: &BelayConfig) -> (bool, Vec<CheckSample>) {
             stable_for(window, observations.now_mono).as_secs() >= config.stable_seconds
         });
         if stable || Instant::now() >= deadline {
-            if let Ok(failed) = systemd::failed_units()
-                && !failed.is_empty()
-            {
-                eprintln!(
+            match systemd::failed_units() {
+                Ok(failed) if failed.is_empty() => {}
+                Ok(failed) => eprintln!(
                     "belay-host: failed units (a warning): {}",
                     failed.join(", ")
-                );
+                ),
+                Err(error) => eprintln!("belay-host: {error}; failed units are not known"),
             }
             return (stable, observations.checks);
         }
