@@ -132,7 +132,8 @@ it back and installs the boot loader of the old system. When systemd-boot's `con
 leave the old system out of the menu, or a garbage collection deleted its generation, the rollback makes it
 the newest generation, as staging does. An old system that was only tested, as with `nixos-rebuild test`,
 gets no generation and does not become the boot default: the profile then stays, and the trial says that
-the rollback was not clean. When
+the rollback was not clean. The same goes for one that is not staged when belay cannot read what the boot
+loader starts, as on extlinux. When
 the old system is a specialisation, the profile goes back to its parent, the system that has it.
 
 The boot loader of the old system is not installed when its kernel or initrd has never booted here and

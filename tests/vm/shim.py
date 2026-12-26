@@ -163,10 +163,12 @@ with subtest("a system that was only tested gets no generation from a rollback t
     status, output = stc(steady, "test")
     assert status == 0 and current() == steady, (status, output)
     set_profile(unhealthy)
+    # Its parent has a generation, which would do for it.
+    machine.succeed(f"nix-env -p {PROFILE} --delete-generations old")
     status, output = stc(unhealthy, "switch")
     assert status == 4 and current() == steady, (status, output, current())
-    held = machine.succeed(f"readlink -f {PROFILE}-*-link").split()
-    assert steady not in held, "the rollback made the tested system the boot default"
+    assert profile() == unhealthy, "the rollback kept a system that was only tested"
+    assert not last_trial()["rollback"]["clean"], last_trial()
     wait_until_settled()
     set_profile(base)
     status, output = stc(base, "switch")
