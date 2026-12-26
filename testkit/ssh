@@ -6,7 +6,8 @@ STUB_HOSTS is a JSON file keyed by address: `uid`, `keys` (the live trusted-publ
 null when `nix config show` fails), `engine` (null without belay-host, else `{"exit", "report"}`, and
 `delay` as below),
 `sudo` (`"nopasswd"` or the password `sudo --stdin` accepts), `sudo_error` (what sudo says instead of
-accepting any password), `unreachable`, and `asks` (it only lets in a login that may ask). Remote builds
+accepting any password), `unreachable`, `asks` (it only lets in a login that may ask), and `holds` (the seconds
+until somebody approves its first login, of which the fake waits four at most). Remote builds
 print the output path STUB_TOPLEVELS names for the derivation, after `build_delay` seconds.
 
 A fake engine answers `…/bin/belay-host <command>` from the host's `trial` object: `start`,
@@ -67,6 +68,16 @@ if host is None or host.get("unreachable"):
 if host.get("asks") and "BatchMode=yes" in options:
     print(f"{address}: Permission denied (publickey).", file=sys.stderr)
     sys.exit(255)
+
+approved = os.path.join(os.environ.get("STUB_STATE", ""), address + ".approved")
+if host.get("holds") and not os.path.exists(approved):
+    print("# To authenticate, visit: https://login.example.net/a/1", file=sys.stderr, flush=True)
+    time.sleep(min(host["holds"], 4))
+    limits = dict(option.split("=", 1) for option in options)
+    if host["holds"] > int(limits["ServerAliveInterval"]) * int(limits["ServerAliveCountMax"]):
+        print(f"Connection to {address} port 22 timed out", file=sys.stderr)
+        sys.exit(255)
+    open(approved, "w").close()
 
 folder = host.get("folder")
 if command[:2] == ["sh", "-c"] and command[2].startswith("printf 'uid="):

@@ -16,7 +16,8 @@ First version.
 - Deploy command (`belay`, `belay.deploy.*` options, `belaySettings` flake output): `plan`, `build`,
   `deploy`, `status`, `restart`, `confirm`, `rollback`, `exec`; waves, outside-in checks over a
   fresh login, sudo passwords on stdin only, operator hooks with `belay exec` through
-  `BELAY_SESSION`, NDJSON output. A host's addresses are tried in order until SSH connects. What
+  `BELAY_SESSION`, NDJSON output. A host's addresses are tried in order until SSH connects. A
+  login that a server holds open for an approval elsewhere, such as Tailscale SSH's check, is waited for. What
   the health checks say, a passing check's warning included, is shown during the trial, and a
   rollback names the checks that had not passed.
 - A check with `required = false` never rolls back a trial or a boot: the deploy command waits for it

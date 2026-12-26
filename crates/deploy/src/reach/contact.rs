@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{ENGINE, PROBE, Probe, parse_probe};
+use super::{ENGINE, PROBE, Probe, login, parse_probe};
 use crate::child::Stderr;
 use crate::error::{Error, Result};
 use crate::inventory::Host;
@@ -21,12 +21,13 @@ pub struct Contacts {
 }
 
 /// [`contact`]s every host, several at once. Those that SSH could not log in to without asking are
-/// tried again one by one, so that it can ask for a passphrase or a new host key.
+/// tried again one by one, so that it can ask for a passphrase or a new host key. A server that wants
+/// something else first, such as an approval in a browser, is waited for.
 pub fn contact_all(hosts: &[Host], addresses: &BTreeMap<String, String>) -> Contacts {
     let address = |host: &Host| addresses.get(&host.name).map(String::as_str);
     let contacting = contacting(hosts);
     let unattended = parallel::map(hosts.iter().collect(), parallel::HOSTS, |host| {
-        let contacted = try_contact(host, address(host), Connection::Unattended);
+        let contacted = try_contact(host, address(host), Connection::UnattendedLogin);
         contacting.done(&host.name);
         contacted
     });
@@ -57,7 +58,7 @@ pub fn contacting(hosts: &[Host]) -> HostsStep {
 /// trust, and the current engine's status. Changes nothing. With `address` only there; otherwise
 /// at the host's addresses in order, going on to the next only when SSH cannot connect.
 fn contact(host: &Host, address: Option<&str>) -> Result<(Target, Probe)> {
-    match try_contact(host, address, Connection::Fresh)? {
+    match try_contact(host, address, Connection::Login)? {
         Contact::Answered(target, probe) => Ok((target, *probe)),
         Contact::Silent { .. } => Err(unreachable(host, address, None)),
     }
@@ -126,21 +127,24 @@ fn contact_at(host: &Host, address: &str, connection: Connection) -> Result<Cont
         user: host.deploy.user.clone(),
     };
     let script = ["sh", "-c", PROBE, "sh", ENGINE].map(str::to_string);
-    // Unattended calls run several at once, and what they say belongs to their host's line.
-    let unattended = connection == Connection::Unattended;
-    let stderr = if unattended {
-        Stderr::Capture
-    } else {
-        Stderr::Forward(None)
+    let output = match connection {
+        Connection::UnattendedLogin => login::run(name, &target, &script)?,
+        // Several run at once, and what they say belongs to their host's line.
+        Connection::Unattended => {
+            ssh::run_until_stopped(&target, connection, &script, Stderr::Capture)?
+        }
+        Connection::Login | Connection::Fresh | Connection::Shared => {
+            ssh::run_until_stopped(&target, connection, &script, Stderr::Forward(None))?
+        }
     };
-    let output = ssh::run(&target, connection, &script, None, stderr)?;
+    interrupt::check()?;
     if ssh::unreachable(&output) {
         return Ok(Contact::Silent {
             may_ask: !ssh::no_connection(&output.stderr),
             why: ssh::reason(&output.stderr),
         });
     }
-    if unattended {
+    if connection == Connection::Unattended {
         for line in output.stderr.lines() {
             errln!("{name} | {}", ui::plain_text(line));
         }

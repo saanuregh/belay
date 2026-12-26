@@ -31,6 +31,20 @@ def seen(verb):
 
 
 class Interrupt(unittest.TestCase):
+    def test_ctrl_c_ends_a_login_that_waits_for_an_approval(self):
+        fixture = deploying(canary=ACTIVATING)
+        fixture["canary"]["holds"] = 600
+        run = during(
+            "deploy",
+            "canary",
+            when=lambda calls: any(call["program"] == "ssh" for call in calls),
+            act=ctrl_c,
+            fixture=fixture,
+        )
+        self.assertEqual(run.code, 130, run.err)
+        self.assertEqual(len(run.ssh()), 1)
+        self.assertNotIn("has not let belay in yet", run.err)
+
     def test_an_interrupt_rolls_back_trials_in_flight(self):
         run = during(
             "deploy",

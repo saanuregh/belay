@@ -23,13 +23,15 @@ use crate::ui::{self, errln};
 const LOOK: Duration = Duration::from_millis(50);
 
 /// Where a program's stderr goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub enum Stderr<'a> {
     /// The operator's terminal itself, for a local program that draws there.
     Inherit,
     /// The operator's terminal line by line as it comes, without escape sequences, and with this name
     /// before each line when several write at once. It is captured too.
     Forward(Option<&'a str>),
+    /// This function, line by line as it comes, without escape sequences. It is captured too.
+    To(&'a (dyn Fn(&str) + Sync)),
     Capture,
 }
 
@@ -230,7 +232,7 @@ pub fn capture_within(
         .stdout(Stdio::piped())
         .stderr(match stderr {
             Stderr::Inherit => Stdio::inherit(),
-            Stderr::Forward(_) | Stderr::Capture => Stdio::piped(),
+            Stderr::Forward(_) | Stderr::To(_) | Stderr::Capture => Stdio::piped(),
         });
     let mut child = command
         .spawn()
@@ -249,6 +251,7 @@ pub fn capture_within(
                     match stderr {
                         Stderr::Forward(Some(name)) => errln!("{name} | {line}"),
                         Stderr::Forward(None) => errln!("{line}"),
+                        Stderr::To(listen) => listen(&line),
                         Stderr::Inherit | Stderr::Capture => {}
                     }
                     text.push_str(&line);
