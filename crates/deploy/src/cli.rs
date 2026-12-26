@@ -81,10 +81,7 @@ pub enum Command {
     Generations,
     /// `completions <shell> [--install] [--force]`.
     Completions(CompletionsOptions),
-    Restart {
-        selection: Selection,
-        pick: bool,
-    },
+    Restart(Selection, RestartOptions),
     /// `switch` of this machine.
     Switch(SwitchOptions),
     /// `build` without a selector, or with this machine's name: this machine's system.
@@ -157,6 +154,14 @@ impl Default for DeployOptions {
             pick: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestartOptions {
+    /// Go on to the next host after one that needs attention.
+    pub keep_going: bool,
+    /// Choose the hosts interactively.
+    pub pick: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,16 +429,19 @@ fn finalize(
         }
         RawCommand::Restart(r) => {
             forbid_dd("restart")?;
-            if r.pick && !r.selectors.is_empty() {
-                return Err(Error::usage("`--pick` excludes naming hosts"));
+            if r.pick && (!r.selectors.is_empty() || r.all) {
+                return Err(Error::usage("`--pick` excludes `--all` and naming hosts"));
             }
             if r.pick && global.json {
                 return Err(Error::usage("`--pick` and `--json` exclude each other"));
             }
-            Ok(Command::Restart {
-                selection: make_selection(r.selectors, false)?,
-                pick: r.pick,
-            })
+            Ok(Command::Restart(
+                make_selection(r.selectors, r.all)?,
+                RestartOptions {
+                    keep_going: r.keep_going,
+                    pick: r.pick,
+                },
+            ))
         }
         RawCommand::Deploy(d) => {
             forbid_dd("deploy")?;

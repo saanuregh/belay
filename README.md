@@ -240,7 +240,7 @@ For other hosts:
 belay plan    SEL…|--all [--diff]          what would happen, per wave, and which hosts would change
 belay build   SEL…|--all                   build and copy, change nothing
 belay deploy  SEL…|--all|--pick [--ask]    build, copy, try, confirm or roll back, wave by wave
-belay restart SEL…|--pick                  a protected restart into a staged system
+belay restart SEL…|--all|--pick            a protected restart into a staged system
 belay confirm HOST / rollback HOST         settle a trial by hand
 belay exec    SEL… [--sudo] -- CMD         run a command on hosts
 ```
@@ -275,13 +275,16 @@ belay --version                                print version and protocol number
   `fish`, `nu`, `elvish`, and `powershell`, and `belay __usage_spec__` exports the CLI's portable
   KDL spec.
 
+`belay restart` restarts one host at a time. When a host cannot be reached or does not come back, it leaves
+the hosts after it alone; `--keep-going` goes on.
+
 `belay plan` says `none` under `change` when a deploy would find nothing to do on the host. It compares
 with the flake as it is, or with `requireCommitted` its last commit, without what `beforeBuild` hooks
 change. When it cannot tell, it says `unknown` and exits 1.
 
 `SEL` is a host name, a glob (`*`, `?`), or `@tag`. `--json` prints one JSON line per host, then a
 summary. Exit codes: 0 as wanted (a needed restart is reported, not a failure), 1 failed and
-cleanly back, 2 usage, 3 refused before any change, 4 needs a human, 130 interrupted.
+cleanly back, 2 usage, 3 refused before any change, 4 needs a human (also after a Ctrl-C), 130 interrupted.
 
 On a host, `belay-host check` (or `belay check`) runs every check of the running system once, as
 root, for example from your monitoring. Its `--json` report lists them under `checks`. It exits 0

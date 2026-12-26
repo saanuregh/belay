@@ -50,19 +50,20 @@ fn main() {
         return;
     }
     let err_color = cli::extract_color_os(&raw_args);
-    let code = match sudo::protect_process()
+    let (code, needs_human) = match sudo::protect_process()
         .and_then(|()| interrupt::install())
         .and_then(|()| run(raw_args))
     {
-        Ok(code) => code,
+        Ok(code) => (code, code == exit::NEEDS_HUMAN),
         Err(error) => {
             let palette = Palette::stderr(err_color);
             let _ = calm_io::stderr!("{}", error.render(palette));
-            error.exit
+            (error.exit, false)
         }
     };
-    // Ctrl-C also ends the programs belay runs, and their failures are its consequence.
-    std::process::exit(if interrupt::interrupted() {
+    // Ctrl-C also ends the programs belay runs, and their failures are its consequence. A host that
+    // needs a human does so either way.
+    std::process::exit(if interrupt::interrupted() && !needs_human {
         exit::INTERRUPTED
     } else {
         code
@@ -164,7 +165,7 @@ fn run(raw_args: Vec<std::ffi::OsString>) -> Result<i32> {
         Command::Status { selection, watch } => {
             status::show(&global, source, &selection, here, watch)
         }
-        Command::Restart { selection, pick } => commands::restart(&global, &selection, pick),
+        Command::Restart(selection, options) => commands::restart(&global, &selection, &options),
         Command::Confirm { host, address } => commands::confirm(&global, &host, address.as_deref()),
         Command::Rollback { host } => commands::rollback(&global, &host),
         Command::Exec {
