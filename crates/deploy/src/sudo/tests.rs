@@ -125,8 +125,8 @@ fn a_verified_candidate_needs_no_prompt() {
     let prompts = RefCell::new(0);
     let password = settle(
         "gw",
-        Some(secret("right")),
-        |candidate| Ok(candidate.as_bytes() == b"right"),
+        Some((secret("right"), Verdict::Accepted)),
+        |_| panic!("verified already"),
         Some(|| {
             *prompts.borrow_mut() += 1;
             Ok(secret("typed"))
@@ -139,7 +139,8 @@ fn a_verified_candidate_needs_no_prompt() {
 
 #[test]
 fn a_missing_or_rejected_candidate_falls_back_to_the_prompt() {
-    for candidate in [None, Some(secret("wrong"))] {
+    let wrong = || Verdict::Rejected("1 incorrect password attempt".into());
+    for candidate in [None, Some((secret("wrong"), wrong()))] {
         let typed = RefCell::new(vec![secret("still wrong"), secret("right")]);
         let verified = RefCell::new(Vec::new());
         let password = settle(
@@ -149,7 +150,11 @@ fn a_missing_or_rejected_candidate_falls_back_to_the_prompt() {
                 verified
                     .borrow_mut()
                     .push(String::from_utf8_lossy(candidate.as_bytes()).into_owned());
-                Ok(candidate.as_bytes() == b"right")
+                Ok(if candidate.as_bytes() == b"right" {
+                    Verdict::Accepted
+                } else {
+                    wrong()
+                })
             },
             Some(|| Ok(typed.borrow_mut().remove(0))),
         )
@@ -165,7 +170,7 @@ fn three_rejected_prompts_refuse_the_run() {
     let error = settle(
         "gw",
         None,
-        |_| Ok(false),
+        |_| Ok(Verdict::Rejected("Sorry, try again.".into())),
         Some(|| {
             *prompts.borrow_mut() += 1;
             Ok(secret("wrong"))
@@ -192,12 +197,37 @@ fn without_a_prompt_a_missing_password_refuses_the_run() {
 }
 
 #[test]
+fn a_login_that_may_not_use_sudo_is_not_asked_again() {
+    let output = |stderr: &str| Output {
+        code: Some(1),
+        stdout: String::new(),
+        stderr: stderr.to_string(),
+    };
+    let forbidden = refusal(&output("sudo: deploy is not in the sudoers file.\n"));
+    let rejected = refusal(&output("sudo: 1 incorrect password attempt\n"));
+    assert!(matches!(rejected, Verdict::Rejected(why) if why.contains("incorrect")));
+    let prompts = RefCell::new(0);
+    let error = settle(
+        "gw",
+        None,
+        |_| Ok(forbidden.clone()),
+        Some(|| {
+            *prompts.borrow_mut() += 1;
+            Ok(secret("right"))
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(*prompts.borrow(), 1);
+    assert!(error.message.contains("not in the sudoers file"));
+}
+
+#[test]
 fn a_failed_verification_is_not_a_wrong_password() {
     let error = settle(
         "gw",
-        Some(secret("pw")),
+        None,
         |_| Err(Error::refused("gw is not reachable")),
-        None::<fn() -> Result<Secret>>,
+        Some(|| Ok(secret("pw"))),
     )
     .unwrap_err();
     assert!(error.message.contains("not reachable"));

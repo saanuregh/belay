@@ -12,12 +12,15 @@ use std::process::Command;
 use belay_protocol::{Phase, Protection, Report, exit};
 use serde::Deserialize;
 
+use crate::child::{self, Stderr};
+use crate::engine;
 use crate::error::{Error, Result};
 use crate::interrupt;
 use crate::inventory::{BuildOn, Host};
+use crate::parallel;
 use crate::report::word;
 use crate::settings::Settings;
-use crate::ssh::{self, Connection, Stderr, Target};
+use crate::ssh::{self, Connection, Target};
 use crate::sudo::Login;
 
 /// The engine every belay host carries in its running system.
@@ -138,7 +141,7 @@ pub fn operator(settings: &Settings) -> Result<Operator> {
         "config",
         "show",
     ]);
-    let output = ssh::capture(command, "nix config show", None, Stderr::Inherit)?;
+    let output = child::capture(command, "nix config show", None, Stderr::Inherit)?;
     if !output.success() {
         return Err(Error::failed(format!(
             "`nix config show` failed ({}); its messages are above",
@@ -162,63 +165,133 @@ pub fn operator(settings: &Settings) -> Result<Operator> {
     })
 }
 
-/// Reaches every host at its first address (or the one `addresses` names), refusing the run
-/// (exit 3) when any host cannot be reached or has a trial pending. `build_on` overrides the
-/// hosts' `buildOn`.
+/// What the reach phase found.
+#[derive(Debug)]
+pub struct Reach {
+    pub reached: Vec<Reached>,
+    /// The hosts that cannot be deployed now, and why.
+    pub refused: Vec<(String, Error)>,
+    /// How many of the reached hosts may be talked to at once.
+    pub at_once: usize,
+}
+
+impl Reach {
+    /// Refuses the run (exit 3) when any host was refused.
+    pub fn complete(mut self) -> Result<(Vec<Reached>, usize)> {
+        match self.refused.len() {
+            0 => Ok((self.reached, self.at_once)),
+            1 => Err(self.refused.remove(0).1),
+            count => Err(Error::refused(format!(
+                "{count} hosts were refused before any change:\n{}",
+                self.refused
+                    .iter()
+                    .map(|(_, error)| format!("  - {error}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ))),
+        }
+    }
+}
+
+/// Reaches every host at its first address that answers (or the one `addresses` names). A host that
+/// cannot be reached or has a trial pending is refused. `build_on` overrides the hosts' `buildOn`.
 pub fn reach_all(
     hosts: &[Host],
     operator: &Operator,
     build_on: Option<BuildOn>,
     addresses: &BTreeMap<String, String>,
-) -> Result<Vec<Reached>> {
-    let mut reached = Vec::new();
-    let mut refused = Vec::new();
-    for host in hosts {
-        interrupt::check()?;
-        let address = addresses.get(&host.name).map(String::as_str);
+) -> Result<Reach> {
+    let Contacts { found, at_once } = contact_all(hosts, addresses);
+    let contacted: Vec<_> = hosts.iter().zip(found).collect();
+    let results = parallel::map(contacted, at_once, |(host, found)| {
         let wanted = build_on.unwrap_or(host.deploy.build_on);
-        match reach(host, address, wanted, operator) {
-            Ok(host) => reached.push(host),
-            Err(error) => {
-                interrupt::check()?;
-                refused.push(error);
-            }
+        found.and_then(|contacted| reach(host, contacted, wanted, operator))
+    });
+    interrupt::check()?;
+    let mut reach = Reach {
+        reached: Vec::new(),
+        refused: Vec::new(),
+        at_once,
+    };
+    for (host, result) in hosts.iter().zip(results) {
+        match result {
+            Ok(reached) => reach.reached.push(reached),
+            Err(error) => reach.refused.push((host.name.clone(), error)),
         }
     }
-    match refused.len() {
-        0 => Ok(reached),
-        1 => Err(refused.remove(0)),
-        count => Err(Error::refused(format!(
-            "{count} hosts were refused before any change:\n{}",
-            refused
-                .iter()
-                .map(|error| format!("  - {error}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ))),
+    Ok(reach)
+}
+
+/// Several hosts' answers, in the hosts' order.
+#[derive(Debug)]
+pub struct Contacts {
+    pub found: Vec<Result<(Target, Probe)>>,
+    /// How many of them may be talked to at once: only one when a login asked for something, because
+    /// the next call may ask again and two questions would share the terminal.
+    pub at_once: usize,
+}
+
+/// [`contact`]s every host, several at once. Those that SSH could not log in to without asking are
+/// tried again one by one, so that it can ask for a passphrase or a new host key.
+pub fn contact_all(hosts: &[Host], addresses: &BTreeMap<String, String>) -> Contacts {
+    let address = |host: &Host| addresses.get(&host.name).map(String::as_str);
+    if let [host] = hosts {
+        return Contacts {
+            found: vec![contact(host, address(host))],
+            at_once: 1,
+        };
     }
+    let unattended = parallel::map(hosts.iter().collect(), parallel::HOSTS, |host| {
+        try_contact(host, address(host), Connection::Unattended)
+    });
+    let mut at_once = parallel::HOSTS;
+    let found = hosts
+        .iter()
+        .zip(unattended)
+        .map(|(host, contacted)| match contacted? {
+            Contact::Answered(target, probe) => Ok((target, *probe)),
+            Contact::Silent { may_ask: true } => {
+                at_once = 1;
+                contact(host, address(host))
+            }
+            Contact::Silent { may_ask: false } => Err(unreachable(host, address(host))),
+        })
+        .collect();
+    Contacts { found, at_once }
 }
 
 /// Logs in to one host over a fresh connection and runs the probe: the login's uid, its Nix
 /// trust, and the current engine's status. Changes nothing. With `address` only there; otherwise
 /// at the host's addresses in order, going on to the next only when SSH cannot connect.
 pub fn contact(host: &Host, address: Option<&str>) -> Result<(Target, Probe)> {
-    try_contact(host, address, Connection::Fresh)?.ok_or_else(|| unreachable(host, address))
+    match try_contact(host, address, Connection::Fresh)? {
+        Contact::Answered(target, probe) => Ok((target, *probe)),
+        Contact::Silent { .. } => Err(unreachable(host, address)),
+    }
 }
 
-/// [`contact`] over the given `connection`, or `None` when SSH cannot connect at any address.
-pub fn try_contact(
-    host: &Host,
-    address: Option<&str>,
-    connection: Connection,
-) -> Result<Option<(Target, Probe)>> {
+/// Whether a host answered over SSH.
+#[derive(Debug)]
+pub enum Contact {
+    Answered(Target, Box<Probe>),
+    /// SSH logged in at none of its addresses. It `may_ask`, for a passphrase or about a host key,
+    /// when at one of them the connection itself was not the reason.
+    Silent {
+        may_ask: bool,
+    },
+}
+
+/// [`contact`] over the given `connection`.
+pub fn try_contact(host: &Host, address: Option<&str>, connection: Connection) -> Result<Contact> {
+    let mut asks = false;
     for address in addresses(host, address) {
         interrupt::check()?;
-        if let Some(contacted) = contact_at(host, address, connection)? {
-            return Ok(Some(contacted));
+        match contact_at(host, address, connection)? {
+            Contact::Silent { may_ask } => asks |= may_ask,
+            answered => return Ok(answered),
         }
     }
-    Ok(None)
+    Ok(Contact::Silent { may_ask: asks })
 }
 
 /// The refusal of a host that SSH cannot connect to.
@@ -237,21 +310,21 @@ fn addresses<'a>(host: &'a Host, address: Option<&'a str>) -> Vec<&'a str> {
     }
 }
 
-/// The probe at one address, or `None` when SSH cannot connect there.
-fn contact_at(
-    host: &Host,
-    address: &str,
-    connection: Connection,
-) -> Result<Option<(Target, Probe)>> {
+/// The probe at one address.
+fn contact_at(host: &Host, address: &str, connection: Connection) -> Result<Contact> {
     let name = &host.name;
     let target = Target {
         address: address.to_string(),
         user: host.deploy.user.clone(),
     };
     let script = ["sh", "-c", PROBE, "sh", ENGINE].map(str::to_string);
-    let output = ssh::run(&target, connection, &script, None, Stderr::Inherit)?;
-    if output.unreachable() {
-        return Ok(None);
+    // Unattended calls run several at once.
+    let label = (connection == Connection::Unattended).then_some(name.as_str());
+    let output = ssh::run(&target, connection, &script, None, Stderr::Forward(label))?;
+    if ssh::unreachable(&output) {
+        return Ok(Contact::Silent {
+            may_ask: !ssh::no_connection(&output.stderr),
+        });
     }
     if !output.success() {
         return Err(Error::refused(format!(
@@ -262,18 +335,17 @@ fn contact_at(
     let probe = parse_probe(&output.stdout).map_err(|error| {
         Error::refused(format!("cannot read what {name} answered")).with_source(error)
     })?;
-    Ok(Some((target, probe)))
+    Ok(Contact::Answered(target, Box::new(probe)))
 }
 
-/// Reaches one host, at `address` when given (see [`contact`]).
-pub fn reach(
+/// Decides what a deploy does with a host that answered.
+fn reach(
     host: &Host,
-    address: Option<&str>,
+    (target, probe): (Target, Probe),
     wanted: BuildOn,
     operator: &Operator,
 ) -> Result<Reached> {
     let name = &host.name;
-    let (target, probe) = contact(host, address)?;
     let (code, engine) = match probe.engine {
         Some((code, report)) => (code, Some(report)),
         None => (None, None),
@@ -322,7 +394,7 @@ fn probe_trust(
             "NIX_SSHOPTS",
             ssh::nix_sshopts(std::env::var("NIX_SSHOPTS").ok().as_deref()),
         );
-    let output = ssh::capture(command, "nix store info", None, Stderr::Capture)?;
+    let output = child::capture(command, "nix store info", None, Stderr::Capture)?;
     if !output.success() {
         return Err(Error::refused(format!(
             "cannot open the Nix store at {url} ({}): {}",
@@ -396,7 +468,7 @@ pub fn parse_probe(text: &str) -> Result<Probe> {
                             .with_source(source)
                         })?,
                     };
-                    Some((code.parse().ok(), report))
+                    Some((code.parse().ok(), engine::harmless(report)))
                 }
             };
             return Ok(Probe {

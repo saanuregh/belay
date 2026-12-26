@@ -22,6 +22,7 @@ use crate::hooks::{self, RunDir};
 use crate::inventory::Source;
 use crate::reach::ENGINE;
 use crate::source::{Flake, Place};
+use crate::ui::errln;
 use crate::ui::{self, Palette};
 use crate::{interrupt, setup, terminal};
 
@@ -46,7 +47,7 @@ pub fn switch(global: &Global, options: &SwitchOptions) -> Result<i32> {
     let run_dir = RunDir::create(&hooks::run_id())?;
     let host = host_name(&options.build)?;
     if err_palette.styled {
-        eprintln!(
+        errln!(
             "{}",
             err_palette.step_heading(&format!("Building configuration `{host}`"))
         );
@@ -59,7 +60,7 @@ pub fn switch(global: &Global, options: &SwitchOptions) -> Result<i32> {
         global.color,
     )?;
     if err_palette.styled {
-        eprintln!("{}", err_palette.step_heading("Package changes"));
+        errln!("{}", err_palette.step_heading("Package changes"));
     }
     show::diff(
         Path::new(CURRENT),
@@ -93,11 +94,11 @@ pub fn switch(global: &Global, options: &SwitchOptions) -> Result<i32> {
             DeployGoal::Switch => "Switching in a trial (Ctrl-C rolls back)",
             DeployGoal::Boot => "Installing for the next boot",
         };
-        eprintln!("{}", err_palette.step_heading(step));
+        errln!("{}", err_palette.step_heading(step));
     }
     let code = activate(global, &helper, &attempt)?;
     if err_palette.styled && code == exit::OK {
-        eprintln!(
+        errln!(
             "{}",
             err_palette.dim(&format!(
                 "finished in {}",
@@ -115,7 +116,7 @@ pub fn build(global: &Global, options: &LocalBuild) -> Result<i32> {
     let run_dir = RunDir::create(&hooks::run_id())?;
     let host = host_name(options)?;
     if err_palette.styled {
-        eprintln!(
+        errln!(
             "{}",
             err_palette.step_heading(&format!("Building configuration `{host}`"))
         );
@@ -128,7 +129,7 @@ pub fn build(global: &Global, options: &LocalBuild) -> Result<i32> {
         global.color,
     )?;
     if err_palette.styled {
-        eprintln!("{}", err_palette.step_heading("Package changes"));
+        errln!("{}", err_palette.step_heading("Package changes"));
     }
     show::diff(
         Path::new(CURRENT),
@@ -138,7 +139,7 @@ pub fn build(global: &Global, options: &LocalBuild) -> Result<i32> {
     );
     ui::println_out(&system);
     if err_palette.styled {
-        eprintln!(
+        errln!(
             "{}",
             err_palette.dim(&format!(
                 "built in {} · switch with `belay switch`",
@@ -258,7 +259,7 @@ pub fn rollback(
     before(global, || {
         source.map_or(Ok(None), folder).or_else(|error| {
             interrupt::check()?;
-            eprintln!("belay: warning: {error}; `belay.switch.before` runs in this folder instead");
+            errln!("belay: warning: {error}; `belay.switch.before` runs in this folder instead");
             Ok(None)
         })
     })?;
@@ -315,21 +316,24 @@ fn activate(global: &Global, helper: &Path, attempt: &Attempt) -> Result<i32> {
     )
 }
 
+/// `program` as root on this machine, through sudo when belay does not run as root, and which of the two
+/// to name in messages.
+pub fn root_command(global: &Global, program: &Path) -> (Command, &'static str) {
+    if nix::unistd::geteuid().is_root() {
+        return (Command::new(program), "belay-host");
+    }
+    let mut sudo = Command::new("sudo");
+    if global.non_interactive {
+        sudo.arg("--non-interactive");
+    }
+    sudo.arg("--").arg(program);
+    (sudo, "sudo")
+}
+
 /// Runs `belay-host local …` as root. sudo asks for its password on the terminal; the trial's
 /// journal goes to stderr.
 fn as_root(global: &Global, helper: &Path, arguments: &[&str]) -> Result<(i32, Option<Report>)> {
-    let is_root = nix::unistd::geteuid().is_root();
-    let mut command = if is_root {
-        Command::new(helper)
-    } else {
-        let mut sudo = Command::new("sudo");
-        if global.non_interactive {
-            sudo.arg("--non-interactive");
-        }
-        sudo.arg("--").arg(helper);
-        sudo
-    };
-    let label = if is_root { "belay-host" } else { "sudo" };
+    let (mut command, label) = root_command(global, helper);
     // The last moment at which Ctrl-C needs no undo: sudo may not ask for a password.
     interrupt::check()?;
     let output = command
@@ -343,7 +347,7 @@ fn as_root(global: &Global, helper: &Path, arguments: &[&str]) -> Result<(i32, O
         })?;
     let report = Report::last_in(&String::from_utf8_lossy(&output.stdout));
     let code = output.status.code().unwrap_or(exit::NEEDS_HUMAN);
-    if report.is_none() && !is_root && code == exit::FAILED {
+    if report.is_none() && label == "sudo" && code == exit::FAILED {
         // The helper never exits 1 without a report, so this is sudo's own refusal.
         interrupt::check()?;
         return Err(Error::refused(

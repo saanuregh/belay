@@ -2,6 +2,7 @@
 `nix flake metadata` are real; the fakes stand in for the evaluation, the build and the hosts."""
 
 import re
+import shutil
 import subprocess
 import unittest
 
@@ -189,6 +190,32 @@ class Committed(unittest.TestCase):
         deploy = Deploy("canary", settings=committed(beforeBuild={"10": hook}))
         self.assertEqual(deploy.code, 0, deploy.err)
         self.assertEqual(sorted(deploy.files), ["flake.nix", "secrets/moved.yaml"])
+
+    def test_a_change_inside_a_submodule_refuses_the_host(self):
+        def with_submodule(repository):
+            other = repository.parent / "other"
+            shutil.copytree(repository, other)
+            git(
+                repository,
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "--quiet",
+                "add",
+                str(other),
+                "vendor",
+            )
+            git(repository, "commit", "-qm", "submodule")
+            return repository
+
+        hook = {**shell("echo new > vendor/flake.nix"), "mayChange": ["vendor"]}
+        deploy = Deploy(
+            "canary",
+            settings=committed(beforeBuild={"10": hook}),
+            prepare=with_submodule,
+        )
+        self.assertEqual(deploy.code, 3, deploy.err)
+        self.assertIn("Git submodule `vendor`", deploy.err)
 
     def test_a_file_that_was_only_touched_did_not_change(self):
         hook = shell("sleep 1.1; touch flake.nix")

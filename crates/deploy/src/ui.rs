@@ -197,6 +197,24 @@ fn resolve_color(
     }
 }
 
+/// `eprintln!`, except that it never collides with the live progress and that a closed stderr
+/// (`2>&1 | less`, quit) does not end belay in the middle of a trial.
+macro_rules! errln {
+    ($($arguments:tt)*) => {
+        $crate::ui::progress::log_stderr(&format!($($arguments)*))
+    };
+}
+pub(crate) use errln;
+
+/// `text` from a host or a program without escape sequences and control characters, so that it
+/// cannot move the cursor and overwrite what belay says about another host.
+pub fn plain_text(text: &str) -> String {
+    console::strip_ansi_codes(text)
+        .chars()
+        .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+        .collect()
+}
+
 /// Prints `text` to stdout without panicking if the downstream pipe (`head`, `less`, …) closed.
 pub fn print_out(text: &str) {
     let _ = calm_io::stdout!("{text}");

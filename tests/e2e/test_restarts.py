@@ -89,6 +89,19 @@ class Deploy(unittest.TestCase):
         self.assertEqual(summary(run)["web-1"][3], "failed")
         self.assertIn("not the new system", run.out)
 
+    def test_a_host_that_did_not_come_back_holds_its_waves_other_restarts(self):
+        fakes = {}
+        for host in ["web-1", "web-2"]:
+            fake = engine(host, restart=KERNEL, boot=PROTECTED)
+            fake["restart"] = answer(0, boot=PROTECTED)
+            fake["status"]["restart"] = [answer(0, boot_id="b3")]
+            fakes[host.replace("-", "_")] = fake
+        run = belay("deploy", "@web", "--restart", "auto", fixture=deploying(**fakes))
+        self.assertEqual(run.code, 4, run.err)
+        self.assertEqual([a for a, *_ in engine_calls(run, "restart")], ["web-1"])
+        self.assertEqual(summary(run)["web-2"][3], "needed")
+        self.assertIn("web-1 did not come back", run.out)
+
     def test_an_explicit_none_is_restarted_by_auto(self):
         chosen = {"protection": "none", "armed": False}
         fake = engine("web-1", restart=KERNEL, boot=chosen)

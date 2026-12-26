@@ -7,13 +7,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::build;
+use crate::child::{self, Stderr};
 use crate::error::{Error, Result};
 use crate::hooks::{self, RunDir};
 use crate::inventory::Source;
 use crate::programs::Programs;
 use crate::settings::{self, Declared, Settings};
 use crate::source::Flake;
-use crate::ssh::{self, Stderr};
 
 #[derive(Debug, Default)]
 pub struct Setup {
@@ -98,7 +98,7 @@ fn fetch(drv: &str, run_dir: &RunDir) -> Result<()> {
     let argv = build::nix(&["build", &format!("{drv}^out"), "--out-link"]);
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]).arg(link);
-    let output = ssh::capture(command, "nix build", None, Stderr::Inherit)?;
+    let output = child::capture(command, "nix build", None, Stderr::Inherit)?;
     if output.success() {
         return Ok(());
     }

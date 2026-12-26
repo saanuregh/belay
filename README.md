@@ -113,7 +113,8 @@ Exit codes: 0 switched, 1 undone or not built, 2 usage, 3 refused before any cha
 }
 ```
 
-- `checks` run on the host; `deploy.checks` run on your machine before the confirm.
+- `checks` run on the host; `deploy.checks` run on your machine before the confirm. One that still runs when
+  the time to confirm is over is stopped and counts as failed.
 - A check is a `unit` that must stay up, or a oneshot run again every round; a `script`, with the
   packages it needs in `path`; or a `url`, through a `unixSocket` if you like, which passes on a
   status below 400.
@@ -280,7 +281,9 @@ the hosts after it alone; `--keep-going` goes on.
 
 `belay plan` says `none` under `change` when a deploy would find nothing to do on the host. It compares
 with the flake as it is, or with `requireCommitted` its last commit, without what `beforeBuild` hooks
-change. When it cannot tell, it says `unknown` and exits 1.
+change. When it cannot tell, it says `unknown` and exits 1, as it does when a deploy would refuse a host now
+(it cannot be reached, or a trial runs on it), which it names below the table. `belay check` goes on past such
+a host too.
 
 `SEL` is a host name, a glob (`*`, `?`), or `@tag`. `--json` prints one JSON line per host, then a
 summary. Exit codes: 0 as wanted (a needed restart is reported, not a failure), 1 failed and

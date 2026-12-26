@@ -8,6 +8,7 @@ use demand::{Confirm, DemandOption, MultiSelect};
 use crate::error::{Error, Result};
 use crate::interrupt;
 use crate::inventory::Host;
+use crate::ui::errln;
 use crate::ui::{self, Palette};
 
 /// Whether someone can read and answer here.
@@ -57,7 +58,7 @@ pub fn confirm(question: &str, description: Option<&str>, palette: Palette) -> b
         if let Some(desc) = description
             && !desc.is_empty()
         {
-            eprintln!("{desc}");
+            errln!("{desc}");
         }
         return yes(question);
     }

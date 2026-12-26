@@ -9,14 +9,13 @@ use belay_protocol::exit;
 use crate::cli::Global;
 use crate::error::{Error, Result};
 use crate::inventory::{self, Host, Inventory, Selection, Selector, Source};
+use crate::reach::Contact;
 use crate::report::status::{self, Found, Status};
 use crate::ssh::Connection;
+use crate::ui::errln;
 use crate::ui::{self, Palette};
 use crate::{interrupt, local, parallel, reach};
 
-/// How many hosts are read at once. By default sshd starts to drop logins when more than ten are
-/// under way, which matters for a bastion in front of the hosts.
-const READERS: usize = 8;
 /// Refresh interval for `belay status --watch`.
 const WATCH_INTERVAL: Duration = Duration::from_secs(3);
 
@@ -36,7 +35,7 @@ pub fn show(
             Ok(inventory) => pick(&inventory, selection, here)?,
             Err(error) if asks_for(selection, here) => {
                 interrupt::check()?;
-                eprintln!("belay: showing only this machine: {error}");
+                errln!("belay: showing only this machine: {error}");
                 eval_failed = true;
                 (true, Vec::new())
             }
@@ -56,7 +55,7 @@ pub fn show(
         } else {
             Connection::Fresh
         };
-        machines.extend(parallel::map(hosts.clone(), READERS, |host| {
+        machines.extend(parallel::map(hosts.clone(), parallel::HOSTS, |host| {
             read(&host, connection)
         }));
         interrupt::check()?;
@@ -170,14 +169,14 @@ fn read(host: &Host, connection: Connection) -> Status {
     let contacted = reach::try_contact(host, None, connection);
     let mut address = host.deploy.addresses.join(" ");
     let found = match contacted {
-        Ok(Some((target, probe))) => {
+        Ok(Contact::Answered(target, probe)) => {
             address = target.address;
             match probe.engine {
                 Some((_, report)) => Found::Report(Box::new(report)),
                 None => Found::NoEngine,
             }
         }
-        Ok(None) => Found::Unreachable(tell(&reach::unreachable(host, None))),
+        Ok(Contact::Silent { .. }) => Found::Unreachable(tell(&reach::unreachable(host, None))),
         Err(error) => Found::Unreadable(tell(&error)),
     };
     Status {
@@ -191,7 +190,7 @@ fn read(host: &Host, connection: Connection) -> Status {
 /// Prints why a machine could not be read, and returns it for the `--json` line.
 fn tell(error: &Error) -> String {
     if !interrupt::interrupted() {
-        eprintln!("belay: {error}");
+        errln!("belay: {error}");
     }
     error.to_string()
 }

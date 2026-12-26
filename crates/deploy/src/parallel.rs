@@ -2,6 +2,10 @@
 
 use std::sync::{Mutex, PoisonError};
 
+/// How many hosts are talked to at once. By default sshd starts to drop logins when more than ten are
+/// under way, which matters for a bastion in front of the hosts.
+pub const HOSTS: usize = 8;
+
 /// Runs `work` on every item, up to `workers` at a time, and returns the results in the items'
 /// order.
 pub fn map<T: Send, R: Send>(

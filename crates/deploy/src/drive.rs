@@ -11,6 +11,7 @@ use belay_protocol::{
     CheckReport, CheckStatus, Phase, RefusalReason, Report, ResultKind, TrialReport, exit,
 };
 
+use crate::child::{self, Limits, Stderr};
 use crate::cli::DeployGoal;
 use crate::engine::{self, Answer};
 use crate::interrupt;
@@ -18,7 +19,8 @@ use crate::inventory::Host;
 use crate::programs::Programs;
 use crate::report::{Outcome, word};
 use crate::session::Session;
-use crate::ssh::{self, Connection, Stderr};
+use crate::ssh::{self, Connection};
+use crate::ui::errln;
 use crate::ui::progress::{self, HostJob};
 
 /// How often a trial is polled.
@@ -101,7 +103,7 @@ impl Trial<'_> {
         // A periodic `belay-host check` holds `start` until its round ends.
         self.progress.message("starting trial…");
         if !self.progress.is_live() {
-            eprintln!("belay: {}: starting its trial", self.name());
+            errln!("belay: {}: starting its trial", self.name());
         }
         let Some(start) = self.call(Connection::Shared, &args, true) else {
             return Driven::new(
@@ -135,7 +137,7 @@ impl Trial<'_> {
                         word(&report.result)
                     ));
                     if !self.progress.is_live() {
-                        eprintln!(
+                        errln!(
                             "belay: {}: trial {} started ({}); waiting for its checks",
                             self.name(),
                             trial.id,
@@ -174,7 +176,7 @@ impl Trial<'_> {
                     format!("the engine refused the trial ({why})"),
                 )
             }
-            _ if start.output.unreachable() => self.needs_human(
+            _ if ssh::unreachable(&start.output) => self.needs_human(
                 None,
                 &format!(
                     "the connection broke while starting the trial ({})",
@@ -203,7 +205,7 @@ impl Trial<'_> {
     /// Polls the trial until it is decided, confirming it once it awaits its confirm and every
     /// outside-in proof passes.
     fn follow(&self, id: &str, seconds_left: Option<u64>) -> Driven {
-        let mut deadline = Instant::now() + Duration::from_secs(seconds_left.unwrap_or(600));
+        let mut deadline = rollback_at(seconds_left);
         let mut failure: Option<String> = None;
         let mut giving_up = false;
         let mut said = BTreeSet::new();
@@ -263,7 +265,7 @@ impl Trial<'_> {
                     } else {
                         self.progress
                             .message("awaiting-confirm · running outside-in proofs…");
-                        match self.try_confirm(id) {
+                        match self.try_confirm(id, deadline) {
                             Ok(driven) => {
                                 return driven;
                             }
@@ -281,9 +283,9 @@ impl Trial<'_> {
         }
     }
 
-    /// A fresh login, the outside-in checks, then `confirm` over a new connection. `Err` says
-    /// why the trial was not confirmed this round.
-    pub fn try_confirm(&self, id: &str) -> Result<Driven, String> {
+    /// A fresh login, the outside-in checks, then `confirm` over a new connection, all before the
+    /// host's timer fires at `deadline`. `Err` says why the trial was not confirmed this round.
+    pub fn try_confirm(&self, id: &str, deadline: Instant) -> Result<Driven, String> {
         let login = self.session.run(
             self.name(),
             Connection::Fresh,
@@ -304,9 +306,13 @@ impl Trial<'_> {
             }
             Err(error) => return Err(format!("a fresh login failed: {error}")),
         }
-        outside_in(self.host, self.address, self.programs)?;
+        // Past this moment there is no time left to confirm.
+        let until = deadline
+            .checked_sub(Duration::from_secs(CONFIRM_MARGIN))
+            .unwrap_or(deadline);
+        outside_in(self.host, self.address, self.programs, until)?;
         interrupt::check().map_err(|error| error.to_string())?;
-        // The proofs take time and have no timeout of their own.
+        // The proofs took time.
         let left = self
             .call(Connection::Fresh, &["status"], false)
             .and_then(|answer| answer.report)
@@ -488,6 +494,11 @@ impl Trial<'_> {
     }
 }
 
+/// When the host's timer rolls a trial back; ten minutes from now when the engine does not say.
+pub fn rollback_at(seconds_left: Option<u64>) -> Instant {
+    Instant::now() + Duration::from_secs(seconds_left.unwrap_or(600))
+}
+
 fn trial_progress(trial: &TrialReport) -> String {
     let mut parts = vec![word(&trial.phase)];
     if !trial.checks.is_empty() {
@@ -546,9 +557,14 @@ fn expand_placeholders(template: &str, host: &str, address: &str) -> String {
     out
 }
 
-/// Runs the host's outside-in checks on this machine, in name order. `Err` names the first that
-/// failed; its output goes to stderr.
-pub fn outside_in(host: &Host, address: &str, programs: &Programs) -> Result<(), String> {
+/// Runs the host's outside-in checks on this machine, in name order, stopping one that still runs
+/// `until` then. `Err` names the first that failed; its output goes to stderr.
+fn outside_in(
+    host: &Host,
+    address: &str,
+    programs: &Programs,
+    until: Instant,
+) -> Result<(), String> {
     for (name, check) in &host.deploy.checks {
         let argv: Vec<String> = check
             .command
@@ -562,8 +578,12 @@ pub fn outside_in(host: &Host, address: &str, programs: &Programs) -> Result<(),
         };
         let mut command = programs.command(program);
         command.args(arguments);
-        let output = ssh::capture(command, program, None, Stderr::Capture)
-            .map_err(|error| format!("the outside-in check `{name}` could not run: {error}"))?;
+        let limits = Limits {
+            until: Some(until),
+            ..Limits::default()
+        };
+        let output = child::capture_within(command, program, None, Stderr::Capture, limits)
+            .map_err(|error| format!("the outside-in check `{name}` failed: {error}"))?;
         if !output.success() {
             for line in output.stdout.lines().chain(output.stderr.lines()) {
                 progress::log_stderr(&format!("belay: {}: check {name}: {line}", host.name));

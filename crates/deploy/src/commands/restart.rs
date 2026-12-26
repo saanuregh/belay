@@ -5,7 +5,7 @@ use std::time::Instant;
 use belay_protocol::{Report, exit};
 use serde_json::json;
 
-use super::{Reached, contact, selected, with_root};
+use super::{contact, selected};
 use crate::cli::{Global, RestartOptions};
 use crate::drive::runs_and_boots;
 use crate::engine;
@@ -13,9 +13,11 @@ use crate::error::{Error, Result};
 use crate::interrupt;
 use crate::inventory::{self, Host, Selection};
 use crate::restart::{self, Restarted};
+use crate::root;
 use crate::settle;
 use crate::setup::OnDemand;
 use crate::terminal;
+use crate::ui::errln;
 use crate::ui::progress::{HostJob, SessionGuard};
 use crate::ui::{self, Palette};
 
@@ -192,11 +194,11 @@ pub fn restart(global: &Global, selection: &Selection, options: &RestartOptions)
 
 fn restart_one(global: &Global, on_demand: &OnDemand, host: &Host) -> Ended {
     let name = &host.name;
-    let reached = contact(host, None)
-        .and_then(|contacted| with_root(global, on_demand, false, host, contacted));
-    let Reached {
-        session, report, ..
-    } = match reached {
+    let reached = contact(host, None).and_then(|(contacted, report)| {
+        let (session, _) = root::session(global, on_demand, false, &[(name, &contacted)], 1)?;
+        Ok((session, report))
+    });
+    let (session, report) = match reached {
         Ok(reached) => reached,
         Err(_) if interrupt::interrupted() => {
             return Ended::new(
@@ -212,9 +214,9 @@ fn restart_one(global: &Global, on_demand: &OnDemand, host: &Host) -> Ended {
     let Some(owed) = engine::restart_owed(&report) else {
         return Ended::new(Status::NotNeeded, Some(report), None);
     };
-    eprintln!("belay: {name}: restart needed: {}", restart::why(owed));
+    errln!("belay: {name}: restart needed: {}", restart::why(owed));
     if let Some(why) = restart::unprotected(report.boot.as_ref()) {
-        eprintln!("belay: {name}: warning: {why}");
+        errln!("belay: {name}: warning: {why}");
     }
     let _progress = SessionGuard::start(global.color, global.json);
     let job = HostJob::standalone(name, "restarting…");

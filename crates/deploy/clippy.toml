@@ -1,0 +1,4 @@
+disallowed-macros = [
+  { path = "std::eprintln", reason = "a closed stderr would end belay in the middle of a trial: use `ui::errln!`" },
+  { path = "std::println", reason = "a closed stdout would end belay in the middle of a trial: use `ui::println_out`" },
+]

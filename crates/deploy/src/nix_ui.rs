@@ -16,10 +16,11 @@ use rom::terminal::LiveTerminal;
 use rom::{EngineConfig, FilesystemResolver, Output, RenderConfig, StreamEngine};
 
 use crate::build::Toplevel;
+use crate::child::{self, Limits};
 use crate::error::{Error, Result};
 use crate::interrupt;
 use crate::reach::Reached;
-use crate::ssh;
+use crate::ui::errln;
 use crate::ui::progress::PauseGuard;
 use crate::ui::{self, ColorMode, Palette};
 
@@ -36,7 +37,7 @@ pub fn use_live_monitor(color: ColorMode) -> bool {
 
 /// Runs a `nix build` command (already given `--log-format internal-json --verbose`), rendering
 /// its build dependency graph live on stderr through `rom` while capturing stdout.
-pub fn run_monitored_nix(mut command: Command, color: ColorMode) -> Result<ssh::Output> {
+pub fn run_monitored_nix(mut command: Command, color: ColorMode) -> Result<child::Output> {
     let _pause = PauseGuard::acquire();
     let mut child = command
         .stdin(Stdio::null())
@@ -49,7 +50,8 @@ pub fn run_monitored_nix(mut command: Command, color: ColorMode) -> Result<ssh::
     let mut child_stderr = child.stderr.take();
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(64);
 
-    let (stdout_res, _stderr_res) = std::thread::scope(|scope| {
+    let (waited, stdout_res) = std::thread::scope(|scope| {
+        let waited = scope.spawn(move || child::wait(&mut child, Limits::default()));
         let out_handle = scope.spawn(move || -> io::Result<Vec<u8>> {
             let mut buf = Vec::new();
             if let Some(mut out) = child_stdout.take() {
@@ -79,21 +81,18 @@ pub fn run_monitored_nix(mut command: Command, color: ColorMode) -> Result<ssh::
 
         drive_rom_loop(rx, Palette::stderr(color).styled);
 
-        let out = out_handle
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let out = child::joined(out_handle);
         let _ = err_handle.join();
-        (out, ())
+        (child::joined(waited), out)
     });
 
-    let status = child
-        .wait()
+    let (status, _) = waited
         .map_err(|source| Error::failed("waiting for `nix build` failed").with_source(source))?;
     interrupt::check()?;
     let stdout_bytes = stdout_res
         .map_err(|source| Error::failed("reading `nix build` output failed").with_source(source))?;
 
-    Ok(ssh::Output {
+    Ok(child::Output {
         code: status.code(),
         stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
         stderr: String::new(),
@@ -320,7 +319,7 @@ pub fn print_local_diff(old: &Path, new: &str, full: bool, palette: Palette) {
                 ui::println_out(&palette.dim(&note));
             }
         }
-        Err(err) => eprintln!("belay: warning: cannot show the package diff: {err}"),
+        Err(err) => errln!("belay: warning: cannot show the package diff: {err}"),
     }
 }
 
@@ -373,7 +372,7 @@ pub fn print_plan_diffs(
                 }
             }
             Err(err) if explicit_diff => {
-                eprintln!(
+                errln!(
                     "belay: {}: warning: cannot compute package diff: {err}",
                     host.host.name
                 );

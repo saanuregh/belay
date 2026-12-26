@@ -9,8 +9,9 @@
 - `config show` prints `system` (STUB_NIX_SYSTEM) and `extra-platforms`
   (STUB_NIX_EXTRA_PLATFORMS).
 - `store info --store ssh-ng://[user@]address --json` reports `trusted` from STUB_HOSTS.
-- `build` prints the output paths of the `^out` derivations (exit STUB_NIX_BUILD_EXIT); with
-  `--out-link` it only links the settings.
+- `build` prints the output paths of the `^out` derivations (exit STUB_NIX_BUILD_EXIT, or 1 with one of
+  a host in STUB_NIX_BUILD_FAIL); with `--out-link` it only links the settings. `path-info` succeeds
+  unless that build failed.
 - `copy` succeeds, except a closure copy to an address with `rejects_signatures` in STUB_HOSTS.
 """
 
@@ -29,6 +30,15 @@ fleet.log({"program": "nix", "argv": argv, "env": dict(os.environ)})
 def address(url):
     host = url.removeprefix("ssh-ng://").split("@")[-1]
     return host[1:-1] if host.startswith("[") and host.endswith("]") else host
+
+
+def failing(words):
+    """Whether one of the systems in `words` belongs to a host in STUB_NIX_BUILD_FAIL."""
+    hosts = os.environ.get("STUB_NIX_BUILD_FAIL")
+    if not hosts:
+        return False
+    systems = [path for host in hosts.split(",") for path in load("STUB_TOPLEVELS")[host].values()]
+    return any(word.removesuffix("^out") in systems for word in words)
 
 
 if "metadata" in argv and "STUB_METADATA" in os.environ:
@@ -88,8 +98,14 @@ if "build" in argv:
     if exit_code:
         print("error: stub build failed", file=sys.stderr)
         sys.exit(exit_code)
+    if failing(argv):
+        print("error: stub build failed", file=sys.stderr)
+        sys.exit(1)
     print("\n".join(fleet.build(argv)))
     sys.exit(0)
+
+if "path-info" in argv:
+    sys.exit(1 if failing(argv) or "STUB_NIX_BUILD_EXIT" in os.environ else 0)
 
 if "copy" in argv:
     url = argv[argv.index("--to") + 1]

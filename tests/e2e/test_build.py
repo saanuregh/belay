@@ -1,4 +1,5 @@
-"""End-to-end tests of reaching the hosts, where a system is built, and building and copying it, against the stubs (harness.py)."""
+"""End-to-end tests of reaching the hosts, where a system is built, and building and copying it, against
+the stubs (harness.py)."""
 
 import json
 import tempfile
@@ -6,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from harness import (
+    ALL,
     CACHE_KEY,
     TOPLEVELS,
     awaiting_confirm,
@@ -19,9 +21,11 @@ class Reach(unittest.TestCase):
     def test_plan_reaches_every_host_over_a_fresh_connection(self):
         run = belay("plan", "--all", "--json")
         self.assertEqual(run.code, 0, run.err)
+        names = {**{host: host for host in ALL}, "gw.tail.example.net": "gw"}
         base = ["ConnectTimeout=10", "ServerAliveInterval=5", "ServerAliveCountMax=3"]
-        fresh = base + ["ControlMaster=no", "ControlPath=none"]
-        calls = run.ssh()
+        # Several at once, so none may ask.
+        fresh = base + ["ControlMaster=no", "ControlPath=none", "BatchMode=yes"]
+        calls = sorted(run.ssh(), key=lambda call: ALL.index(names[call["address"]]))
         self.assertEqual(
             [call["address"] for call in calls],
             ["canary", "web-1", "web-2", "gw.tail.example.net"],
@@ -119,6 +123,27 @@ class Reach(unittest.TestCase):
         self.assertEqual(run.nix("build"), [])
         self.assertEqual(run.nix("eval")[1:], [])
 
+    def test_a_login_that_asks_is_tried_again_alone(self):
+        run = belay("plan", "--all", fixture=hosts(web_1={"asks": True}))
+        self.assertEqual(run.code, 0, run.err)
+        self.assertIn("web-1 | web-1: Permission denied", run.err)
+        logins = [
+            "BatchMode=yes" in call["options"]
+            for call in run.ssh()
+            if call["address"] == "web-1"
+        ]
+        self.assertEqual(logins, [True, False])
+
+    def test_a_plan_leaves_out_the_hosts_a_deploy_would_refuse(self):
+        fixture = hosts(web_1={"unreachable": True})
+        run = belay("plan", "--all", "--json", fixture=fixture)
+        self.assertEqual(run.code, 1, run.err)
+        self.assertEqual(sorted(plan_rows(run)), ["canary", "gw", "web-2"])
+        [refused] = json.loads(run.out)["refused"]
+        self.assertEqual(refused["host"], "web-1")
+        run = belay("plan", "web-1", fixture=fixture)
+        self.assertEqual(run.code, 3, run.err)
+
 
 class Build(unittest.TestCase):
     def test_builds_locally_once_and_copies_each_closure(self):
@@ -214,6 +239,15 @@ class Build(unittest.TestCase):
         self.assertEqual(by_host["gw"]["toplevel"], TOPLEVELS["gw"]["out"])
         self.assertEqual(by_host["gw"]["build"], "target")
         self.assertEqual(by_host["web-1"]["build"], "local")
+
+    def test_a_failed_build_fails_only_its_host(self):
+        run = belay("build", "web-1", "web-2", env={"STUB_NIX_BUILD_FAIL": "web-1"})
+        self.assertEqual(run.code, 1, run.err)
+        [line] = [line for line in run.out.splitlines() if line.startswith("web-1")]
+        self.assertTrue(line.endswith("failed"), run.out)
+        self.assertIn(TOPLEVELS["web-2"]["out"], run.out)
+        [copied] = run.nix("copy")
+        self.assertIn(TOPLEVELS["web-2"]["out"], copied)
 
     def test_a_failed_build_exits_1(self):
         run = belay("build", "web-1", env={"STUB_NIX_BUILD_EXIT": "1"})

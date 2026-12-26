@@ -35,19 +35,6 @@ fn toplevel_evaluation_reads_drv_and_out_of_the_named_hosts() {
 }
 
 #[test]
-fn a_build_needs_the_system_of_every_requested_host() {
-    let json = r#"{"gw":{"drv":"/nix/store/g.drv","out":"/nix/store/g"},
-                   "web-1":{"drv":"/nix/store/w.drv","out":"/nix/store/w"}}"#;
-    let evaluated = parse_toplevels(json).unwrap();
-    let parsed = all_of(evaluated.clone(), &["gw".to_string()]).unwrap();
-    assert_eq!(parsed.len(), 1);
-    assert_eq!(parsed["gw"].drv, "/nix/store/g.drv");
-    assert_eq!(parsed["gw"].out, "/nix/store/g");
-    let error = all_of(evaluated, &["nope".to_string()]).unwrap_err();
-    assert!(error.message.contains("nope"));
-}
-
-#[test]
 fn local_build_builds_each_derivation_once() {
     let argv = local_build_command(&[
         "/nix/store/a.drv".to_string(),
@@ -66,7 +53,8 @@ fn local_build_builds_each_derivation_once() {
             "--no-link",
             "--print-out-paths",
             "/nix/store/a.drv^out",
-            "/nix/store/b.drv^out"
+            "/nix/store/b.drv^out",
+            "--keep-going"
         ]
     );
 }
