@@ -184,7 +184,6 @@ fn command_mistakes() {
     assert!(usage_error("plan --bogus").contains("--bogus"));
     usage_error("plan --all gw");
     usage_error("plan --restart auto gw");
-    usage_error("restart --all");
 }
 
 #[test]
@@ -449,22 +448,32 @@ fn pick_options_and_conflicts() {
     );
     assert_eq!(
         run("restart --pick").unwrap().command,
-        Command::Restart {
-            selection: Selection::default(),
-            pick: true,
-        }
+        Command::Restart(
+            Selection::default(),
+            RestartOptions {
+                pick: true,
+                ..RestartOptions::default()
+            }
+        )
     );
     assert_eq!(
-        run("restart gw").unwrap().command,
-        Command::Restart {
-            selection: names(&["gw"]),
-            pick: false,
-        }
+        run("restart --all --keep-going").unwrap().command,
+        Command::Restart(
+            Selection {
+                all: true,
+                ..Selection::default()
+            },
+            RestartOptions {
+                keep_going: true,
+                ..RestartOptions::default()
+            }
+        )
     );
     usage_error("deploy --pick --all");
     usage_error("deploy --pick gw");
     usage_error("deploy --pick --json");
     usage_error("restart --pick gw");
+    usage_error("restart --pick --all");
     usage_error("restart --pick --json");
 }
 

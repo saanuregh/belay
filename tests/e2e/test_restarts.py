@@ -2,6 +2,7 @@
 `--restart`, and `belay restart` of an owed one, against the stubs and a fake engine
 (harness.py)."""
 
+import json
 import unittest
 
 from harness import answer, belay, deploying, engine, engine_calls, new, summary
@@ -169,6 +170,48 @@ class Command(unittest.TestCase):
         run = belay("restart", "web-1", "web-2", fixture=fixture)
         self.assertEqual(run.code, 0, run.err)
         self.assertEqual(len([a for a in run.settings_reads() if "eval" in a]), 1)
+
+    def test_a_host_that_needs_a_human_leaves_the_next_ones_alone(self):
+        def fixture():
+            hosts = deploying()
+            for host in ["canary", "web-1", "web-2"]:
+                back = answer(
+                    0,
+                    boot_id="b2",
+                    running=new(host),
+                    booted=new(host),
+                    boot_check={"state": "passed"},
+                )
+                hosts[host]["engine"] = answer(
+                    0, restart=KERNEL, boot=PROTECTED, boot_default=new(host)
+                )
+                hosts[host]["trial"]["restart"] = answer(0, boot=PROTECTED)
+                hosts[host]["trial"]["status"]["restart"] = [back]
+            return hosts
+
+        def restarted(run):
+            return [address for address, *_ in engine_calls(run, "restart")]
+
+        fell_back = fixture()
+        fell_back["canary"]["trial"]["status"]["restart"] = [answer(0, boot_id="b2")]
+        run = belay("restart", "canary", "web-*", "--json", fixture=fell_back)
+        self.assertEqual(run.code, 4, run.err)
+        self.assertEqual(restarted(run), ["canary"])
+        lines = [json.loads(line) for line in run.out.splitlines()]
+        self.assertEqual(
+            [line["status"] for line in lines], ["needs-human", "skipped", "skipped"]
+        )
+        run = belay("restart", "--all", "--keep-going", fixture=fell_back)
+        self.assertEqual(run.code, 4, run.err)
+        self.assertEqual(restarted(run), ["canary", "web-1", "web-2"])
+
+        # A later host that cannot be reached hides nothing about the ones before it.
+        for first, code in [(fell_back, 4), (fixture(), 3)]:
+            first["web-1"]["unreachable"] = True
+            run = belay("restart", "canary", "web-*", "--keep-going", fixture=first)
+            self.assertEqual(run.code, code, run.err)
+            self.assertEqual(restarted(run), ["canary", "web-2"])
+            self.assertIn("cannot reach web-1", run.out)
 
     def test_nothing_owed_restarts_nothing(self):
         fixture = deploying()

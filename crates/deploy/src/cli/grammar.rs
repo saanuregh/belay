@@ -303,9 +303,15 @@ pub(super) struct RawSelectAll {
 
 #[derive(Debug, Args)]
 pub(super) struct RawRestartCmd {
+    /// Select every deployable host
+    #[usage(long)]
+    pub(super) all: bool,
     /// Choose target hosts interactively with a fuzzy multi-select picker
-    #[usage(short = 'p', long)]
+    #[usage(short = 'p', long, conflicts = "--all")]
     pub(super) pick: bool,
+    /// Go on to the next host even if one cannot be reached or does not come back
+    #[usage(long)]
+    pub(super) keep_going: bool,
     /// Host names, globs (`web-*`), or `@tags`
     #[usage(arg, value_name = "SEL", complete = super::complete::complete_selectors)]
     pub(super) selectors: Vec<String>,
