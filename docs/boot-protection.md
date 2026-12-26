@@ -64,7 +64,8 @@ The old system is what the boot loader starts by default at that moment, usually
 confirmed. It need not have booted itself: its kernel, initrd and other boot inputs must be those of
 the booted system. Otherwise the booted system becomes the default instead.
 systemd-boot lists only the newest `configurationLimit` generations. When the old system is not one of
-them, belay makes it the newest generation, so `nixos-rebuild list-generations` shows it again. If the
+them, belay makes it the newest generation, so `nixos-rebuild list-generations` shows it again. belay
+does the same for a system it keeps, such as an old generation that another tool went back to. If the
 loader still does not start the old system by default, the deploy ends with exit 4, and `belay restart`
 refuses.
 

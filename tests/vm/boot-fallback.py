@@ -1,14 +1,26 @@
 # systemd-boot with `configurationLimit = 2`: NixOS lists only the newest two generations, and makes the
 # newest one the default when the system it should start is not among them.
 # ruff: noqa: F821
-with subtest(
-    "a system confirmed since the boot is what a failed boot trial falls back to"
-):
+with subtest("systems with the booted kernel are kept as the boot default at once"):
     machine.start(allow_reboot=True)
     wait_for_boot_check()
     base = booted()
     for name in ("config", "config-shim"):
         trial(candidates[name])
+    assert booted() == base and boot_default() == candidates["config-shim"]
+
+with subtest("an older generation that a tool goes back to becomes the boot default"):
+    # An untested system is the newest generation, and the menu has no room for the oldest one.
+    machine.succeed(
+        f"nix-env -p {PROFILE} --set {candidates['crash']}",
+        f"nix-env -p {PROFILE} --switch-generation 1",
+    )
+    assert profile() == base, profile()
+    trial(base)
+    assert boot_default() == base, boot_default()
+    trial(candidates["config-shim"])
+
+with subtest("a failed boot trial falls back to the system confirmed since the boot"):
     confirmed = candidates["config-shim"]
     assert booted() == base and boot_default() == confirmed
     bad = candidates["bad"]

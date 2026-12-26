@@ -325,8 +325,9 @@ pub fn tell_kept(new: &str, kept: &Kept) {
     }
 }
 
-/// Makes `new` the boot default now: profile, its `boot`, readback. Clears what an earlier stage
-/// left, since this commit supersedes it, and gives a system that used up its tries new ones.
+/// Makes `new` the boot default now: profile, room in the menu, its `boot`, readback. Clears what an
+/// earlier stage left, since this commit supersedes it, and gives a system that used up its tries new
+/// ones.
 pub fn commit(
     new: &str,
     target: &str,
@@ -339,6 +340,10 @@ pub fn commit(
     }
     if kind == LoaderKind::SystemdBoot {
         drop_exhausted_entry(new)?;
+    }
+    // A profile in `system-profiles` has generations, and so room in the menu, of its own.
+    if profile_system().as_deref() == Some(target) {
+        list_in_menu(new, target, kind)?;
     }
     install(new, environment)?;
     boot::remove_record(STAGED_FILE)?;
@@ -402,17 +407,22 @@ pub fn menu_limit(system: &str, kind: LoaderKind) -> Option<usize> {
     limit.filter(|&limit| limit > 0 && kind == LoaderKind::SystemdBoot)
 }
 
-/// Whether `system`, which the generations of `target` hold, is in the menu that its own installer
-/// writes.
-fn in_menu(system: &str, target: &str, kind: LoaderKind) -> Result<bool, Error> {
+/// Makes room for `system`, which the generations of `target` hold, in the menu that its own installer
+/// writes: NixOS makes the newest generation the default instead of one that it does not list, and
+/// that one may be untested. So `target` becomes the newest generation when the menu would lack it.
+fn list_in_menu(system: &str, target: &str, kind: LoaderKind) -> Result<(), Error> {
     let Some(limit) = menu_limit(system, kind) else {
-        return Ok(true);
+        return Ok(());
     };
-    Ok(generations()?
+    let listed = generations()?
         .iter()
         .rev()
         .take(limit)
-        .any(|link| held_system(link).as_deref() == Some(target)))
+        .any(|link| held_system(link).as_deref() == Some(target));
+    if !listed {
+        systemd::run("nix-env", &["--profile", PROFILE, "--set", target])?;
+    }
+    Ok(())
 }
 
 /// Stages a system behind its default and arms its one-time entry; the proof, or why not. A power cut
@@ -426,11 +436,7 @@ fn stage(unarmed: &Staged, environment: &[(String, String)]) -> Result<Vec<Strin
         .map_err(text)?
         .unwrap_or_else(|| default.clone());
     set_profile(&unarmed.target).map_err(text)?;
-    if !in_menu(default, &default_target, kind).map_err(text)? {
-        // NixOS would make the newest generation the default instead, here the untested one, so
-        // `default` becomes the newest.
-        systemd::run("nix-env", &["--profile", PROFILE, "--set", &default_target]).map_err(text)?;
-    }
+    list_in_menu(default, &default_target, kind).map_err(text)?;
     install(default, environment).map_err(text)?;
     let proof = prove_default(kind, default)?;
     // An entry that an earlier stage armed starts a system this record does not name.
