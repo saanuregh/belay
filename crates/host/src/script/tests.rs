@@ -292,3 +292,83 @@ fn a_clock_step_does_not_end_the_lock_retry_early() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// Runs a rendered rollback script in a scratch directory in place of `/run/belay/T`, with
+/// stand-ins for the programs that would touch the host. `prepare` breaks the directory first.
+fn run_rollback(name: &str, prepare: fn(&std::path::Path)) -> [(Option<i32>, String); 2] {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = std::env::temp_dir().join(format!("belay-{name}-{}", std::process::id()));
+    let (bin, dir) = (scratch.join("bin"), scratch.join("trial"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    // `cat` too, because `/dev/full` never ends when read.
+    for (program, text) in [
+        ("systemctl", "exit 0"),
+        ("cat", "exit 0"),
+        (
+            "switch",
+            // Holds its lock once, when the test has planted the file.
+            "echo activating || exit 101\n\
+             if [ -e \"${0%/*}/held\" ]; then rm \"${0%/*}/held\"\n\
+             echo 'Could not acquire lock'; exit 11; fi\n\
+             : >\"$0-done\"",
+        ),
+    ] {
+        let path = bin.join(program);
+        std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    prepare(&dir);
+    let mut plan = rollback();
+    plan.reboot_on_failure = false;
+    plan.old_switch = bin.join("switch").display().to_string();
+    let script = rollback_script(&plan)
+        .replace("/run/belay/T", &dir.display().to_string())
+        .replace(
+            "PATH='/nix/store/old/sw/bin'",
+            &format!("PATH={}:$PATH", bin.display()),
+        );
+    let ran = ["claim", "run"].map(|step| {
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script, "rollback.sh", step])
+            .output()
+            .expect("run sh");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.code(), stderr)
+    });
+    let activated = bin.join("switch-done").exists();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_dir_all(&scratch).unwrap();
+    assert!(activated, "the old system was not activated: {ran:?}");
+    ran
+}
+
+#[test]
+fn the_rollback_runs_when_its_directory_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let [claim, run] = run_rollback("read-only", |dir| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    });
+    assert_eq!(claim.0, Some(0), "{claim:?}");
+    assert!(claim.1.contains("rolling back anyway"), "{claim:?}");
+    assert_eq!(run.0, Some(0), "{run:?}");
+}
+
+#[test]
+fn the_rollback_waits_for_the_lock_when_it_cannot_write_its_log() {
+    let [_, run] = run_rollback("locked", |dir| {
+        std::os::unix::fs::symlink("/dev/full", dir.join("rollback.log")).unwrap();
+        std::fs::write(dir.with_file_name("bin").join("held"), "").unwrap();
+    });
+    assert_eq!(run.0, Some(0), "{run:?}");
+}
+
+#[test]
+fn the_rollback_runs_the_switch_again_when_its_output_does_not_fit() {
+    let [claim, run] = run_rollback("full", |dir| {
+        std::os::unix::fs::symlink("/dev/full", dir.join("rollback.log")).unwrap();
+    });
+    assert_eq!((claim.0, run.0), (Some(0), Some(0)), "{claim:?} {run:?}");
+}
