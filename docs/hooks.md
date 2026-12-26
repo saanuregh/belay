@@ -60,6 +60,10 @@ then your own PATH. The same goes for the password command and outside-in checks
 hooks, under any name but `.belay`. `BELAY_SESSION` is the hook's end of a socket into the running deploy. A hook's output goes
 to stderr, each line prefixed with its name.
 
+A hook is over when its command ends. It may leave a process in the background, such as a VPN, but what
+that prints after the end is lost. When belay is terminated or its terminal closes, the running hook gets
+SIGTERM; a Ctrl-C reaches it as it reaches belay.
+
 **Running commands on hosts.** Inside a hook, `belay exec HOST [--sudo] -- CMD…` goes through
 `BELAY_SESSION`: the deploy runs the command with the address and sudo password it already holds,
 so a hook gets root on a host without ever seeing a password. Several `belay exec` started at
@@ -76,6 +80,7 @@ change files only under its `mayChange`, a list of files and folders from the fl
 
 - What a successful hook changes there is built, for every host of the run. A new file that Git
   ignores refuses the host, because Nix would not see it either.
+- A change inside a Git submodule refuses the host, unless the hook commits it there.
 - A change anywhere else refuses the host. An editor saving a file while the hook runs looks the
   same; rerun the deploy.
 - A file under `mayChange` that something else already changed during the run also refuses the

@@ -6,7 +6,6 @@
 //! `--keep-going`. Ctrl-C tells every trial in flight to roll back, skips what has not started,
 //! and ends the run with 130.
 
-use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -30,6 +29,7 @@ use crate::snapshot::{self, Pinned, Snapshot};
 use crate::source::Flake;
 use crate::sudo::{self, Login};
 use crate::terminal;
+use crate::ui::errln;
 use crate::ui::progress::{self, HostJob, SessionGuard, WaveJob};
 use crate::ui::{self, Palette};
 
@@ -160,7 +160,7 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
     let run_dir = RunDir::create(&run_id)?;
     let setup = Setup::load(&global.source, flake, &run_dir)?;
     if !setup.declared {
-        eprintln!(
+        errln!(
             "belay: {} sets no belaySettings; using the defaults",
             global.source
         );
@@ -194,7 +194,8 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
     interrupt::check()?;
 
     let operator = reach::operator(settings)?;
-    let reached = reach::reach_all(&ordered, &operator, options.build_on, &options.addresses)?;
+    let (reached, at_once) =
+        reach::reach_all(&ordered, &operator, options.build_on, &options.addresses)?.complete()?;
     for host in &reached {
         session.reached(&host.host.name, host.target.clone());
     }
@@ -206,6 +207,7 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
     let logins: Vec<Login> = reached.iter().map(Reached::login).collect();
     let credentials = sudo::collect(
         &logins,
+        at_once,
         settings.sudo.password_command.as_deref(),
         &setup.programs,
         !global.non_interactive,
@@ -229,12 +231,12 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
             break;
         }
         if let Err(error) = runner.run(Point::BeforeBuild, Some(&host.hook_host()), None, None) {
-            eprintln!("belay: {}: {error}", host.name());
+            errln!("belay: {}: {error}", host.name());
             host.untouched(Outcome::Refused, "refused", error.to_string());
         }
     }
     if !interrupt::interrupted() {
-        build_all(global, pinned.as_ref(), &mut runs);
+        build_all(global, pinned.as_ref(), at_once, &mut runs);
     }
     let mut progress_session = SessionGuard::start(global.color, global.json);
     drive_waves(global, options, &session, &runner, &mut runs);
@@ -250,7 +252,7 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
         }
         ui::print_out(&report::render_summary_styled(&outcomes, out_palette));
         if err_palette.styled {
-            eprintln!(
+            errln!(
                 "{}",
                 err_palette.dim(&format!(
                     "finished in {}",
@@ -264,7 +266,7 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
     let _ = runner.run(Point::AfterRun, None, None, Some(summary));
     // The hosts are settled: a failing reminder only warns.
     if let Some(Err(error)) = snapshot.map(Snapshot::remind) {
-        eprintln!("belay: warning: cannot tell which files changed during this run: {error}");
+        errln!("belay: warning: cannot tell which files changed during this run: {error}");
     }
     Ok(code)
 }
@@ -278,12 +280,7 @@ fn confirm_plan(
 ) -> Result<()> {
     let names: Vec<String> = reached.iter().map(|r| r.host.name.clone()).collect();
     let source = pinned.map_or_else(|| Ok(global.source.clone()), Pinned::source);
-    let toplevels = source
-        .and_then(|source| build::evaluate_known(&source, &names))
-        .unwrap_or_else(|error| {
-            eprintln!("belay: cannot tell what would change: {error}");
-            BTreeMap::new()
-        });
+    let toplevels = build::known_or_say(source, &names);
     interrupt::check()?;
     let rows = report::plan_rows(reached, &toplevels);
     ui::print_out(&report::render_plan_styled(&rows, palette));
@@ -297,7 +294,7 @@ fn confirm_plan(
 
 /// Evaluates, builds and copies every host still in the run, from the `pinned` commit or else the
 /// source as it is now; returns when all copies are done.
-fn build_all(global: &Global, pinned: Option<&Pinned>, runs: &mut [HostRun]) {
+fn build_all(global: &Global, pinned: Option<&Pinned>, at_once: usize, runs: &mut [HostRun]) {
     let building: Vec<Reached> = runs
         .iter()
         .filter(|host| host.settled.is_none())
@@ -308,8 +305,11 @@ fn build_all(global: &Global, pinned: Option<&Pinned>, runs: &mut [HostRun]) {
     }
     let names: Vec<String> = building.iter().map(|host| host.host.name.clone()).collect();
     let source = pinned.map_or_else(|| Ok(global.source.clone()), Pinned::source);
-    let mut results = match source.and_then(|source| build::evaluate(&source, &names)) {
-        Ok(toplevels) => build::build_and_copy(&building, &toplevels, global.color),
+    let mut results = match source {
+        Ok(source) => {
+            let toplevels = build::evaluate(&source, &names);
+            build::build_and_copy(&building, toplevels, at_once, global.color)
+        }
         Err(error) => names
             .iter()
             .map(|name| (name.clone(), Err(Error::failed(error.to_string()))))
@@ -322,7 +322,7 @@ fn build_all(global: &Global, pinned: Option<&Pinned>, runs: &mut [HostRun]) {
                 host.new = Some(built.toplevel);
             }
             Some(Err(error)) => {
-                eprintln!("belay: {}: {error}", host.name());
+                errln!("belay: {}: {error}", host.name());
                 host.build = report::word(&BuildOn::from(host.reached.build.side));
                 host.untouched(Outcome::BuildFailed, "build-failed", error.to_string());
             }
@@ -369,7 +369,7 @@ fn drive_waves(
             let wave_job = WaveJob::start(wave, hosts.len());
             if !global.json && err_palette.styled && !progress::is_active() {
                 let wave_names: Vec<&str> = hosts.iter().map(HostRun::name).collect();
-                eprintln!("{}", err_palette.wave_banner(wave, &wave_names));
+                errln!("{}", err_palette.wave_banner(wave, &wave_names));
             }
             for host in hosts.iter_mut() {
                 let initial = if host.settled.is_some() {
@@ -380,8 +380,12 @@ fn drive_waves(
                 host.job = wave_job.add_host(host.name(), initial);
             }
             drive_wave(options, session, runner, hosts, &wave_job);
+            let mut lost: Option<String> = None;
             for host in hosts.iter_mut() {
-                restart_host(global, options, session, host);
+                restart_host(global, options, session, host, lost.as_deref());
+                if host.restart == RestartStep::Failed && !options.keep_going {
+                    lost = lost.or_else(|| Some(host.name().to_string()));
+                }
             }
             // From one moment for the whole wave: the hosts' services start side by side.
             let since = Instant::now();
@@ -484,8 +488,15 @@ fn activate(options: &DeployOptions, session: &Session, runner: &Runner, host: &
     host.settled = Some(trial.drive(options.goal));
 }
 
-/// Handles the restart a kept host owes, after its wave settled.
-fn restart_host(global: &Global, options: &DeployOptions, session: &Session, host: &mut HostRun) {
+/// Handles the restart a kept host owes, after its wave settled. `lost` is a host of the wave that did
+/// not come back from its own.
+fn restart_host(
+    global: &Global,
+    options: &DeployOptions,
+    session: &Session,
+    host: &mut HostRun,
+    lost: Option<&str>,
+) {
     let Some(settled) = host.settled.as_mut() else {
         return;
     };
@@ -502,6 +513,9 @@ fn restart_host(global: &Global, options: &DeployOptions, session: &Session, hos
         Plan::Owed(why) => Some(Err(why)),
         Plan::Ask | Plan::Restart if interrupt::interrupted() => {
             Some(Err("interrupted".to_string()))
+        }
+        Plan::Ask | Plan::Restart if let Some(lost) = lost => {
+            Some(Err(format!("{lost} did not come back from its restart")))
         }
         Plan::Ask if global.non_interactive => {
             Some(Err("not asked with --non-interactive".to_string()))

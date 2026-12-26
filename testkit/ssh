@@ -4,7 +4,8 @@ or like the fake host in $BELAY_FAKES (fleet.py), which runs commands for real.
 
 STUB_HOSTS is a JSON file keyed by address: `uid`, `keys` (the live trusted-public-keys, or
 null when `nix config show` fails), `engine` (null without belay-host, else `{"exit", "report"}`),
-`sudo` (`"nopasswd"` or the password `sudo --stdin` accepts), and `unreachable`. Remote builds
+`sudo` (`"nopasswd"` or the password `sudo --stdin` accepts), `sudo_error` (what sudo says instead of
+accepting any password), `unreachable`, and `asks` (it only lets in a login that may ask). Remote builds
 print the output path STUB_TOPLEVELS names for the derivation.
 
 A fake engine answers `…/bin/belay-host <command>` from the host's `trial` object: `start`,
@@ -62,6 +63,9 @@ host = fleet.hosts().get(address)
 if host is None or host.get("unreachable"):
     print(f"ssh: connect to host {address}: Connection refused", file=sys.stderr)
     sys.exit(255)
+if host.get("asks") and "BatchMode=yes" in options:
+    print(f"{address}: Permission denied (publickey).", file=sys.stderr)
+    sys.exit(255)
 
 folder = host.get("folder")
 if command[:2] == ["sh", "-c"] and command[2].startswith("printf 'uid="):
@@ -88,6 +92,9 @@ if command[:1] == ["sudo"]:
         sys.exit(0 if sudo == "nopasswd" else 1)
     if command[:7] != ["sudo", "-k", "--prompt=", "--stdin", "--", "env", "--"]:
         sys.exit(f"fake ssh: unexpected sudo command {command}")
+    if host.get("sudo_error"):
+        print(host["sudo_error"], file=sys.stderr)
+        sys.exit(1)
     first = stdin.split("\n", 1)[0]
     if sudo != "nopasswd" and first != sudo:
         print("sudo: 1 incorrect password attempt", file=sys.stderr)

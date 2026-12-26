@@ -1,7 +1,9 @@
 """End-to-end tests of Ctrl-C and lost connections in a deploy, against the stubs and a fake engine
 (harness.py)."""
 
+import os
 import signal
+import tempfile
 import time
 import unittest
 
@@ -13,8 +15,6 @@ from harness import (
     during,
     engine,
     engine_calls,
-    hook,
-    hook_calls,
     is_engine,
     rolled_back,
     settings,
@@ -84,7 +84,9 @@ class Interrupt(unittest.TestCase):
         self.assertEqual(len(engine_calls(run, "start")), 1)
         self.assertEqual(summary(run)["canary"][2], "skipped")
 
-        # The signal reaches belay alone, and the hook ends well after it.
+        # The signal reaches belay alone, and the hook ends well only after it.
+        patient = "trap 'sleep 1; exit 0' TERM; sleep 30 & wait"
+
         def terminate_during_the_hook(process):
             time.sleep(1)
             process.send_signal(signal.SIGTERM)
@@ -95,11 +97,59 @@ class Interrupt(unittest.TestCase):
             when=lambda calls: any("copy" in call["argv"] for call in calls),
             act=terminate_during_the_hook,
             fixture=deploying(),
-            settings=settings(beforeActivate={"slow": hook("slow", "--sleep", "3")}),
+            settings=settings(beforeActivate={"slow": ["sh", "-c", patient]}),
         )
         self.assertEqual(run.code, 130, run.err)
-        self.assertEqual(len(hook_calls(run, "beforeActivate")), 1)
         self.assertEqual(engine_calls(run, "start"), [])
+
+    def test_a_closed_terminal_rolls_back_and_leaves_no_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = during(
+                "deploy",
+                "canary",
+                when=seen("status"),
+                act=lambda process: os.killpg(process.pid, signal.SIGHUP),
+                fixture=deploying(canary=ACTIVATING),
+                env={"TMPDIR": folder},
+            )
+            self.assertEqual(os.listdir(folder), [])
+        self.assertEqual(run.code, 130, run.err)
+        self.assertEqual(len(engine_calls(run, "rollback")), 1)
+
+    def test_a_reader_of_stderr_that_leaves_does_not_end_the_deploy(self):
+        reader, writer = os.pipe()
+        started = answer(0, result="started", trial=trial("canary", "activating"))
+
+        def leave(_process):
+            os.close(reader)
+            os.close(writer)
+
+        run = during(
+            "deploy",
+            "canary",
+            when=seen("start"),
+            act=leave,
+            stderr=writer,
+            fixture=deploying(canary=engine("canary", start={**started, "delay": 1})),
+        )
+        self.assertEqual(run.code, 0, run.out)
+        self.assertEqual(len(engine_calls(run, "confirm")), 1)
+
+    def test_a_terminated_run_ends_its_hook(self):
+        started = time.monotonic()
+        run = during(
+            "deploy",
+            "canary",
+            when=lambda calls: any("copy" in call["argv"] for call in calls),
+            act=lambda process: (
+                time.sleep(1),
+                process.send_signal(signal.SIGTERM),
+            ),
+            fixture=deploying(),
+            settings=settings(beforeActivate={"slow": ["sleep", "60"]}),
+        )
+        self.assertEqual(run.code, 130, run.err)
+        self.assertLess(time.monotonic() - started, 40)
 
 
 class LostContact(unittest.TestCase):

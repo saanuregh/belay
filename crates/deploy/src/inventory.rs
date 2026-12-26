@@ -7,11 +7,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use belay_protocol::PROTOCOL;
 use serde::{Deserialize, Serialize};
 
+use crate::child::{self, Stderr};
 use crate::error::{Error, Result};
 use crate::settings::{locked_belay, own_arguments, unreadable};
 
@@ -277,21 +278,16 @@ pub fn nix_string(text: &str) -> String {
 /// Runs the evaluation; nix's own messages go to the terminal.
 pub fn evaluate(source: &Source, names: Option<&[String]>) -> Result<Inventory> {
     let argv = eval_command(source, names);
-    let output = Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|source| Error::failed("cannot run `nix eval`").with_source(source))?;
-    if !output.status.success() {
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]);
+    let output = child::capture(command, "nix eval", None, Stderr::Inherit)?;
+    if !output.success() {
         return Err(Error::failed(format!(
             "`nix eval` of the host configurations failed ({}); its messages are above",
-            output.status
+            output.status()
         )));
     }
-    let text = String::from_utf8(output.stdout)
-        .map_err(|source| Error::failed("`nix eval` printed invalid UTF-8").with_source(source))?;
-    let inventory = parse(&text, source)?;
+    let inventory = parse(&output.stdout, source)?;
     if names.is_none() {
         crate::cli::complete::cache_inventory(&inventory);
     }

@@ -8,9 +8,9 @@ use std::process::Command;
 
 use serde::Deserialize;
 
+use crate::child::{self, Stderr};
 use crate::error::{Error, Result};
 use crate::inventory::Source;
-use crate::ssh::{self, Stderr};
 
 /// The environment variable that names the flake to use without `--flake`.
 pub const FLAKE_ENV: &str = "BELAY_FLAKE";
@@ -97,7 +97,7 @@ fn nix_flake(words: &[&str], reference: &str) -> Result<String> {
         .args(words)
         .arg(reference);
     let label = format!("nix flake {}", words[0]);
-    let output = ssh::capture(command, &label, None, Stderr::Inherit)?;
+    let output = child::capture(command, &label, None, Stderr::Inherit)?;
     if !output.success() {
         return Err(Error::failed(format!(
             "`{label}` of {reference} failed ({}); its messages are above",

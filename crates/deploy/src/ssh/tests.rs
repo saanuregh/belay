@@ -145,24 +145,7 @@ fn output_tells_an_unreachable_host_from_a_failed_command() {
         stderr: String::new(),
     };
     assert!(output(Some(0)).success());
-    assert!(!output(Some(1)).unreachable());
-    assert!(output(Some(UNREACHABLE)).unreachable());
+    assert!(!unreachable(&output(Some(1))));
+    assert!(unreachable(&output(Some(UNREACHABLE))));
     assert!(!output(None).success());
-}
-
-#[test]
-fn capture_feeds_stdin_and_collects_output() {
-    let mut command = Command::new("sh");
-    command.args(["-c", "read line; echo \"got $line\"; echo oops >&2; exit 3"]);
-    let output = capture(command, "sh", Some(b"word\n"), Stderr::Capture).unwrap();
-    assert_eq!(output.code, Some(3));
-    assert_eq!(output.stdout, "got word\n");
-    assert_eq!(output.stderr, "oops\n");
-}
-
-#[test]
-fn capture_ignores_a_program_that_does_not_read_its_stdin() {
-    let big = vec![b'x'; 1 << 20];
-    let output = capture(Command::new("true"), "true", Some(&big), Stderr::Capture).unwrap();
-    assert!(output.success());
 }

@@ -7,8 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use crate::child::{Output, Stderr};
 use crate::error::{Error, Result};
-use crate::ssh::{self, Connection, Output, Stderr, Stream, Target};
+use crate::ssh::{self, Connection, Stream, Target};
 use crate::sudo::{self, Credentials, Secret};
 
 #[derive(Debug, Default)]

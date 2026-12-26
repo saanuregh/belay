@@ -9,14 +9,15 @@
 
 use std::collections::BTreeMap;
 use std::fs::Permissions;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::Shutdown;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use serde::Serialize;
@@ -24,6 +25,7 @@ use serde_json::json;
 use strum::IntoStaticStr;
 use tempfile::TempDir;
 
+use crate::child::{self, Limits};
 use crate::error::{Error, Result};
 use crate::exec;
 use crate::inventory::Host;
@@ -31,6 +33,7 @@ use crate::programs::Programs;
 use crate::session::Session;
 use crate::settings::{Hook, Hooks};
 use crate::snapshot::Snapshot;
+use crate::ui::errln;
 
 /// The environment variable that names the run's private directory.
 pub const RUN_DIR_ENV: &str = "BELAY_RUN_DIR";
@@ -200,7 +203,9 @@ impl Runner<'_> {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let shutdown = ours.try_clone();
-        let status = std::thread::scope(|scope| {
+        let ended = AtomicBool::new(false);
+        let label = format!("[{name}]");
+        let (status, _) = std::thread::scope(|scope| {
             let session = self.session;
             scope.spawn(move || exec::serve(session, ours));
             scope.spawn(move || {
@@ -208,20 +213,20 @@ impl Runner<'_> {
                     && let Err(error) = stdin.write_all(input.as_bytes())
                     && error.kind() != std::io::ErrorKind::BrokenPipe
                 {
-                    eprintln!("belay: writing the {name} hook's input failed: {error}");
+                    errln!("belay: writing the {name} hook's input failed: {error}");
                 }
             });
-            let errors = scope.spawn(move || prefix_lines(name, stderr));
-            prefix_lines(name, stdout);
-            let _ = errors.join();
-            let status = child.wait();
+            scope.spawn(|| prefix_lines(&label, stderr, &ended));
+            scope.spawn(|| prefix_lines(&label, stdout, &ended));
+            let status = child::wait(&mut child, Limits::default());
+            ended.store(true, Ordering::Release);
             // A process the hook left behind may hold the session open; stop serving it.
             if let Ok(socket) = &shutdown {
                 let _ = socket.shutdown(Shutdown::Both);
             }
             status
-        });
-        let status = status.map_err(|source| {
+        })
+        .map_err(|source| {
             Error::failed(format!("waiting for `{program}` failed")).with_source(source)
         })?;
         if status.success() {
@@ -232,12 +237,11 @@ impl Runner<'_> {
     }
 }
 
-/// Copies a hook's output to stderr, line by line, as `[name] line`.
-fn prefix_lines(name: &str, pipe: Option<impl Read>) {
-    let Some(pipe) = pipe else { return };
-    for line in BufReader::new(pipe).split(b'\n') {
-        let Ok(line) = line else { return };
-        eprintln!("[{name}] {}", String::from_utf8_lossy(&line));
+/// Copies a hook's output to stderr, line by line after its `label`, until the hook `ended`.
+fn prefix_lines(label: &str, pipe: Option<impl Read + AsFd>, ended: &AtomicBool) {
+    let Some(mut pipe) = pipe else { return };
+    if let Err(error) = child::drain_lines(&mut pipe, ended, |line| errln!("{label} {line}")) {
+        errln!("belay: reading the output of the hook {label} failed: {error}");
     }
 }
 

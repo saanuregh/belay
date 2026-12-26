@@ -1,23 +1,26 @@
 //! `belay check`: runs every declared health check (required and optional) once, on this machine
 //! (without SSH or a flake) or on selected remote hosts.
 
+use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use belay_protocol::{CheckReport, CheckStatus, Report, exit};
 use serde_json::json;
 
 use crate::cli::Global;
+use crate::commands::engine_of;
 use crate::engine;
 use crate::error::{Error, Result};
 use crate::interrupt;
 use crate::inventory::{self, Host, Selection};
-use crate::reach::{self, ENGINE};
-use crate::session::Session;
+use crate::reach::{self, Contacts, ENGINE};
+use crate::root;
 use crate::setup::OnDemand;
 use crate::ssh::Connection;
-use crate::sudo::{self, Login};
+use crate::ui::errln;
 use crate::ui::{self, Palette};
+use crate::{local, parallel};
 
 /// `belay check` on this machine: runs `/run/current-system/bin/belay-host check --json`, using
 /// sudo when not root. Needs no flake and no `belaySettings`.
@@ -27,37 +30,28 @@ pub fn local(global: &Global) -> Result<i32> {
             "this machine is not on belay (`belay.enable` is off)",
         ));
     }
-    let is_root = nix::unistd::geteuid().is_root();
-    let mut command = if is_root {
-        Command::new(ENGINE)
-    } else {
-        let mut sudo = Command::new("sudo");
-        if global.non_interactive {
-            sudo.arg("--non-interactive");
-        }
-        sudo.arg("--").arg(ENGINE);
-        sudo
-    };
-    let label = if is_root { "belay-host" } else { "sudo" };
+    let (mut command, label) = local::root_command(global, Path::new(ENGINE));
     let output = command
         .args(["check", "--json"])
         .stdout(Stdio::piped())
         .spawn()
         .and_then(|child| child.wait_with_output())
         .map_err(|source| Error::refused(format!("cannot run `{label}`")).with_source(source))?;
+    interrupt::check()?;
     let code = output.status.code().unwrap_or(exit::NEEDS_HUMAN);
     let report = Report::last_in(&String::from_utf8_lossy(&output.stdout));
     let Some(report) = report else {
-        if !is_root && code == exit::FAILED {
-            return Err(Error::refused("sudo did not run `belay-host check`"));
-        }
-        return Err(Error::new(
-            code,
-            format!(
-                "checking this machine gave no report: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        ));
+        return Err(if label == "sudo" && code == exit::FAILED {
+            Error::refused("sudo did not run `belay-host check`")
+        } else {
+            Error::new(
+                code,
+                format!(
+                    "checking this machine gave no report ({}); its messages are above",
+                    output.status
+                ),
+            )
+        });
     };
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_string())
@@ -72,76 +66,63 @@ pub fn local(global: &Global) -> Result<i32> {
 }
 
 /// `belay check SEL…|--all`: runs `/run/current-system/bin/belay-host check --json` on each
-/// selected host in wave order.
+/// selected host. A host that cannot be checked hides no other.
 pub fn remote(global: &Global, selection: &Selection) -> Result<i32> {
     let hosts: Vec<Host> =
         inventory::in_wave_order(inventory::selected(&global.source, selection)?);
     inventory::check_protocols(&global.source, &hosts)?;
-    let mut contacts = Vec::new();
-    for host in &hosts {
-        interrupt::check()?;
-        let (target, probe) = reach::contact(host, None)?;
-        if probe.engine.is_none() {
-            return Err(Error::refused(format!(
-                "{} is not on belay yet: its running system has no engine",
-                host.name
-            )));
+    let Contacts { found, at_once } = reach::contact_all(&hosts, &BTreeMap::new());
+    interrupt::check()?;
+    let mut codes = Vec::new();
+    let mut contacted = Vec::new();
+    for (host, found) in hosts.iter().zip(found) {
+        match found.and_then(|found| engine_of(host, &found.1).map(|_| found)) {
+            Ok(found) => contacted.push((host.name.as_str(), found)),
+            Err(error) => {
+                errln!("belay: {error}");
+                codes.push(error.exit);
+                if global.json {
+                    ui::println_out(&not_checked_json(&host.name, &error));
+                }
+            }
         }
-        contacts.push((target, probe.uid == 0));
     }
-    let session = Session::default();
-    for (host, (target, _)) in hosts.iter().zip(&contacts) {
-        session.reached(&host.name, target.clone());
-    }
-    let logins: Vec<Login> = hosts
+    let named: Vec<_> = contacted
         .iter()
-        .zip(&contacts)
-        .map(|(host, (target, root))| Login {
-            name: &host.name,
-            target,
-            root: *root,
-        })
+        .map(|(name, found)| (*name, found))
         .collect();
     let on_demand = OnDemand::new(&global.source);
-    let setup = on_demand.get(logins.iter().any(|login| !login.root))?;
-    let credentials = sudo::collect(
-        &logins,
-        setup.settings.sudo.password_command.as_deref(),
-        &setup.programs,
-        !global.non_interactive,
-    )?;
-    session.set_credentials(credentials);
-
-    let palette = Palette::stdout(global.color);
-    let mut codes = Vec::new();
-    for (index, host) in hosts.iter().enumerate() {
-        interrupt::check()?;
-        let answer = engine::call(
+    let (session, _) = root::session(global, &on_demand, false, &named, at_once)?;
+    let answers = parallel::map(named, at_once, |(name, _)| {
+        let call = engine::call(
             &session,
-            &host.name,
+            name,
             Connection::Fresh,
             engine::CURRENT,
             &["check"],
             true,
-        )?;
+        );
+        (name, call)
+    });
+    interrupt::check()?;
+
+    let palette = Palette::stdout(global.color);
+    for (index, (name, answer)) in answers.into_iter().enumerate() {
+        let answer = answer?;
         let code = answer.code().unwrap_or(exit::NEEDS_HUMAN);
         let Some(report) = answer.report else {
             codes.push(exit::NEEDS_HUMAN);
-            eprintln!(
-                "belay: {}: check gave no report ({})",
-                host.name,
-                answer.why()
-            );
+            errln!("belay: {name}: check gave no report ({})", answer.why());
             continue;
         };
         codes.push(code);
         if global.json {
-            ui::println_out(&host_check_json(&host.name, code, &report));
+            ui::println_out(&host_check_json(name, code, &report));
         } else {
             if index > 0 {
                 ui::println_out("");
             }
-            ui::print_out(&render_host_checks(&host.name, &report, palette));
+            ui::print_out(&render_host_checks(name, &report, palette));
         }
     }
     Ok(worst_exit(&codes))
@@ -175,6 +156,12 @@ pub fn host_check_json(host: &str, code: i32, report: &Report) -> String {
         "refusal": report.refusal,
     })
     .to_string()
+}
+
+/// The line of a host that could not be checked.
+fn not_checked_json(host: &str, error: &Error) -> String {
+    json!({"type": "check", "host": host, "exit": error.exit, "error": error.to_string()})
+        .to_string()
 }
 
 pub fn render_host_checks(host: &str, report: &Report, palette: Palette) -> String {

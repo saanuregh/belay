@@ -2,6 +2,7 @@
 from a hook, and the sudo password command."""
 
 import json
+import time
 import unittest
 
 from harness import (
@@ -143,8 +144,29 @@ class Session(unittest.TestCase):
             [{"code": 0, "stdout": f"from-many-{n}\n", "stderr": ""} for n in range(4)],
         )
 
+    def test_a_process_a_hook_leaves_behind_does_not_hold_up_the_deploy(self):
+        daemon = ["sh", "-c", "echo up; sleep 60 &"]
+        started = time.monotonic()
+        run = belay(
+            "deploy",
+            "canary",
+            fixture=deploying(),
+            settings=settings(beforeActivate={"vpn": daemon}),
+        )
+        self.assertEqual(run.code, 0, run.err)
+        self.assertIn("[vpn] up", run.err)
+        self.assertLess(time.monotonic() - started, 40)
+
 
 class Passwords(unittest.TestCase):
+    def test_a_login_without_sudo_rights_is_told_so(self):
+        fixture = deploying()
+        fixture["web-1"]["sudo_error"] = "deploy is not in the sudoers file."
+        run = belay("deploy", "web-1", fixture=fixture, settings=settings())
+        self.assertEqual(run.code, 3, run.err)
+        self.assertIn("not in the sudoers file", run.err)
+        self.assertNotIn("rejected the password", run.err)
+
     def test_one_password_command_run_for_the_whole_deploy(self):
         run = belay("deploy", "--all", fixture=deploying(), settings=settings())
         self.assertEqual(run.code, 0, run.err)

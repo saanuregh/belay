@@ -3,6 +3,7 @@ order, waves, check messages, confirms and the JSON output."""
 
 import json
 import os
+import time
 import unittest
 
 from harness import (
@@ -20,6 +21,7 @@ from harness import (
     inventory,
     is_engine,
     new,
+    rolled_back,
     settings,
     summary,
     trial,
@@ -295,6 +297,23 @@ STUCK_CHECK = {
 
 
 class CheckMessages(unittest.TestCase):
+    def test_what_a_host_says_cannot_draw_on_the_terminal(self):
+        hostile = {
+            "name": "web",
+            "unit": "web.service",
+            "state": "passed",
+            "message": "ok\x1b[2K\x1b[1A\x1b]0;title\x07 \x1b[32mdone",
+        }
+        status = answer(75, trial=trial("canary", "awaiting-confirm", checks=[hostile]))
+        run = belay(
+            "deploy",
+            "canary",
+            fixture=deploying(canary=engine("canary", statuses=[status])),
+        )
+        self.assertEqual(run.code, 0, run.err)
+        self.assertIn("check web: ok done", run.err)
+        self.assertNotIn("\x1b", run.out + run.err)
+
     def test_a_kept_trial_shows_what_its_checks_said(self):
         fake = engine(
             "web-1",
@@ -386,6 +405,21 @@ class Waves(unittest.TestCase):
         )
         self.assertEqual(run.code, 1, run.err)
         self.assertEqual(summary(run)["gw"][2], "kept")
+
+    def test_an_outside_in_check_that_never_ends_is_stopped(self):
+        hanging = inventory(web_1={"checks": {"http": {"command": ["sleep", "60"]}}})
+        fake = engine(
+            "web-1",
+            statuses=[
+                answer(75, trial=trial("web-1", "awaiting-confirm", seconds_left=33)),
+                rolled_back("web-1"),
+            ],
+        )
+        started = time.monotonic()
+        run = belay("deploy", "web-1", inventory=hanging, fixture=deploying(web_1=fake))
+        self.assertEqual(run.code, 1, run.err)
+        self.assertLess(time.monotonic() - started, 40)
+        self.assertIn("did not end in time", run.out)
 
     def test_parallel_drives_hosts_of_a_wave_together(self):
         slow = {

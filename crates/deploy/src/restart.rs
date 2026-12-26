@@ -13,9 +13,10 @@ use crate::interrupt;
 use crate::inventory::{Host, RestartWhen};
 use crate::report::word;
 use crate::session::Session;
-use crate::ssh::Connection;
+use crate::ssh::{self, Connection};
 use crate::terminal;
 use crate::ui::Palette;
+use crate::ui::errln;
 use crate::ui::progress::{self, HostJob};
 
 /// How long past `bootCheck.timeout` the deployer waits for the boot check's verdict.
@@ -163,7 +164,7 @@ pub fn restart(
     }
     job.message("restarting…");
     if !job.is_live() {
-        eprintln!("belay: {name}: restarting");
+        errln!("belay: {name}: restarting");
     }
     let answer = match engine::call(session, name, Connection::Fresh, system, &["restart"], true) {
         Ok(answer) => answer,
@@ -172,7 +173,7 @@ pub fn restart(
     match answer.code() {
         // The connection may break as the host goes down.
         Some(exit::OK) | None => {}
-        _ if answer.output.unreachable() => {}
+        _ if ssh::unreachable(&answer.output) => {}
         Some(exit::REFUSED) => {
             let why = answer
                 .report

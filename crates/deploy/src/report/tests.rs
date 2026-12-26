@@ -124,7 +124,8 @@ wave  host   change   address              build                   restart  boot
 
 #[test]
 fn plan_json_line() {
-    let line = plan_json(&rows());
+    let refused = [("web-9".to_string(), Error::refused("cannot reach web-9"))];
+    let line = plan_json(&rows(), &refused);
     assert!(!line.contains('\n'));
     let value: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(value["type"], "plan");
@@ -135,6 +136,7 @@ fn plan_json_line() {
     assert_eq!(value["hosts"][1]["protection"], "grub-reboot");
     assert_eq!(value["hosts"][1]["build"], "target");
     assert_eq!(value["hosts"][1]["restart"], "never");
+    assert_eq!(value["refused"][0]["host"], "web-9");
 }
 
 #[test]

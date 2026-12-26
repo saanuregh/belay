@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::build::Toplevel;
+use crate::error::Error;
 use crate::inventory::{BuildOn, RestartWhen};
 use crate::reach::Reached;
 use crate::ui::{self, Palette};
@@ -243,9 +244,14 @@ fn plan_footer(rows: &[PlanRow], palette: Palette) -> String {
     )
 }
 
-/// `plan --json`: one `{"type":"plan","hosts":[…]}` line.
-pub fn plan_json(rows: &[PlanRow]) -> String {
-    json!({"type": "plan", "hosts": rows}).to_string()
+/// `plan --json`: one `{"type":"plan","hosts":[…]}` line, with the hosts that a deploy would refuse now
+/// under `refused`.
+pub fn plan_json(rows: &[PlanRow], refused: &[(String, Error)]) -> String {
+    let refused: Vec<_> = refused
+        .iter()
+        .map(|(host, error)| json!({"host": host, "error": error.to_string()}))
+        .collect();
+    json!({"type": "plan", "hosts": rows, "refused": refused}).to_string()
 }
 
 #[cfg(test)]

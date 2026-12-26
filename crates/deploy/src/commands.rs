@@ -6,16 +6,15 @@ mod restart;
 use belay_protocol::{Phase, Report, exit};
 
 use crate::cli::Global;
-use crate::drive::{Trial, runs_and_boots};
+use crate::drive::{Trial, rollback_at, runs_and_boots};
 use crate::engine;
 use crate::error::{Error, Result};
 use crate::inventory::{self, Host, Selection, Selector};
-use crate::reach;
+use crate::reach::{self, Probe};
 use crate::report::{Outcome, word};
-use crate::session::Session;
-use crate::setup::{OnDemand, Setup};
+use crate::root;
+use crate::setup::OnDemand;
 use crate::ssh::{Connection, Target};
-use crate::sudo::{self, Login};
 use crate::ui::progress::{HostJob, SessionGuard};
 use crate::ui::{self, Palette};
 
@@ -37,54 +36,25 @@ fn one(global: &Global, name: &str) -> Result<Host> {
     Ok(selected(global, &selection)?.remove(0))
 }
 
-/// A host reached over a fresh connection, with its engine's report and root on it.
-struct Reached<'a> {
-    session: Session,
-    report: Report,
-    setup: &'a Setup,
-}
-
 /// Reaches `host`, at `address` when given, and requires its engine.
-fn contact(host: &Host, address: Option<&str>) -> Result<(Target, u32, Report)> {
-    let (target, probe) = reach::contact(host, address)?;
-    let Some((_, report)) = probe.engine else {
-        return Err(Error::refused(format!(
-            "{} is not on belay yet: its running system has no engine",
-            host.name
-        )));
-    };
-    Ok((target, probe.uid, report))
+fn contact(host: &Host, address: Option<&str>) -> Result<((Target, Probe), Report)> {
+    let contacted = reach::contact(host, address)?;
+    let report = engine_of(host, &contacted.1)?;
+    Ok((contacted, report))
 }
 
-/// Settles root on a contacted host. The settings are loaded only for a login that needs sudo, or
-/// when the command `runs_programs` of the operator's.
-fn with_root<'a>(
-    global: &Global,
-    on_demand: &'a OnDemand,
-    runs_programs: bool,
-    host: &Host,
-    (target, uid, report): (Target, u32, Report),
-) -> Result<Reached<'a>> {
-    let session = Session::default();
-    let login = Login {
-        name: &host.name,
-        target: &target,
-        root: uid == 0,
-    };
-    let setup = on_demand.get(runs_programs || !login.root)?;
-    let credentials = sudo::collect(
-        &[login],
-        setup.settings.sudo.password_command.as_deref(),
-        &setup.programs,
-        !global.non_interactive,
-    )?;
-    session.reached(&host.name, target);
-    session.set_credentials(credentials);
-    Ok(Reached {
-        session,
-        report,
-        setup,
-    })
+/// The engine's report of a host that answered.
+pub fn engine_of(host: &Host, probe: &Probe) -> Result<Report> {
+    probe
+        .engine
+        .as_ref()
+        .map(|(_, report)| report.clone())
+        .ok_or_else(|| {
+            Error::refused(format!(
+                "{} is not on belay yet: its running system has no engine",
+                host.name
+            ))
+        })
 }
 
 /// The engine that owns the host's newest trial, or the running system's.
@@ -100,9 +70,8 @@ fn owner(report: &Report) -> &str {
 /// decides.
 pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32> {
     let host = one(global, name)?;
-    let contacted = contact(&host, address)?;
-    let trial = contacted
-        .2
+    let (contacted, report) = contact(&host, address)?;
+    let trial = report
         .trial
         .as_ref()
         .filter(|trial| !matches!(trial.phase, Phase::Confirmed | Phase::RolledBack));
@@ -117,22 +86,24 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
         )));
     }
     let (id, new) = (trial.id.clone(), trial.new.clone());
+    let deadline = rollback_at(trial.seconds_left);
     // The outside-in checks and the confirm's fresh login use the address that answered.
     let address = contacted.0.address.clone();
     let on_demand = OnDemand::new(&global.source);
     let runs_checks = !host.deploy.checks.is_empty();
-    let reached = with_root(global, &on_demand, runs_checks, &host, contacted)?;
+    let (session, setup) =
+        root::session(global, &on_demand, runs_checks, &[(name, &contacted)], 1)?;
     let mut progress_session = SessionGuard::start(global.color, global.json);
     let job = HostJob::standalone(name, "running outside-in proofs…");
     let driver = Trial {
-        session: &reached.session,
-        programs: &reached.setup.programs,
+        session: &session,
+        programs: &setup.programs,
         host: &host,
         address: &address,
         new: &new,
         progress: &job,
     };
-    let driven = driver.try_confirm(&id);
+    let driven = driver.try_confirm(&id, deadline);
     job.hide();
     progress_session.finish();
     let driven = driven.map_err(|why| Error::refused(format!("{name}: not confirmed: {why}")))?;
@@ -188,12 +159,13 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
 pub fn rollback(global: &Global, name: &str) -> Result<i32> {
     let host = one(global, name)?;
     let on_demand = OnDemand::new(&global.source);
-    let reached = with_root(global, &on_demand, false, &host, contact(&host, None)?)?;
+    let (contacted, report) = contact(&host, None)?;
+    let (session, _) = root::session(global, &on_demand, false, &[(name, &contacted)], 1)?;
     let answer = engine::call(
-        &reached.session,
+        &session,
         name,
         Connection::Fresh,
-        owner(&reached.report),
+        owner(&report),
         &["rollback"],
         true,
     )?;

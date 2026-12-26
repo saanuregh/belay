@@ -10,9 +10,10 @@ use std::process::Command;
 
 use serde::Deserialize;
 
+use crate::child::{self, Stderr};
 use crate::error::{Error, Result};
 use crate::inventory::{self, Outputs, Source, nix_string};
-use crate::ssh::{self, Stderr};
+use crate::ssh;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -110,7 +111,7 @@ pub fn read(source: &Source) -> Result<Option<Declared>> {
     let argv = eval_command(source, &system);
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
-    let output = ssh::capture(command, "nix eval", None, Stderr::Inherit)?;
+    let output = child::capture(command, "nix eval", None, Stderr::Inherit)?;
     if !output.success() {
         return Err(Error::failed(format!(
             "evaluating belaySettings.{system} of {source} failed ({}); nix's messages are above",
