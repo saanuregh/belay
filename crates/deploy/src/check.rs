@@ -113,7 +113,14 @@ pub fn remote(global: &Global, selection: &Selection) -> Result<i32> {
         let code = answer.code().unwrap_or(exit::NEEDS_HUMAN);
         let Some(report) = answer.report else {
             codes.push(exit::NEEDS_HUMAN);
-            errln!("belay: {name}: check gave no report ({})", answer.why());
+            let error = Error::new(
+                exit::NEEDS_HUMAN,
+                format!("{name}: check gave no report ({})", answer.why()),
+            );
+            errln!("belay: {error}");
+            if global.json {
+                ui::println_out(&not_checked_json(name, &error));
+            }
             continue;
         };
         codes.push(code);

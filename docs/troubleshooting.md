@@ -9,8 +9,10 @@ and why. On the host itself, `belay-host status` says the same.
 |---|---|---|
 | it lost contact | the trial goes on without belay, and the host's timer undoes it if nobody confirms | wait for the timer, then `belay status HOST` |
 | the rollback did not finish cleanly | the old system runs, but some of its units or its boot entry failed | read the journal (below), repair the units, then deploy again |
-| the host did not come back from its restart | it still boots, hangs, or lost its network | use its console; a power cycle boots the old default unless the new kernel passed its boot check |
-| the new system runs but is not the boot default | the boot loader did not take it | `belay status -v HOST` says why; until it is fixed, a reboot starts the old system |
+| the host did not come back from its restart | it still boots, hangs, or lost its network | use its console. When belay said that a failed boot goes back, a reset boots the old system; with boot counting it takes one reset per try |
+| do not restart this host | the next boot would start a system that never booted here | deploy again first, and restart only once `belay status -v HOST` shows the next boot you expect |
+| the new system runs but is not the boot default | the boot loader did not take it | `belay status -v HOST` says why and what the next boot starts |
+| no timer undoes this | the new system was already kept, or it was only kept for the next boot | `belay status -v HOST`, then repair it or deploy again |
 
 ## Reading what happened on a host
 

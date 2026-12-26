@@ -52,7 +52,7 @@ stopped before touching any host.
 ```
 
 `host` is null for `beforeRun` and `afterRun`. `new` is set from `beforeActivate` on. `outcome` is
-the host's `--json` line for `afterHost`, and `{"hosts": […], "exit": N}` for `afterRun`.
+the fields of the host's `--json` line for `afterHost`, and `{"hosts": […], "exit": N}` for `afterRun`.
 
 **Environment.** A hook starts in the flake's folder, wherever you started belay; for a flake that is
 not on your machine that is a read-only copy. On its PATH come this belay, then `runtimeInputs`,
@@ -61,7 +61,7 @@ hooks, under any name but `.belay`. `BELAY_SESSION` is the hook's end of a socke
 to stderr, each line prefixed with its name.
 
 A hook is over when its command ends. It may leave a process in the background, such as a VPN, but what
-that prints after the end is lost. When belay is terminated or its terminal closes, the running hook gets
+that prints after the end is lost, and a `belay exec` that still runs is ended. When belay is terminated or its terminal closes, the running hook gets
 SIGTERM; a Ctrl-C reaches it as it reaches belay.
 
 **Running commands on hosts.** Inside a hook, `belay exec HOST [--sudo] -- CMD…` goes through

@@ -1,6 +1,7 @@
 //! What the command prints: the table of `belay build`, the `--json` lines, and the run's exit code. Pure: callers print the returned text.
 
 pub mod ending;
+pub mod next;
 pub mod plan;
 pub mod status;
 

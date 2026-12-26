@@ -7,14 +7,14 @@ null when `nix config show` fails), `engine` (null without belay-host, else `{"e
 `delay` as below),
 `sudo` (`"nopasswd"` or the password `sudo --stdin` accepts), `sudo_error` (what sudo says instead of
 accepting any password), `unreachable`, and `asks` (it only lets in a login that may ask). Remote builds
-print the output path STUB_TOPLEVELS names for the derivation.
+print the output path STUB_TOPLEVELS names for the derivation, after `build_delay` seconds.
 
 A fake engine answers `…/bin/belay-host <command>` from the host's `trial` object: `start`,
 `confirm`, `rollback`, `restart` and `check` are `{"exit", "report"}` answers (or a list, one per call;
 `delay` seconds to wait before answering), and
 `status` maps the last of those commands but `check` to run (`"start"`, …) to a list of answers, one per call,
 the last repeated. Before any of them ran, `status` answers like the probe (`engine`). Calls are
-counted in STUB_STATE. `echo` prints its words; `fail N` exits N.
+counted in STUB_STATE. `echo` prints its words; `fail N` exits N; `hang N` ends after N seconds.
 """
 
 import json
@@ -110,6 +110,9 @@ if command == ["true"]:
 if command[:1] == ["echo"] and not folder:
     print(" ".join(command[1:]))
     sys.exit(0)
+if command[:1] == ["hang"] and not folder:
+    time.sleep(int(command[1]))
+    sys.exit(0)
 if command[:1] == ["fail"] and not folder:
     print("failing on purpose", file=sys.stderr)
     sys.exit(int(command[1]))
@@ -162,6 +165,7 @@ if command[:1] and command[0].endswith("/bin/belay-host"):
     answer(answers[min(count, len(answers) - 1)])
 
 if command[:1] == ["nix"] and "build" in command:
+    time.sleep(host.get("build_delay", 0))
     print("\n".join(fleet.build(command)))
     sys.exit(0)
 if folder:

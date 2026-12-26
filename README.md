@@ -245,8 +245,8 @@ web-1        -         -          -        unreachable: Connection timed out
 - It shows the machine you are on first, read without SSH, when that runs belay, then every host belay
   deploys. Other machines that switch themselves are missing, because belay does not reach them.
 - `runs` and `next boot` are the start of the system's store path. `-v` adds the full paths (including
-  `booted` when it differs from `running`), the last switch and its check results, the boot protection,
-  the boot check. On a terminal the commands to run next stand below the table.
+  `booted` when it differs from `running`), the last switch and its check results, the boot protection
+  and the boot check. On a terminal the commands to run next stand below the table.
 - `-w` / `--watch` reads the machines again every 3 seconds, on a screen of its own, until Ctrl-C.
 - Several hosts are read at once, so SSH cannot ask for a passphrase or a new host key: load your key
   into an agent, or name one host.

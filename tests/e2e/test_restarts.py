@@ -30,6 +30,36 @@ class Deploy(unittest.TestCase):
             self.assertEqual(ended(run)["web-1"].word, "restart needed")
             self.assertIn("kernel", run.out)
 
+    def test_the_words_promise_only_what_the_boot_loader_can_do(self):
+        def said(boot, **fake):
+            fake = engine("web-1", restart=KERNEL, boot=boot, **fake)
+            run = belay(
+                "deploy", "web-1", "--restart", "never", fixture=deploying(web_1=fake)
+            )
+            self.assertEqual(run.code, 0, run.err)
+            return run.out
+
+        goes_back = "a failed boot goes back to the old system"
+        idle = {"protection": "oneshot", "resolved_from": "auto", "armed": False}
+        self.assertIn(goes_back, said({**idle, "armed": True, "staged": new("web-1")}))
+        self.assertIn("is the boot default already", said(idle))
+
+        # A second deploy of the same system does not switch.
+        same = answer(
+            0, result="unchanged", running=new("web-1"), restart=KERNEL, boot=idle
+        )
+        self.assertNotIn("switched;", said(idle, start=same).partition("web-1: ")[2])
+
+    def test_a_restart_the_engine_did_not_start_leaves_the_host_known(self):
+        fake = engine("web-1", restart=KERNEL, boot=PROTECTED)
+        fake["restart"] = {"exit": 4, "stderr": "not restarting: cannot arm"}
+        run = belay(
+            "deploy", "web-1", "--restart", "auto", fixture=deploying(web_1=fake)
+        )
+        self.assertEqual(run.code, 4, run.err)
+        self.assertEqual(ended(run)["web-1"][2:4], ("new", "new"), run.out)
+        self.assertNotIn("console", run.out)
+
     def test_auto_refuses_an_unprotected_restart(self):
         unprotected = {"protection": "none", "resolved_from": "auto", "armed": False}
         fixture = deploying(web_1=engine("web-1", restart=KERNEL, boot=unprotected))

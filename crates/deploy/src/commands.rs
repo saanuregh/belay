@@ -14,6 +14,7 @@ use crate::error::{Error, Result};
 use crate::inventory::{self, Host, Selection, Selector};
 use crate::reach::{self, Probe};
 use crate::report::Outcome;
+use crate::report::next::Typed;
 use crate::root;
 use crate::setup::OnDemand;
 use crate::ssh::{Connection, Target};
@@ -101,7 +102,7 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
         progress: &job,
         confirm_sent: Cell::new(false),
     };
-    let driven = driver.try_confirm(&id, deadline);
+    let driven = driver.confirm_once(&id, deadline);
     job.hide();
     let driven = driven.map_err(|why| Error::refused(format!("{name}: not confirmed: {why}")))?;
     if global.json {
@@ -124,7 +125,9 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
             _ => (palette.cross_mark(), "needs a human"),
         };
         let mut parts = vec![what.to_string()];
-        parts.extend(driven.report.as_ref().map(words::state));
+        if driven.outcome == Outcome::Done {
+            parts.extend(driven.report.as_ref().map(words::state));
+        }
         parts.extend(driven.details);
         ui::println_out(&ui::host_line(palette, &mark, name, &parts.join("; ")));
     }
@@ -155,8 +158,9 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
         return Err(Error::new(
             exit::NEEDS_HUMAN,
             format!(
-                "{name}: the rollback gave no report ({}); see `belay status {name}`",
-                answer.why()
+                "{name}: the rollback gave no report ({}); look: {}",
+                answer.why(),
+                Typed::now().status(&[name])
             ),
         ));
     };
@@ -203,9 +207,10 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
             } else {
                 let rollback = report.trial.as_ref();
                 let text = format!(
-                    "needs a human; {}; {}; look: belay status {name} -v",
+                    "needs a human; {}; {}; look: {}",
                     words::unclean(rollback.and_then(|trial| trial.rollback.as_ref())),
-                    words::state(report)
+                    words::state(report),
+                    Typed::now().status(&[name])
                 );
                 let mark = palette.cross_mark();
                 ui::println_out(&ui::host_line(palette, &mark, name, &text));

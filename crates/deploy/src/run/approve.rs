@@ -91,9 +91,13 @@ pub(super) fn systems(
         .collect();
     if other.is_empty()
         || terminal::yes(&format!(
-            "The systems of {} are not the ones shown above, because beforeBuild hooks ran since. \
-             Deploy them?",
-            other.join(", ")
+            "The systems of {} are not the ones shown above{}. Deploy them?",
+            other.join(", "),
+            if hooks_ran {
+                ", because beforeBuild hooks ran since"
+            } else {
+                ""
+            }
         ))
     {
         return evaluated;
@@ -102,7 +106,7 @@ pub(super) fn systems(
         host.untouched(
             Outcome::Refused,
             "refused",
-            "not deployed after its beforeBuild hooks".to_string(),
+            "the systems were not approved".to_string(),
         );
     }
     BTreeMap::new()

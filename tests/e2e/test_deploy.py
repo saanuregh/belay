@@ -267,6 +267,19 @@ class RunOrder(unittest.TestCase):
         self.assertEqual(ended(run)["canary"].word, "restart needed")
         self.assertIn("the next system never ran", run.out)
 
+    def test_a_boot_goal_that_broke_promises_no_timer(self):
+        # `--goal boot` runs no trial, so nothing on the host would undo it.
+        lost = {"exit": 255, "stderr": "Connection reset"}
+        for start in (lost, {"exit": 4, "stderr": "cannot install the boot loader"}):
+            fake = engine("canary", start=start)
+            run = belay(
+                "deploy", "canary", "--goal", "boot", fixture=deploying(canary=fake)
+            )
+            self.assertEqual(run.code, 4, run.err)
+            self.assertIn("no timer undoes this", run.out)
+            self.assertNotIn("own timer", run.out)
+            self.assertNotIn("its timer", run.out)
+
 
 def staged_fields(host):
     """What the engine reports once `host`'s new system is staged for the next boot."""

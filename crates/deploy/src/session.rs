@@ -5,6 +5,7 @@
 //! are settled; its password is dropped after its `afterHost` hooks.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::child::{Output, Stderr};
@@ -111,13 +112,15 @@ impl Session {
         )
     }
 
-    /// Runs `argv` on the host, as root when `root`, handing its output to `sink` as it arrives.
+    /// Runs `argv` on the host, as root when `root`, handing its output to `sink` as it arrives,
+    /// until it ends or `stop` is set.
     pub fn stream(
         &self,
         host: &str,
         argv: &[String],
         root: bool,
         sink: &(dyn Fn(Stream, &[u8]) + Sync),
+        stop: Option<&AtomicBool>,
     ) -> Result<Option<i32>> {
         let prepared = self.prepare(host, argv, root)?;
         ssh::stream(
@@ -126,6 +129,7 @@ impl Session {
             &prepared.remote,
             prepared.stdin.as_ref().map(Secret::as_bytes),
             sink,
+            stop,
         )
     }
 }

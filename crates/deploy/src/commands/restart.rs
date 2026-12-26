@@ -12,6 +12,7 @@ use crate::engine;
 use crate::error::{Error, Result};
 use crate::interrupt;
 use crate::inventory::{self, Host, Selection};
+use crate::report::next::Typed;
 use crate::restart::{self, Restarted};
 use crate::root;
 use crate::settle;
@@ -104,6 +105,7 @@ impl Ended {
             .as_ref()
             .map(|report| format!("; {}", words::state(report)))
             .unwrap_or_default();
+        let look = Typed::now().status(&[host]);
         let (mark, text) = match self.status {
             Status::NotNeeded => (palette.check_mark(), "no restart needed".to_string()),
             Status::Done => {
@@ -118,14 +120,11 @@ impl Ended {
             Status::Unavailable => (palette.warn_mark(), format!("refused; {message}")),
             Status::NeedsHuman => (
                 palette.cross_mark(),
-                format!(
-                    "needs a human; {message}{state}; no timer undoes this; look: belay status \
-                     {host} -v"
-                ),
+                format!("needs a human; {message}{state}; look: {look}"),
             ),
             Status::Interrupted => (
                 palette.warn_mark(),
-                format!("interrupted; {message}; look: belay status {host} -v"),
+                format!("interrupted; {message}; look: {look}"),
             ),
             Status::Skipped => (palette.idle_mark(), format!("skipped; {message}")),
         };

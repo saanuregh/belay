@@ -1,6 +1,7 @@
 //! `belay status`: this machine, read without SSH, and the hosts belay deploys. Needs no sudo and no
 //! settings.
 
+use std::io::IsTerminal;
 use std::time::{Duration, SystemTime};
 
 use belay_protocol::exit;
@@ -9,6 +10,7 @@ use crate::cli::Global;
 use crate::error::Result;
 use crate::inventory::{self, Host, Inventory, Selection, Selector, Source};
 use crate::reach::Contact;
+use crate::report::next::Typed;
 use crate::report::status::{self, Found, Status};
 use crate::ssh::Connection;
 use crate::ui::screen::Screen;
@@ -66,13 +68,14 @@ pub fn show(
     });
     interrupt::check()?;
     let details = global.verbose > 0;
+    let typed = Typed::now();
     if !watch {
         if global.json {
             for machine in &machines {
                 ui::println_out(&status::json(machine));
             }
         } else {
-            ui::print_out(&status::render(&machines, details, palette));
+            ui::print_out(&status::render(&machines, details, &typed, palette));
         }
         let unread = |machine: &Status| {
             matches!(machine.found, Found::Unreachable(_) | Found::Unreadable(_))
@@ -83,9 +86,9 @@ pub fn show(
             exit::OK
         });
     }
-    let mut screen = palette.styled.then(Screen::enter);
+    let mut screen = (palette.styled && std::io::stdout().is_terminal()).then(Screen::enter);
     loop {
-        let table = status::render(&machines, details, palette);
+        let table = status::render(&machines, details, &typed, palette);
         match &mut screen {
             Some(screen) => {
                 let updated = ui::clock(SystemTime::now());
@@ -94,7 +97,7 @@ pub fn show(
                     WATCH_INTERVAL.as_secs()
                 );
                 let height = Screen::height().saturating_sub(2);
-                let shown = status::render_within(&machines, details, palette, height);
+                let shown = status::render_within(&machines, details, &typed, palette, height);
                 screen.draw(&format!("{head}\n\n{shown}"), table);
             }
             None => ui::print_out(&table),

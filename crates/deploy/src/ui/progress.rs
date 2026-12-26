@@ -23,6 +23,7 @@ use crate::ui::{self, ColorMode, Palette, format_seconds};
 
 /// Whether this run may draw live rows at all.
 static ALLOWED: AtomicBool = AtomicBool::new(false);
+static COLOURED: AtomicBool = AtomicBool::new(false);
 static SILENT: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static PAUSE_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -41,6 +42,7 @@ pub fn allow(color: ColorMode, json: bool) {
         && !dumb
         && !set("CLX_NO_PROGRESS");
     ALLOWED.store(allowed, Ordering::Release);
+    COLOURED.store(Palette::stderr(color).styled, Ordering::Release);
 }
 
 pub fn allowed() -> bool {
@@ -62,6 +64,13 @@ pub fn nix_stderr() -> Stderr<'static> {
     }
 }
 
+/// For the marks of the rows, which are drawn without colour too (`NO_COLOR`).
+fn marks() -> Palette {
+    Palette {
+        styled: COLOURED.load(Ordering::Acquire),
+    }
+}
+
 fn is_active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
@@ -73,6 +82,11 @@ fn open() -> bool {
     }
     progress::clear_jobs();
     progress::set_output(ProgressOutput::UI);
+    // The rows before these may have closed while a line paused them.
+    let _lock = lock(&PAUSE_LOCK);
+    if PAUSE_COUNT.load(Ordering::Acquire) == 0 {
+        progress::resume();
+    }
     true
 }
 
@@ -101,6 +115,9 @@ impl PauseGuard {
         }
         let _lock = lock(&PAUSE_LOCK);
         if PAUSE_COUNT.fetch_add(1, Ordering::AcqRel) == 0 {
+            progress::pause();
+            // A frame that was being drawn may land after that. Wait for it, and erase it too.
+            progress::flush();
             progress::pause();
         }
         PauseGuard { held: true }
@@ -307,7 +324,7 @@ impl RunBlock {
     pub fn finish(self, keep: bool) {
         let Some(head) = &self.head else { return };
         let worst = lock(&head.ended).iter().max().copied();
-        let mark = worst.unwrap_or(Ending::Switched).mark(Palette::styled());
+        let mark = worst.unwrap_or(Ending::Switched).mark(marks());
         head.refresh();
         head.job.set_status(ProgressStatus::DoneCustom(mark));
         close(keep);
@@ -360,7 +377,7 @@ impl HostJob {
                 format!(" · {}", cause.replace('\n', " "))
             });
             job.prop("message", &format!("{}{cause}", ending.word()));
-            job.set_status(ProgressStatus::DoneCustom(ending.mark(Palette::styled())));
+            job.set_status(ProgressStatus::DoneCustom(ending.mark(marks())));
         }
         if let Some(head) = &self.head {
             let mut ended = lock(&head.ended);

@@ -14,6 +14,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{BorrowedFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, PoisonError};
 
 use belay_protocol::exit;
@@ -91,7 +92,7 @@ fn direct(global: &Global, selection: &Selection, sudo: bool, argv: &[String]) -
         if hosts.len() > 1 {
             say(palette.step_heading(&host.name));
         }
-        let code = session.stream(&host.name, argv, sudo, &sink)?;
+        let code = session.stream(&host.name, argv, sudo, &sink, None)?;
         let code = code.unwrap_or(UNREACHABLE);
         if hosts.len() > 1 && code != exit::OK {
             let host = palette.bold(&host.name);
@@ -228,8 +229,8 @@ fn ask(socket: &UnixStream, request: &Request) -> std::io::Result<i32> {
 }
 
 /// Serves `belay exec` requests on one hook's end of the session until every copy of the other
-/// end is closed or `socket` is shut down.
-pub fn serve(session: &Session, socket: UnixStream) {
+/// end is closed or `socket` is shut down. A command that still runs once the hook is `over` is ended.
+pub fn serve(session: &Session, socket: UnixStream, over: &AtomicBool) {
     let writer = match socket.try_clone() {
         Ok(writer) => Mutex::new(writer),
         Err(error) => {
@@ -268,7 +269,13 @@ pub fn serve(session: &Session, socket: UnixStream) {
             };
             send(json!({ key: bytes.len() }), bytes);
         };
-        match session.stream(&request.host, &request.argv, request.sudo, &sink) {
+        match session.stream(
+            &request.host,
+            &request.argv,
+            request.sudo,
+            &sink,
+            Some(over),
+        ) {
             Ok(code) => send(json!({"exit": code.unwrap_or(UNREACHABLE)}), b""),
             Err(error) => send(json!({"error": error.to_string(), "exit": error.exit}), b""),
         }

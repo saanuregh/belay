@@ -49,17 +49,16 @@ pub(super) fn restart_host(
         Plan::Ask => Some(Err("not restarted now".to_string())),
         Plan::Restart => Some(Ok(())),
     };
-    let staged = settled.trial == "staged";
     let owed = |settled: &mut Driven, why: &str| {
         let reasons = report
             .restart
             .as_ref()
             .map(restart::why)
             .unwrap_or_default();
-        let runs = if staged {
-            "kept for the next boot, not running yet"
-        } else {
-            "switched"
+        let runs = match settled.trial {
+            "staged" => "kept for the next boot, not running yet",
+            "unchanged" => "it ran this system before",
+            _ => "switched",
         };
         settled.outcome = Outcome::RestartOwed;
         settled.details.insert(
@@ -95,12 +94,7 @@ pub(super) fn restart_host(
                         None => Look::Silent { timer: false },
                     });
                     settled.details.insert(0, why);
-                    settled.details.push(match &after {
-                        Some(report) => {
-                            format!("{}; no timer undoes this", words::state(report))
-                        }
-                        None => "it was switched and kept before, so no timer undoes this".into(),
-                    });
+                    settled.details.extend(after.as_ref().map(words::state));
                     settled.report = after;
                     RestartStep::Failed
                 }

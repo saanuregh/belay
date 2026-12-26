@@ -98,7 +98,8 @@ fn nix_flake(words: &[&str], reference: &str) -> Result<String> {
         .args(words)
         .arg(reference);
     let label = format!("nix flake {}", words[0]);
-    let step = Step::start("reading the flake");
+    // Git may ask for a passphrase over SSH.
+    let step = (!reference.contains("ssh")).then(|| Step::start("reading the flake"));
     let output = child::capture(command, &label, None, progress::nix_stderr())?;
     drop(step);
     if !output.success() {

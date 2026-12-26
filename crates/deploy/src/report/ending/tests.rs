@@ -47,7 +47,13 @@ fn mixed() -> Vec<HostOutcome> {
 fn plain(outcomes: &[HostOutcome], typed: &[&str], width: usize) -> String {
     let typed: Vec<String> = typed.iter().map(|word| word.to_string()).collect();
     let took = Duration::from_secs(134);
-    let text = render(outcomes, took, &typed, width, Palette::styled());
+    let text = render(
+        outcomes,
+        took,
+        &Typed::from(&typed),
+        width,
+        Palette::styled(),
+    );
     console::strip_ansi_codes(&text).into_owned()
 }
 
@@ -104,7 +110,7 @@ fn a_log_has_a_line_per_host_and_one_for_the_run() {
         "web-1: switched; restarted; build here; runs new, boots new"
     );
     assert_eq!(
-        log_summary(&hosts[..1], Duration::from_secs(9), &[]),
+        log_summary(&hosts[..1], Duration::from_secs(9), &Typed::default()),
         "summary: 1 host: 1 switched; 9.0s"
     );
 }
@@ -116,25 +122,12 @@ fn a_host_that_needs_a_human_is_never_deployed_again_by_the_next_command() {
         host("gw", Outcome::Skipped, &[], None),
     ];
     assert_eq!(
-        next_steps(&hosts, &[]),
+        next_steps(&hosts, &Typed::default()),
         [("now", "belay status db -v".to_string())]
     );
     let cut = [host("gw", Outcome::Interrupted, &[], None)];
     assert_eq!(
-        next_steps(&cut, &[]),
+        next_steps(&cut, &Typed::default()),
         [("to go on", "belay deploy gw".to_string())]
     );
-}
-
-#[test]
-fn the_next_command_repeats_the_options_but_not_the_hosts() {
-    let typed = |line: &str| {
-        let words: Vec<String> = line.split(' ').map(String::from).collect();
-        repeated_options(&words).join(" ")
-    };
-    assert_eq!(
-        typed("deploy @web --flake .#x --ask --parallel=2 --keep-going -v"),
-        "--flake .#x --parallel=2 --keep-going"
-    );
-    assert_eq!(typed("deploy --all --json --goal boot"), "--goal boot");
 }

@@ -5,18 +5,19 @@
 //! `sudo --stdin`'s input, never in argv, the environment or a file, and its buffer is zeroed
 //! when dropped. [`protect_process`] keeps it out of core dumps and away from debuggers.
 
+mod secret;
+
 use std::collections::BTreeMap;
-use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nix::sys::resource::{Resource, setrlimit};
 use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
-use zeroize::Zeroize;
 
-use crate::child::{self, Limits, Output, Stderr};
+use crate::child::{self, Limits, Output, Stderr, UntilEnded};
 use crate::error::{Error, Result};
 use crate::interrupt;
 use crate::parallel;
@@ -24,94 +25,14 @@ use crate::programs::Programs;
 use crate::ssh::{self, Connection, Target};
 use crate::ui::errln;
 
+pub use secret::Secret;
+
 /// Password prompts per host before the run is refused.
 const ATTEMPTS: usize = 3;
 /// The longest password the prompt reads.
 const MAX_PASSWORD: usize = 1024;
 /// The most the password command may print.
 const MAX_PASSWORD_OUTPUT: usize = 64 * 1024;
-
-/// Bytes that are zeroed when dropped and never printed. The buffer never grows, so no copy is
-/// left behind in freed memory.
-pub struct Secret {
-    bytes: Vec<u8>,
-}
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret(..)")
-    }
-}
-
-impl Secret {
-    pub fn with_capacity(capacity: usize) -> Self {
-        Secret {
-            bytes: Vec::with_capacity(capacity),
-        }
-    }
-
-    pub fn copy_of(bytes: &[u8]) -> Self {
-        let mut secret = Secret::with_capacity(bytes.len());
-        secret.bytes.extend_from_slice(bytes);
-        secret
-    }
-
-    /// Appends a byte; fails instead of growing the buffer.
-    pub fn push(&mut self, byte: u8) -> Result<()> {
-        if self.bytes.len() == self.bytes.capacity() {
-            return Err(Error::refused("the password is too long"));
-        }
-        self.bytes.push(byte);
-        Ok(())
-    }
-
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    /// Reads `reader` to its end into a buffer of `limit` bytes.
-    fn read_from(reader: &mut impl Read, limit: usize) -> std::io::Result<Secret> {
-        let mut secret = Secret {
-            bytes: vec![0; limit],
-        };
-        let mut filled = 0;
-        loop {
-            if filled == limit {
-                return Err(std::io::Error::other(format!(
-                    "more than {limit} bytes of output"
-                )));
-            }
-            match reader.read(&mut secret.bytes[filled..]) {
-                Ok(0) => break,
-                Ok(count) => filled += count,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
-        secret.bytes.truncate(filled);
-        Ok(secret)
-    }
-
-    /// Zeroes the whole buffer, spare capacity included, and empties it.
-    pub fn wipe(&mut self) {
-        // Fill spare capacity without reallocating, then volatile-zero the entire allocation.
-        self.bytes.resize(self.bytes.capacity(), 0);
-        self.bytes.zeroize();
-    }
-
-    #[cfg(test)]
-    pub fn buffer_is_zero(&self) -> bool {
-        let start = self.bytes.as_ptr();
-        // SAFETY: `wipe` initialised every byte of the allocation.
-        (0..self.bytes.capacity()).all(|offset| unsafe { start.add(offset).read_volatile() } == 0)
-    }
-}
-
-impl Drop for Secret {
-    fn drop(&mut self) {
-        self.wipe();
-    }
-}
 
 /// Turns off core dumps and makes the process non-dumpable, so no password ends up in a core
 /// file or in a same-user debugger.
@@ -391,14 +312,19 @@ pub fn run_password_command(mut command: Command, label: &str, hosts: &[String])
     let input = password_command_stdin(hosts);
     let mut pipe = child.stdin.take();
     let mut out = child.stdout.take();
+    let ended = AtomicBool::new(false);
     let output = std::thread::scope(|scope| {
         let writer = scope.spawn(move || match pipe.as_mut() {
             Some(pipe) => pipe.write_all(&input),
             None => Ok(()),
         });
-        let waited = scope.spawn(move || child::wait(&mut child, Limits::default()));
+        let waited = scope.spawn(|| {
+            let waited = child::wait(&mut child, Limits::default());
+            ended.store(true, Ordering::Release);
+            waited
+        });
         let output = match out.as_mut() {
-            Some(out) => Secret::read_from(out, MAX_PASSWORD_OUTPUT),
+            Some(out) => Secret::read_from(&mut UntilEnded::new(out, &ended), MAX_PASSWORD_OUTPUT),
             None => Ok(Secret::with_capacity(0)),
         };
         (output, writer.join(), child::joined(waited))

@@ -157,7 +157,7 @@ fn contact_at(host: &Host, address: &str, connection: Connection) -> Result<Cont
             output.status()
         )));
     }
-    let probe = parse_probe(&output.stdout).map_err(|error| {
+    let probe = parse_probe(&ui::plain_text(&output.stdout)).map_err(|error| {
         Error::refused(format!("cannot read what {name} answered")).with_source(error)
     })?;
     Ok(Contact::Answered(target, Box::new(probe)))
