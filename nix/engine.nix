@@ -232,9 +232,27 @@ in
 
     package = mkOption {
       type = types.package;
-      default = pkgs.callPackage ./package.nix { };
-      defaultText = lib.literalExpression "pkgs.callPackage <belay>/nix/package.nix { }";
-      description = "The belay package that provides `belay-host`.";
+      default = pkgs.callPackage ./package-host.nix { };
+      defaultText = lib.literalExpression "pkgs.callPackage <belay>/nix/package-host.nix { }";
+      description = "The package that provides the engine, `belay-host`.";
+    };
+
+    command = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Whether to install the `belay` command, for `belay switch`, `belay status` and the rest on
+          this machine. A host that is only deployed to can do without: then a belay update that
+          changes only the command gives it no new system.
+        '';
+      };
+      package = mkOption {
+        type = types.package;
+        default = pkgs.callPackage ./package.nix { belay-host = cfg.package; };
+        defaultText = lib.literalExpression "pkgs.callPackage <belay>/nix/package.nix { belay-host = config.belay.package; }";
+        description = "The package that provides the `belay` command.";
+      };
     };
 
     activationTimeout = mkOption {
@@ -484,7 +502,8 @@ in
       panic= kernel parameter: a new kernel that hangs keeps the host down until someone resets it.
     '';
 
-    environment.systemPackages = [ cfg.package ];
+    # The command's package has the engine beside it.
+    environment.systemPackages = [ (if cfg.command.enable then cfg.command.package else cfg.package) ];
 
     # Trials keep their state in /run/belay, so a reboot forgets them; staged systems live in
     # /var/lib/belay.
