@@ -15,17 +15,22 @@ id=@ID@
 dir=@DIR@
 old=@OLD@
 switch=@SWITCH@
-old_staged=@OLD_STAGED@
+leave_loader=@LEAVE_LOADER@
+# `unknown` once the old system's `boot` did not run to its end: what the loader starts then is unproved.
+loader=known
 lock=unknown
 boot=ok
 #@section claim
 
 # The decision link: whoever creates it first decides the trial.
 claim() {
-  if ln -s rolling-back "$dir/decision" 2>/dev/null; then
+  error=$(ln -s rolling-back "$dir/decision" 2>&1) && exit 0
+  if ! decision=$(readlink "$dir/decision"); then
+    # /run is full or read-only. Nobody else decided: a confirm needs the link too, and one that comes
+    # later sees that this unit ran.
+    echo "cannot record the decision on trial $id ($error); rolling back anyway" >&2
     exit 0
   fi
-  decision=$(readlink "$dir/decision")
   if [ "$decision" = confirmed ]; then
     echo "trial $id was confirmed; nothing to roll back"
     exit 1
@@ -61,23 +66,54 @@ held_system() {
 #@section restore-profile
 #@ Only when the system profile held the new system when the trial started.
 
-# Points the system profile back at the newest generation that holds the old system.
+# Sets `number` to the number of a generation's link.
+generation_number() {
+  number=${1##*/system-}
+  number=${number%-link}
+  case $number in '' | *[!0-9]*) return 1 ;; esac
+}
+
+# Points the system profile back at the newest generation that holds the old system, or at a new one
+# when it needs one.
 restore_profile() {
+  # The old system, or the parent whose specialisation it is: a generation holds the parent.
+  old_target=@OLD_TARGET@
+  # How many of the newest generations the old system's boot menu lists; 0 for all.
+  menu_limit=@MENU_LIMIT@
+  # Whether the old system is the boot default or staged, and was not only tested.
+  old_kept=@OLD_KEPT@
   best=
   best_number=0
+  newest_number=0
   for link in /nix/var/nix/profiles/system-*-link; do
-    number=${link##*/system-}
-    number=${number%-link}
-    case $number in '' | *[!0-9]*) continue ;; esac
-    [ "$(held_system "$link")" = "$old" ] || continue
+    generation_number "$link" || continue
+    [ "$number" -gt "$newest_number" ] && newest_number=$number
+    [ "$(held_system "$link")" = "$old_target" ] || continue
     if [ "$number" -gt "$best_number" ]; then
       best=$link
       best_number=$number
     fi
   done
-  if [ -z "$best" ]; then
-    echo "no generation of the system profile holds $old; the profile stays" >&2
+  if [ -z "$best" ] && [ "$old_kept" = no ]; then
+    echo "no generation of the system profile holds $old_target; the profile stays" >&2
     return 1
+  fi
+  newer=0
+  for link in /nix/var/nix/profiles/system-*-link; do
+    generation_number "$link" && [ "$number" -gt "$best_number" ] && newer=$((newer + 1))
+  done
+  if [ -z "$best" ] || { [ "$menu_limit" -gt 0 ] && [ "$newer" -ge "$menu_limit" ]; }; then
+    # The menu would not list the old system, whose generation may have been garbage collected, and
+    # would start the newest generation, the rejected one. So the old system becomes the newest, by a
+    # link such as nix-env makes.
+    holder=$old_target
+    [ -z "$best" ] || holder=$(readlink "$best")
+    link=/nix/var/nix/profiles/system-$((newest_number + 1))-link
+    if ! [ -e "$holder" ] || ! ln -sT "$holder" "$link"; then
+      echo "cannot make $old_target the newest generation, which the boot menu needs; the profile stays" >&2
+      return 1
+    fi
+    best=$link
   fi
   ln -sfn "${best##*/}" "/nix/var/nix/profiles/.system-belay-$id" &&
     mv -T "/nix/var/nix/profiles/.system-belay-$id" /nix/var/nix/profiles/system
@@ -88,7 +124,12 @@ restore_profile() {
 
 # A string field of the staged record, which belay-host writes on one line.
 staged_field() {
-  printf '%s\n' "$2" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"
+  case $2 in
+    *"\"$1\":\""*\"*)
+      value=${2##*"\"$1\":\""}
+      printf '%s\n' "${value%%\"*}"
+      ;;
+  esac
 }
 
 # Clears the loader's one-time boot entry and checks that none is left.
@@ -105,7 +146,9 @@ clear_oneshot() {
       env=/boot/grub/grubenv
       [ -e "$env" ] || return 0
       grub-editenv "$env" unset next_entry || return 1
-      ! grub-editenv "$env" list | grep -q '^next_entry=.'
+      grub-editenv "$env" list | while IFS= read -r line; do
+        case $line in next_entry=?*) exit 1 ;; esac
+      done
       ;;
     extlinux) return 0 ;;
     *) return 1 ;;
@@ -113,8 +156,15 @@ clear_oneshot() {
 }
 #@section record-start
 
+# Puts the record in place only when all of it was written: a part reads as a rollback that failed.
+write_record() {
+  printf '%s\n' "$1" >"$dir/rollback.tmp" && mv "$dir/rollback.tmp" "$dir/rollback"
+}
+
 record() {
   [ -e "$dir/rollback" ] && return 0
+  # What `claim` could not record then may fit now.
+  [ -L "$dir/decision" ] || ln -s rolling-back "$dir/decision"
   hooks=ok
 #@section record-hook
 #@ Once per afterRollback hook.
@@ -135,6 +185,8 @@ record() {
         staged=$(cat /var/lib/belay/staged.json)
         if [ "$(staged_field default "$staged")" != "$old" ]; then
           echo "the rollback failed, and a staged system would boot instead of $old; not rebooting" >&2
+        elif [ "$loader" = unknown ]; then
+          echo "the rollback failed, and so did the old system's boot; not rebooting" >&2
         elif [ "$(staged_field protection "$staged")" != kexec ] && ! clear_oneshot "$(staged_field loader "$staged")"; then
           echo "the rollback failed, and the one-time boot entry could not be cleared; not rebooting" >&2
         else
@@ -143,13 +195,15 @@ record() {
         fi
       elif [ "$(held_system /nix/var/nix/profiles/system)" != "$old" ]; then
         echo "the rollback failed, and the system profile does not hold $old; not rebooting" >&2
+      elif [ "$loader" = unknown ] || [ "$leave_loader" = yes ]; then
+        echo "the rollback failed, and the boot loader may start another system than $old; not rebooting" >&2
       else
         reboot=yes
       fi
       ;;
   esac
 #@section write-record
-  {
+  text=$(
     echo "exit=$1"
     echo "lock=$lock"
     echo "hooks=$hooks"
@@ -157,10 +211,19 @@ record() {
     systemctl list-units --state=failed --plain --no-legend --full | cut -d ' ' -f 1 |
       while IFS= read -r unit; do [ -n "$unit" ] && echo "failed=$unit"; done
     echo "reboot=$reboot"
-  } >"$dir/rollback.tmp"
-  mv "$dir/rollback.tmp" "$dir/rollback"
+  )
+  if ! write_record "$text"; then
+    # /run is full. The journal has the log, and the record matters more than the checks' output.
+    rm -f "$dir/rollback.log" "$dir/check-output.json" "$dir/check-output.json.tmp"
+    if ! write_record "$text"; then
+      echo "cannot record how the rollback of trial $id ended:" >&2
+      echo "$text" >&2
+      # So that `stop-post` does not take this rollback for a killed one, and run the hooks again.
+      rm -f "$dir/rollback.tmp" "$dir/rollback-started"
+    fi
+  fi
   if [ "$reboot" = yes ]; then
-    : >"$dir/rebooted"
+    touch "$dir/rebooted"
     echo "the rollback failed; rebooting once into $old" >&2
     systemctl reboot
   fi
@@ -168,10 +231,13 @@ record() {
 #@section run-start
 
 run() {
-  : >"$dir/rollback-started"
+  # Not `: >file`, which ends the script when the file cannot be written.
+  touch "$dir/rollback-started"
   echo "rolling back trial $id to $old"
   systemctl stop @TRIAL_SERVICE@ || echo "could not stop the trial's worker" >&2
-  systemctl stop @ACTIVATION_TIMER@ @CONFIRM_TIMER@ 2>/dev/null
+  # One call for each: a timer that is not loaded keeps systemd from stopping the other.
+  systemctl stop @ACTIVATION_TIMER@ 2>/dev/null
+  systemctl stop @CONFIRM_TIMER@ 2>/dev/null
   # The oneshot check the worker was running outlives it. Killed and not waited for: a check that
   # ignores SIGTERM must not hold up the rollback, nor fail while the old system is activated.
   check=
@@ -183,12 +249,27 @@ run() {
 #@section activate
   status=1
   retry=@RETRY@
+  log=$dir/rollback.log
   deadline=$(($(uptime_seconds) + retry))
   while :; do
-    "$switch" test >"$dir/rollback.log" 2>&1
-    status=$?
-    cat "$dir/rollback.log"
-    if ! locked_out "$dir/rollback.log"; then
+    held=no
+    if [ -n "$log" ]; then
+      "$switch" test >"$log" 2>&1
+      status=$?
+      cat "$log"
+      # A switch dies when it cannot write what it prints: run it again without the file.
+      if [ "$status" -ne 0 ] && ! echo >>"$log"; then
+        log=
+        continue
+      fi
+      locked_out "$log" && held=yes
+    else
+      output=$("$switch" test 2>&1)
+      status=$?
+      echo "$output"
+      case $output in *"Could not acquire lock"*) held=yes ;; esac
+    fi
+    if [ "$held" = no ]; then
       lock=acquired
       break
     fi
@@ -201,17 +282,22 @@ run() {
   done
 #@section restore-and-boot
 #@ Only when the profile is restored. @INSTALL@ is the caller's NIXOS_INSTALL_BOOTLOADER, if any.
-#@ An old system that is staged for the next boot and never booted keeps the loader as its stage
-#@ left it: its `boot` would make its untried kernel the default.
+#@ An old system whose kernel never booted here leaves the loader alone, which starts another system:
+#@ its `boot` would make its untried kernel the default.
   if [ "$lock" = acquired ]; then
     if restore_profile; then
-      if [ "$old_staged" = yes ]; then
-        echo "$old is staged for the next boot; the boot loader stays as its stage left it"
+      if [ "$leave_loader" = yes ]; then
+        echo "$old is not known to boot here; the boot loader keeps its default"
       else
-        @INSTALL@"$switch" boot || {
+        # Stays when `boot` fails, for the `stop-post` of a rollback that is killed.
+        touch "$dir/boot-started"
+        if @INSTALL@"$switch" boot; then
+          rm -f "$dir/boot-started"
+        else
           boot=failed
+          loader=unknown
           echo "the old system's boot failed; the boot default may still be the new system" >&2
-        }
+        fi
       fi
     else
       boot=failed
@@ -228,6 +314,10 @@ run() {
 stop_post() {
   [ -e "$dir/rollback-started" ] || exit 0
   [ -e "$dir/rollback" ] && exit 0
+  if [ -e "$dir/boot-started" ]; then
+    boot=failed
+    loader=unknown
+  fi
   record "${EXIT_STATUS:-killed}"
 }
 

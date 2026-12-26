@@ -8,27 +8,33 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # A newer push replaces a pull request's run; every commit on main has a group, and so a run, of its own.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
-    name: flake check (${{ matrix.nixpkgs }})
+    name: ${{ matrix.shard }} (${{ matrix.nixpkgs }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - nixpkgs: unstable
-            override: ""
-          - nixpkgs: "26.11"
-            override: --override-input nixpkgs github:NixOS/nixpkgs/nixos-26.11
+        nixpkgs: [unstable, "26.11"]
+        # `quick` is every check without a VM; the VM tests are dealt out to the others.
+        shard: [quick, vm-1, vm-2, vm-3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Enable KVM for the VM tests
+        if: matrix.shard != 'quick'
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Allow user namespaces for the hook test kit
         # The kit runs commands in bubblewrap, which Ubuntu's AppArmor setting otherwise blocks.
+        if: matrix.shard == 'quick'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
@@ -46,16 +52,36 @@ jobs:
         # Here each check is evaluated in its own process (at most 2.6 GB), and the builds start
         # once all of them have exited. The overlay and the modules are evaluated through the
         # checks that use them.
+        env:
+          SHARD: ${{ matrix.shard }}
+          NIXPKGS: ${{ matrix.nixpkgs }}
         run: |
           # Prints free disk and memory every 30 s, so a runner that is cancelled shows why.
           while sleep 30; do
             echo "resources: disk $(df -h --output=avail / | tail -n 1) free, memory $(free -m | awk '/^Mem:/ {print $7}') MB available"
           done &
-          override=(${{ matrix.override }})
-          checks=$(nix eval --raw "${override[@]}" .#checks.x86_64-linux \
-            --apply 'checks: toString (map (name: "checks.x86_64-linux." + name) (builtins.attrNames checks))')
+          override=()
+          if [ "$NIXPKGS" != unstable ]; then
+            override=(--override-input nixpkgs "github:NixOS/nixpkgs/nixos-$NIXPKGS")
+          fi
+          names=$(nix eval --raw "${override[@]}" .#checks.x86_64-linux \
+            --apply 'checks: toString (builtins.attrNames checks)')
+          attrs=()
+          vm=0
+          for name in $names; do
+            if [[ $name == vm-* ]]; then
+              shard=vm-$((vm % 3 + 1))
+              vm=$((vm + 1))
+            else
+              shard=quick
+            fi
+            if [ "$shard" = "$SHARD" ]; then attrs+=("checks.x86_64-linux.$name"); fi
+          done
+          if [ "$SHARD" = quick ]; then
+            attrs+=(devShells.x86_64-linux.default formatter.x86_64-linux packages.x86_64-linux.options-reference)
+          fi
           drvs=()
-          for attr in $checks devShells.x86_64-linux.default formatter.x86_64-linux; do
+          for attr in "${attrs[@]}"; do
             echo "evaluating $attr"
             drv=$(nix eval --raw "${override[@]}" ".#$attr.drvPath")
             drvs+=("$drv^*")
@@ -63,9 +89,20 @@ jobs:
           nix build -L --no-link "${drvs[@]}"
 
   aarch64:
-    name: aarch64 evaluation
-    runs-on: ubuntu-24.04
+    name: aarch64 packages
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - run: nix eval --raw .#packages.aarch64-linux.default.drvPath
+      - run: nix build -L --no-link .#belay .#belay-host
+
+  advisories:
+    name: dependency advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      # Exceptions and their reasons are in .cargo/audit.toml.
+      - run: nix shell --inputs-from . nixpkgs#cargo-audit --command cargo-audit audit

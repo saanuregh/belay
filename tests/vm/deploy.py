@@ -129,7 +129,7 @@ with subtest("a kernel change is staged, and belay restart boots it"):
     assert report["boot_default"] == old, report
     status, output = deployer.execute(f"{STAGED} restart gamma 2>&1")
     print(output)
-    assert status == 0 and "gamma: restart done" in output, (status, output)
+    assert status == 0 and "gamma: restarted" in output, (status, output)
     gamma.connected = False
     assert gamma.succeed("readlink -f /run/booted-system").strip() == new
     report = json.loads(

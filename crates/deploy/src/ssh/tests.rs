@@ -145,24 +145,28 @@ fn output_tells_an_unreachable_host_from_a_failed_command() {
         stderr: String::new(),
     };
     assert!(output(Some(0)).success());
-    assert!(!output(Some(1)).unreachable());
-    assert!(output(Some(UNREACHABLE)).unreachable());
+    assert!(!unreachable(&output(Some(1))));
+    assert!(unreachable(&output(Some(UNREACHABLE))));
     assert!(!output(None).success());
 }
 
 #[test]
-fn capture_feeds_stdin_and_collects_output() {
-    let mut command = Command::new("sh");
-    command.args(["-c", "read line; echo \"got $line\"; echo oops >&2; exit 3"]);
-    let output = capture(command, "sh", Some(b"word\n"), Stderr::Capture).unwrap();
-    assert_eq!(output.code, Some(3));
-    assert_eq!(output.stdout, "got word\n");
-    assert_eq!(output.stderr, "oops\n");
-}
-
-#[test]
-fn capture_ignores_a_program_that_does_not_read_its_stdin() {
-    let big = vec![b'x'; 1 << 20];
-    let output = capture(Command::new("true"), "true", Some(&big), Stderr::Capture).unwrap();
-    assert!(output.success());
+fn the_reason_is_what_ssh_said_last_without_the_address() {
+    let refused = "Warning: x\r\nssh: connect to host gw port 22: Connection refused\r\n";
+    assert_eq!(reason(refused), "Connection refused");
+    assert_eq!(
+        reason("root@gw: Permission denied (publickey).\n"),
+        "root@gw: Permission denied (publickey)."
+    );
+    assert_eq!(reason(""), "ssh gave no reason");
+    let held = "To authenticate, visit: https://x Connection to 192.0.2.7 port 22 timed out\n";
+    assert_eq!(reason(held), "the login was not finished in time");
+    for none in [refused, held, "Timeout, server gw not responding.\n"] {
+        assert!(no_connection(none), "{none}");
+    }
+    // A login that may ask can still get in, whatever the server's own message says.
+    let banner = "Idle sessions are timed out after 10 minutes.\n";
+    assert!(!no_connection(&format!(
+        "{banner}gw: Permission denied (publickey).\n"
+    )));
 }

@@ -1,11 +1,15 @@
 //! Restarts a new system owes. The host's `restart.when` decides, overridden by `--restart`;
-//! `auto` refuses a restart nothing protects unless the host chose `boot.protection = "none"`.
+//! `auto` refuses a restart nothing protects unless the host chose `boot.protection = "none"`. One that
+//! boots with the kernel and initrd of a boot before needs no protection.
 //! A restart waits for the host to answer with a new boot ID, then for its boot check, and fails
 //! when the host came back on another system than the new one.
 
 use std::time::{Duration, Instant};
 
-use belay_protocol::{BootCheckState, BootReport, Protection, Reason, Report, RestartReport, exit};
+use belay_protocol::{
+    BootCheckReport, BootCheckState, BootReport, CheckReport, CheckStatus, Protection, Reason,
+    Report, RestartReport, exit,
+};
 
 use crate::drive::POLL;
 use crate::engine;
@@ -13,9 +17,9 @@ use crate::interrupt;
 use crate::inventory::{Host, RestartWhen};
 use crate::report::word;
 use crate::session::Session;
-use crate::ssh::Connection;
+use crate::ssh::{self, Connection};
 use crate::terminal;
-use crate::ui::Palette;
+use crate::ui::errln;
 use crate::ui::progress::{self, HostJob};
 
 /// How long past `bootCheck.timeout` the deployer waits for the boot check's verdict.
@@ -40,6 +44,7 @@ pub enum Restarted {
     Done(Report),
     /// The engine refused to restart; nothing changed.
     Refused(String),
+    /// With the last report, or without one when the host did not come back.
     NeedsHuman(Option<Report>, String),
     Interrupted(String),
 }
@@ -68,6 +73,10 @@ pub fn unprotected(boot: Option<&BootReport>) -> Option<String> {
         );
     };
     match boot.protection {
+        Protection::Counting if boot.staged.is_some() && !boot.armed => Some(
+            "the restart is not protected: the boot loader does not count the new entry's tries"
+                .to_string(),
+        ),
         Protection::Oneshot | Protection::GrubReboot if boot.staged.is_some() && !boot.armed => {
             Some(format!(
                 "the restart is not protected: the one-time boot entry ({}) is not armed",
@@ -88,6 +97,24 @@ pub fn unprotected(boot: Option<&BootReport>) -> Option<String> {
             word(&boot.protection)
         )),
     }
+}
+
+/// How a restart is protected, for the operator who decides when to do it.
+pub fn protection_words(boot: Option<&BootReport>) -> String {
+    match unprotected(boot) {
+        Some(why) => format!("NOT protected: {why}"),
+        None if boot.is_some_and(|boot| boot.protection == Protection::None) => {
+            "not protected, as `belay.boot.protection` asks".to_string()
+        }
+        None if falls_back(boot) => "a failed boot goes back to the old system".to_string(),
+        // Nothing is staged, because the new system changes nothing that a boot needs.
+        None => "it boots with a kernel and initrd that this host has booted before".to_string(),
+    }
+}
+
+/// Whether the boot loader still has the old system to go back to: only while the new one is staged.
+fn falls_back(boot: Option<&BootReport>) -> bool {
+    boot.is_some_and(|boot| boot.staged.is_some() && boot.protection != Protection::None)
 }
 
 /// Why the restart is needed, e.g. `kernel, unit held.service changed`.
@@ -119,7 +146,7 @@ fn reasons(restart: &RestartReport) -> String {
 }
 
 /// Asks on the terminal whether to restart `host` now. No terminal, or Ctrl-C, means no.
-pub fn ask(host: &Host, report: &Report, palette: Palette) -> bool {
+pub fn ask(host: &Host, report: &Report) -> bool {
     if !terminal::present() {
         return false;
     }
@@ -127,25 +154,14 @@ pub fn ask(host: &Host, report: &Report, palette: Palette) -> bool {
     if let Some(message) = &host.deploy.restart.message {
         lines.push(message.clone());
     }
-    if let Some(restart) = engine::restart_owed(report) {
-        lines.push(format!("{}: restart needed: {}", host.name, why(restart)));
-    }
-    match unprotected(report.boot.as_ref()) {
-        Some(why) => lines.push(format!("warning: {why}")),
-        None => {
-            let protection = report
-                .boot
-                .as_ref()
-                .map_or_else(String::new, |boot| word(&boot.protection));
-            lines.push(format!("boot protection: {protection}"));
-        }
-    }
-    let description = lines.join("\n");
-    terminal::confirm(
-        &format!("Restart {} now?", host.name),
-        Some(&description),
-        palette,
-    )
+    let why = engine::restart_owed(report).map_or_else(String::new, why);
+    lines.push(format!(
+        "{} needs a restart: {why}; {}.",
+        host.name,
+        protection_words(report.boot.as_ref())
+    ));
+    lines.push(format!("Restart {} now?", host.name));
+    terminal::yes(&lines.join("\n"))
 }
 
 /// Restarts the host with `<system>/bin/belay-host restart`, then waits for a new boot ID and
@@ -158,18 +174,24 @@ pub fn restart(
     job: &HostJob,
 ) -> Restarted {
     let name = &host.name;
+    if interrupt::interrupted() {
+        return Restarted::Refused("interrupted before the restart".to_string());
+    }
     job.message("restarting…");
     if !job.is_live() {
-        eprintln!("belay: {name}: restarting");
+        errln!("belay: {name}: restarting");
     }
     let answer = match engine::call(session, name, Connection::Fresh, system, &["restart"], true) {
         Ok(answer) => answer,
-        Err(error) => return Restarted::NeedsHuman(None, format!("could not restart: {error}")),
+        Err(error) => {
+            let why = format!("could not restart: {error}");
+            return Restarted::NeedsHuman(Some(before.clone()), why);
+        }
     };
     match answer.code() {
         // The connection may break as the host goes down.
         Some(exit::OK) | None => {}
-        _ if answer.output.unreachable() => {}
+        _ if ssh::unreachable(&answer.output) => {}
         Some(exit::REFUSED) => {
             let why = answer
                 .report
@@ -180,9 +202,10 @@ pub fn restart(
         }
         Some(_) => {
             let why = answer.why();
+            // It answered, so it is as it was.
             return Restarted::NeedsHuman(
-                answer.report,
-                format!("the engine could not restart the host ({why})"),
+                answer.report.or_else(|| Some(before.clone())),
+                format!("the engine did not restart the host ({why})"),
             );
         }
     }
@@ -216,8 +239,13 @@ pub fn restart(
             return Restarted::NeedsHuman(
                 None,
                 format!(
-                    "the host did not answer with a new boot within {} s",
-                    host.deploy.restart.timeout
+                    "the host did not answer with a new boot within {} s; {}",
+                    host.deploy.restart.timeout,
+                    if falls_back(before.boot.as_ref()) {
+                        "a failed boot goes back to the old system by itself"
+                    } else {
+                        "belay cannot tell whether it goes back to the old system"
+                    }
                 ),
             );
         }
@@ -241,12 +269,15 @@ pub fn restart(
                 return Restarted::Done(report);
             }
             Some(BootCheckState::Failed) => {
-                return Restarted::NeedsHuman(
-                    Some(report),
-                    "the boot check failed after the restart; the host falls back to the old \
-                     system"
-                        .to_string(),
-                );
+                let why = if report.boot_check.as_ref().is_some_and(all_passed) {
+                    "the new system passed its boot check but could not be made the boot default"
+                } else if falls_back(before.boot.as_ref()) {
+                    "the boot check failed after the restart; the host goes back to the old \
+                         system by itself if its boot loader can"
+                } else {
+                    "the boot check failed after the restart"
+                };
+                return Restarted::NeedsHuman(Some(report), why.to_string());
             }
             Some(BootCheckState::Skipped) => {
                 return Restarted::NeedsHuman(
@@ -275,6 +306,12 @@ pub fn restart(
             report = next;
         }
     }
+}
+
+/// The engine calls a boot check failed also when keeping the system failed after it.
+fn all_passed(check: &BootCheckReport) -> bool {
+    let passed = |check: &CheckReport| check.state == CheckStatus::Passed;
+    !check.checks.is_empty() && check.checks.iter().all(passed)
 }
 
 /// The system the restart should boot: the one staged for the next boot; else the new system

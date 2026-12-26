@@ -1,10 +1,12 @@
 //! Calls to a host's engine, `<system>/bin/belay-host … --json`, and reading its report.
 
-use belay_protocol::{Report, RestartReport};
+use belay_protocol::{Phase, Report, RestartReport, TrialReport};
 
+use crate::child::{Output, Stderr};
 use crate::error::Result;
 use crate::session::Session;
-use crate::ssh::{Connection, Output, Stderr};
+use crate::ssh::Connection;
+use crate::ui::plain_text;
 
 /// The running system's engine, for commands that do not belong to a trial of this run.
 pub const CURRENT: &str = "/run/current-system";
@@ -46,8 +48,33 @@ pub fn call(
     argv.extend(args.iter().map(|arg| arg.to_string()));
     argv.push("--json".to_string());
     let output = session.run(host, connection, &argv, root, Stderr::Capture)?;
-    let report = Report::last_in(&output.stdout);
+    let report = Report::last_in(&output.stdout).map(harmless);
     Ok(Answer { output, report })
+}
+
+/// The report without escape sequences in what the host wrote.
+pub fn harmless(report: Report) -> Report {
+    fn clean(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text) => *text = plain_text(text),
+            serde_json::Value::Array(values) => values.iter_mut().for_each(clean),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(clean),
+            _ => {}
+        }
+    }
+    let Ok(mut value) = serde_json::to_value(&report) else {
+        return report;
+    };
+    clean(&mut value);
+    serde_json::from_value(value).unwrap_or(report)
+}
+
+/// The host's newest trial while it is neither kept nor rolled back.
+pub fn open_trial(report: &Report) -> Option<&TrialReport> {
+    report
+        .trial
+        .as_ref()
+        .filter(|trial| !matches!(trial.phase, Phase::Confirmed | Phase::RolledBack))
 }
 
 /// Whether the engine reports a restart the running system owes.

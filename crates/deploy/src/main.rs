@@ -2,6 +2,7 @@
 
 mod build;
 mod check;
+mod child;
 mod cli;
 mod commands;
 mod drive;
@@ -18,6 +19,7 @@ mod programs;
 mod reach;
 mod report;
 mod restart;
+mod root;
 mod run;
 mod session;
 mod settings;
@@ -38,10 +40,11 @@ use belay_protocol::exit;
 use crate::cli::{Cli, Command, Global};
 use crate::error::{Error, Result};
 use crate::inventory::{Selection, Source};
-use crate::reach::Reached;
+use crate::reach::{Reach, Reached};
 use crate::report::BuildRow;
 use crate::setup::{OnDemand, Setup};
-use crate::ui::Palette;
+use crate::ui::errln;
+use crate::ui::{ColorMode, Palette};
 
 fn main() {
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -49,24 +52,32 @@ fn main() {
         ui::print_out(&reply);
         return;
     }
-    let err_color = cli::extract_color_os(&raw_args);
-    let code = match sudo::protect_process()
+    if raw_args.is_empty() {
+        let help = cli::render_help(None, false, Palette::stderr(ColorMode::Auto));
+        let _ = calm_io::stderr!("{help}");
+        std::process::exit(exit::USAGE);
+    }
+    let color = cli::extract_color_os(&raw_args);
+    let json = cli::asks_for_json(&raw_args);
+    ui::progress::allow(color, json);
+    let result = sudo::protect_process()
         .and_then(|()| interrupt::install())
-        .and_then(|()| run(raw_args))
-    {
-        Ok(code) => code,
-        Err(error) => {
-            let palette = Palette::stderr(err_color);
-            let _ = calm_io::stderr!("{}", error.render(palette));
-            error.exit
-        }
+        .and_then(|()| run(raw_args));
+    let code = match &result {
+        // A host that needs a human does so also after a Ctrl-C.
+        Ok(exit::NEEDS_HUMAN) => exit::NEEDS_HUMAN,
+        // Ctrl-C also ends the programs belay runs, and their failures are its consequence.
+        _ if interrupt::interrupted() => exit::INTERRUPTED,
+        Ok(code) => *code,
+        Err(error) => error.exit,
     };
-    // Ctrl-C also ends the programs belay runs, and their failures are its consequence.
-    std::process::exit(if interrupt::interrupted() {
-        exit::INTERRUPTED
-    } else {
-        code
-    });
+    if let Err(error) = &result {
+        let _ = calm_io::stderr!("{}", error.render(Palette::stderr(color)));
+        if json {
+            ui::println_out(&error.json(code));
+        }
+    }
+    std::process::exit(code);
 }
 
 fn run(raw_args: Vec<std::ffi::OsString>) -> Result<i32> {
@@ -134,7 +145,7 @@ fn run(raw_args: Vec<std::ffi::OsString>) -> Result<i32> {
         match (found, &command) {
             (Ok((source, note)), _) => {
                 if let Some(note) = note {
-                    eprintln!("belay: {note}");
+                    errln!("belay: {note}");
                 }
                 global.source = source;
                 source_known = true;
@@ -144,7 +155,7 @@ fn run(raw_args: Vec<std::ffi::OsString>) -> Result<i32> {
             (Err(error), Command::Status { selection, .. })
                 if here.is_some() && selection.selectors.is_empty() && !flake_named =>
             {
-                eprintln!("belay: showing only this machine: {error}");
+                errln!("belay: showing only this machine: {error}");
             }
             (Err(error), _) => return Err(error),
         }
@@ -164,7 +175,7 @@ fn run(raw_args: Vec<std::ffi::OsString>) -> Result<i32> {
         Command::Status { selection, watch } => {
             status::show(&global, source, &selection, here, watch)
         }
-        Command::Restart { selection, pick } => commands::restart(&global, &selection, pick),
+        Command::Restart(selection, options) => commands::restart(&global, &selection, &options),
         Command::Confirm { host, address } => commands::confirm(&global, &host, address.as_deref()),
         Command::Rollback { host } => commands::rollback(&global, &host),
         Command::Exec {
@@ -177,11 +188,7 @@ fn run(raw_args: Vec<std::ffi::OsString>) -> Result<i32> {
 
 /// Evaluates, selects and orders the hosts, then reaches each one (fresh SSH, its engine's
 /// status, the trust probe). Changes nothing.
-fn reach_selected(
-    global: &Global,
-    selection: &Selection,
-    on_demand: &OnDemand,
-) -> Result<Vec<Reached>> {
+fn reach_selected(global: &Global, selection: &Selection, on_demand: &OnDemand) -> Result<Reach> {
     let hosts = inventory::selected(&global.source, selection)?;
     inventory::check_protocols(&global.source, &hosts)?;
     // The setup, not only the settings: Nix may have to build the signing key's file.
@@ -192,30 +199,45 @@ fn reach_selected(
 }
 
 /// Prints what a deploy would do: per host its wave, whether it changes the host, the address, build
-/// side and reason, restart policy and current boot protection. Exit 1 when it cannot tell for a
-/// host what would change.
+/// side and reason, restart policy and current boot protection. A host that cannot be deployed now is
+/// named below. Exit 1 when it cannot tell for a host what would change.
 fn plan(global: &Global, selection: &Selection, diff: bool) -> Result<i32> {
     let on_demand = OnDemand::new(&global.source);
-    let reached = reach_selected(global, selection, &on_demand)?;
-    let names = names(&reached);
-    let toplevels = deployed_source(global, on_demand.get(true)?)
-        .and_then(|source| build::evaluate_known(&source, &names));
+    let mut reach = reach_selected(global, selection, &on_demand)?;
+    if reach.reached.is_empty() {
+        reach.complete()?;
+        return Ok(exit::OK);
+    }
+    let refused = std::mem::take(&mut reach.refused);
+    let reached = reach.reached;
+    let toplevels = build::known_or_say(
+        deployed_source(global, on_demand.get(true)?),
+        &names(&reached),
+    );
     interrupt::check()?;
-    let toplevels = toplevels.unwrap_or_else(|error| {
-        eprintln!("belay: cannot tell what would change: {error}");
-        BTreeMap::new()
-    });
-    let rows = report::plan_rows(&reached, &toplevels);
+    let rows = report::plan::rows(&reached, &toplevels);
     if global.json {
-        ui::println_out(&report::plan_json(&rows));
+        ui::println_out(&report::plan::json_line(&rows, &refused));
     } else {
         let palette = Palette::stdout(global.color);
-        ui::print_out(&report::render_plan_styled(&rows, palette));
+        ui::print_out(&report::plan::render(&rows, global.verbose > 0, palette));
         if diff {
             nix_ui::print_plan_diffs(&reached, &toplevels, global.verbose > 0, true, palette);
         }
     }
-    let known = rows.iter().all(|row| row.change.is_some());
+    let palette = Palette::stderr(global.color);
+    for (host, error) in &refused {
+        if palette.styled {
+            let text = format!("not in this plan: {error}");
+            errln!(
+                "{}",
+                ui::host_line(palette, &palette.warn_mark(), host, &text)
+            );
+        } else {
+            errln!("belay: not in this plan: {error}");
+        }
+    }
+    let known = refused.is_empty() && rows.iter().all(|row| row.change.is_some());
     Ok(if known { exit::OK } else { exit::FAILED })
 }
 
@@ -238,9 +260,10 @@ fn names(reached: &[Reached]) -> Vec<String> {
 /// Builds every selected host's system and puts it in the host's store. Activates nothing and
 /// needs no sudo: copies and target builds run as the login user.
 fn build(global: &Global, selection: &Selection) -> Result<i32> {
-    let reached = reach_selected(global, selection, &OnDemand::new(&global.source))?;
-    let toplevels = build::evaluate(&global.source, &names(&reached))?;
-    let mut results = build::build_and_copy(&reached, &toplevels, global.color);
+    let (reached, at_once) =
+        reach_selected(global, selection, &OnDemand::new(&global.source))?.complete()?;
+    let toplevels = build::evaluate(&global.source, &names(&reached));
+    let mut results = build::build_and_copy(&reached, toplevels, at_once, global.color);
     let mut failed = false;
     let rows: Vec<BuildRow> = reached
         .iter()
@@ -261,7 +284,7 @@ fn build(global: &Global, selection: &Selection) -> Result<i32> {
                 },
                 Err(error) => {
                     failed = true;
-                    eprintln!("belay: {name}: {error}");
+                    errln!("belay: {name}: {error}");
                     BuildRow {
                         host: name.clone(),
                         build: reached.build.side.into(),
@@ -276,10 +299,7 @@ fn build(global: &Global, selection: &Selection) -> Result<i32> {
     if global.json {
         ui::println_out(&report::build_json(&rows));
     } else {
-        ui::print_out(&report::render_build_styled(
-            &rows,
-            Palette::stdout(global.color),
-        ));
+        ui::print_out(&report::render_build(&rows, Palette::stdout(global.color)));
     }
     Ok(if failed { exit::FAILED } else { exit::OK })
 }

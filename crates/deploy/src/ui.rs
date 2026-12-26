@@ -1,17 +1,20 @@
 //! Unified terminal design system powered by `console`, `comfy-table`, `demand`, `clx`, and
-//! `calm_io`: semantic colors, Unicode/ANSI-aware tables, adaptive prompt themes, hierarchical
+//! `calm_io`: marks, Unicode/ANSI-aware tables that fit the terminal, one prompt theme,
 //! live progress, human durations/ages, and typo suggestions.
+//!
+//! Colour paints marks, and text stays in the terminal's own colour: belay cannot know the background.
 //!
 //! Styling follows `--color`, `NO_COLOR`, `CLICOLOR_FORCE`, `TERM=dumb`, and per-stream TTY
 //! detection. When styling is off (piped output, scripts, tests, `--color=never`), every function
 //! emits plain text with zero escape sequences.
 
 pub mod progress;
+pub mod screen;
 
 use std::io::IsTerminal;
 use std::time::{Duration, SystemTime};
 
-use comfy_table::{Cell, ContentArrangement, Table, presets};
+use comfy_table::{Cell, ColumnConstraint, ContentArrangement, Table, presets};
 use console::{Style, Term};
 
 /// When to emit ANSI styling (`--color`).
@@ -46,6 +49,7 @@ impl Palette {
         Palette { styled: false }
     }
 
+    /// Also for live rows, which exist only where styling does.
     #[cfg(test)]
     pub const fn styled() -> Palette {
         Palette { styled: true }
@@ -112,59 +116,36 @@ impl Palette {
     }
 
     pub fn check_mark(self) -> String {
-        if self.styled {
-            self.ok_bold("✓")
-        } else {
-            "ok".to_string()
-        }
+        self.ok_bold("✓")
     }
 
     pub fn cross_mark(self) -> String {
-        if self.styled {
-            self.err_bold("✗")
-        } else {
-            "fail".to_string()
-        }
+        self.err_bold("✗")
     }
 
     pub fn warn_mark(self) -> String {
-        if self.styled {
-            self.warn_bold("▲")
-        } else {
-            "warn".to_string()
-        }
+        self.warn_bold("▲")
+    }
+
+    pub fn idle_mark(self) -> String {
+        self.dim("–")
     }
 
     pub fn active_mark(self) -> String {
+        self.info("●")
+    }
+
+    /// `text` after its mark; a mark is for a terminal only.
+    pub fn marked(self, mark: &str, text: &str) -> String {
         if self.styled {
-            self.info("●")
+            format!("{mark} {text}")
         } else {
-            "...".to_string()
+            text.to_string()
         }
     }
 
     pub fn step_heading(self, title: &str) -> String {
-        if self.styled {
-            format!("{} {}", self.accent("▸"), self.bold(title))
-        } else {
-            format!("belay: {title}")
-        }
-    }
-
-    pub fn wave_banner(self, wave: i64, hosts: &[&str]) -> String {
-        let count = hosts.len();
-        let noun = if count == 1 { "host" } else { "hosts" };
-        let list = hosts.join(", ");
-        if self.styled {
-            format!(
-                "\n{} {} {}",
-                self.dim("──"),
-                self.accent(&format!("Wave {wave}")),
-                self.dim(&format!("· {count} {noun} ({list}) ──"))
-            )
-        } else {
-            format!("belay: wave {wave} ({count} {noun}: {list})")
-        }
+        format!("{} {}", self.accent("▸"), self.bold(title))
     }
 }
 
@@ -197,6 +178,35 @@ fn resolve_color(
     }
 }
 
+/// `eprintln!`, except that it never collides with the live progress and that a closed stderr
+/// (`2>&1 | less`, quit) does not end belay in the middle of a trial.
+macro_rules! errln {
+    ($($arguments:tt)*) => {
+        $crate::ui::progress::log_stderr(&format!($($arguments)*))
+    };
+}
+pub(crate) use errln;
+
+/// `text` from a host or a program without escape sequences and control characters, so that it
+/// cannot move the cursor and overwrite what belay says about another host.
+pub fn plain_text(text: &str) -> String {
+    console::strip_ansi_codes(text)
+        .chars()
+        .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+        .collect()
+}
+
+/// What a command did on one host: the mark and the bold name on a terminal, else only the name.
+pub fn host_line(palette: Palette, mark: &str, host: &str, text: &str) -> String {
+    palette.marked(mark, &format!("{}: {text}", palette.bold(host)))
+}
+
+/// `1 host`, `3 hosts`.
+pub fn counted(count: usize, noun: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{plural}")
+}
+
 /// Prints `text` to stdout without panicking if the downstream pipe (`head`, `less`, …) closed.
 pub fn print_out(text: &str) {
     let _ = calm_io::stdout!("{text}");
@@ -219,42 +229,85 @@ pub fn terminal_width() -> usize {
         .map_or(80, |(_, cols)| usize::from(cols).max(40))
 }
 
-/// Adaptive `demand::Theme` matching `mise`: unstyled when colors are off, `base16` on light
-/// terminals (`COLORFGBG`), and `charm` on dark terminals.
-pub fn prompt_theme(palette: Palette) -> demand::Theme {
-    let light = std::env::var("COLORFGBG")
-        .ok()
-        .as_deref()
-        .is_some_and(colorfgbg_is_light);
-    select_prompt_theme(palette.styled, light)
-}
-
-fn select_prompt_theme(styled: bool, light_background: bool) -> demand::Theme {
-    if !styled {
-        demand::Theme::new()
-    } else if light_background {
-        demand::Theme::base16()
-    } else {
-        demand::Theme::charm()
+/// The pickers' theme: every character in the terminal's own text colour, so that it reads on a dark and
+/// on a light one, with the title and the row under the cursor in bold.
+pub fn prompt_theme() -> demand::Theme {
+    let mut theme = demand::Theme::new();
+    for bold in [
+        &mut theme.title,
+        &mut theme.cursor,
+        &mut theme.selected_option,
+        &mut theme.selected_prefix_fg,
+    ] {
+        bold.set_bold(true);
     }
+    theme.cursor_str = ">".to_string();
+    theme.selected_prefix = " [x]".to_string();
+    theme.unselected_prefix = " [ ]".to_string();
+    theme.input_placeholder.clear();
+    theme
 }
 
-fn colorfgbg_is_light(value: &str) -> bool {
-    value
-        .rsplit(';')
-        .next()
-        .and_then(|bg| bg.trim().parse::<u8>().ok())
-        .is_some_and(|bg| bg == 7 || (10..=15).contains(&bg))
-}
-
-/// Renders left-aligned columns. Plain mode matches the exact 2-space-padded plain layout
-/// byte-for-byte; styled mode uses `comfy-table` with dynamic terminal-width arrangement, a bold
-/// header, and a dimmed horizontal divider rule.
-pub fn table(palette: Palette, header: &[&str], rows: &[Vec<String>]) -> String {
+/// Renders left-aligned columns. Plain mode pads with two spaces; styled mode adds a bold header with a
+/// rule and fits the terminal: the last column wraps, and the columns named in `optional` go, the first
+/// one first, while the last has too little room. A note then says which.
+pub fn table(palette: Palette, header: &[&str], rows: &[Vec<String>], optional: &[&str]) -> String {
     if !palette.styled {
         return plain_table(header, rows);
     }
-    styled_table(palette, header, rows)
+    let width = Term::stdout()
+        .size_checked()
+        .map(|(_, columns)| usize::from(columns));
+    fitted_table(palette, header, rows, optional, width)
+}
+
+/// The least room for the last column.
+const LAST_COLUMN: usize = 16;
+
+fn fitted_table(
+    palette: Palette,
+    header: &[&str],
+    rows: &[Vec<String>],
+    optional: &[&str],
+    width: Option<usize>,
+) -> String {
+    let widest = |column: usize| {
+        rows.iter()
+            .filter_map(|row| row.get(column))
+            .map(|cell| visible_len(cell))
+            .chain([visible_len(header[column])])
+            .max()
+            .unwrap_or(0)
+    };
+    let mut shown: Vec<usize> = (0..header.len()).collect();
+    let mut hidden = Vec::new();
+    if let Some(width) = width {
+        for name in optional {
+            let last = shown.last().copied().unwrap_or(0);
+            let before: usize = shown
+                .iter()
+                .filter(|column| **column != last)
+                .map(|column| widest(*column) + 2)
+                .sum();
+            if before + widest(last).min(LAST_COLUMN) <= width {
+                break;
+            }
+            shown.retain(|column| header[*column] != *name);
+            hidden.push(*name);
+        }
+    }
+    let pick = |cells: &dyn Fn(usize) -> String| shown.iter().map(|&i| cells(i)).collect();
+    let titles: Vec<String> = pick(&|column| header[column].to_string());
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| pick(&|column| row.get(column).cloned().unwrap_or_default()))
+        .collect();
+    let mut out = styled_table(palette, &titles, &rows, width);
+    if !hidden.is_empty() {
+        let note = format!("(not shown at this width: {})\n", hidden.join(", "));
+        out.push_str(&palette.dim(&note));
+    }
+    out
 }
 
 fn plain_table(header: &[&str], rows: &[Vec<String>]) -> String {
@@ -288,13 +341,18 @@ fn push_plain_row(out: &mut String, row: &[String], widths: &[usize]) {
     out.push('\n');
 }
 
-fn styled_table(palette: Palette, header: &[&str], rows: &[Vec<String>]) -> String {
+fn styled_table(
+    palette: Palette,
+    header: &[String],
+    rows: &[Vec<String>],
+    width: Option<usize>,
+) -> String {
     let mut table = Table::new();
     table.load_style(presets::NOTHING).enforce_styling();
-    if let Some((_, cols)) = Term::stdout().size_checked() {
+    if let Some(width) = width {
         table
             .set_content_arrangement(ContentArrangement::Dynamic)
-            .set_width(cols.max(80));
+            .set_width(u16::try_from(width).unwrap_or(u16::MAX));
     } else {
         table.set_content_arrangement(ContentArrangement::Disabled);
     }
@@ -306,6 +364,7 @@ fn styled_table(palette: Palette, header: &[&str], rows: &[Vec<String>]) -> Stri
     for (index, col) in table.column_iter_mut().enumerate() {
         if index < last_col {
             col.set_padding((0, 2));
+            col.set_constraint(ColumnConstraint::ContentWidth);
         } else {
             col.set_padding((0, 0));
         }
@@ -346,13 +405,28 @@ pub fn format_duration(duration: Duration) -> String {
     if secs < 10 {
         return format!("{:.1}s", duration.as_secs_f64());
     }
-    if secs < 60 {
-        return format!("{secs}s");
+    format_seconds(secs)
+}
+
+/// Whole seconds as `41s`, `2m 41s` or `1h 05m`.
+pub fn format_seconds(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3_600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {:02}m", seconds / 3_600, (seconds % 3_600) / 60),
     }
-    if secs < 3_600 {
-        return format!("{}m {:02}s", secs / 60, secs % 60);
-    }
-    format!("{}h {:02}m", secs / 3_600, (secs % 3_600) / 60)
+}
+
+/// The time of day here, as `14:02:11`.
+pub fn clock(time: SystemTime) -> String {
+    jiff::Timestamp::try_from(time).map_or_else(
+        |_| "an unknown time".to_string(),
+        |time| {
+            time.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%H:%M:%S")
+                .to_string()
+        },
+    )
 }
 
 /// Clickable OSC 8 hyperlink when `palette.styled` and stdout supports hyperlinks; plain `label`
@@ -371,7 +445,11 @@ pub fn hyperlink(palette: Palette, url: &str, label: &str) -> String {
 pub fn wrap_indent(text: &str, indent: usize, width: usize) -> String {
     let target = width.max(indent + 20);
     let pad = " ".repeat(indent);
+    // Only at spaces, so that a command or path stays in one piece.
     let options = textwrap::Options::new(target)
+        .word_separator(textwrap::WordSeparator::AsciiSpace)
+        .word_splitter(textwrap::WordSplitter::NoHyphenation)
+        .break_words(false)
         .initial_indent(&pad)
         .subsequent_indent(&pad);
     let filled = textwrap::fill(text, &options);

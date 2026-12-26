@@ -5,21 +5,27 @@
 //! `sudo --stdin`'s input, never in argv, the environment or a file, and its buffer is zeroed
 //! when dropped. [`protect_process`] keeps it out of core dumps and away from debuggers.
 
+mod secret;
+
 use std::collections::BTreeMap;
-use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nix::sys::resource::{Resource, setrlimit};
 use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
-use zeroize::Zeroize;
 
+use crate::child::{self, Limits, Output, Stderr, UntilEnded};
 use crate::error::{Error, Result};
 use crate::interrupt;
+use crate::parallel;
 use crate::programs::Programs;
-use crate::ssh::{self, Connection, Output, Stderr, Target};
+use crate::ssh::{self, Connection, Target};
+use crate::ui::errln;
+
+pub use secret::Secret;
 
 /// Password prompts per host before the run is refused.
 const ATTEMPTS: usize = 3;
@@ -27,88 +33,6 @@ const ATTEMPTS: usize = 3;
 const MAX_PASSWORD: usize = 1024;
 /// The most the password command may print.
 const MAX_PASSWORD_OUTPUT: usize = 64 * 1024;
-
-/// Bytes that are zeroed when dropped and never printed. The buffer never grows, so no copy is
-/// left behind in freed memory.
-pub struct Secret {
-    bytes: Vec<u8>,
-}
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret(..)")
-    }
-}
-
-impl Secret {
-    pub fn with_capacity(capacity: usize) -> Self {
-        Secret {
-            bytes: Vec::with_capacity(capacity),
-        }
-    }
-
-    pub fn copy_of(bytes: &[u8]) -> Self {
-        let mut secret = Secret::with_capacity(bytes.len());
-        secret.bytes.extend_from_slice(bytes);
-        secret
-    }
-
-    /// Appends a byte; fails instead of growing the buffer.
-    pub fn push(&mut self, byte: u8) -> Result<()> {
-        if self.bytes.len() == self.bytes.capacity() {
-            return Err(Error::refused("the password is too long"));
-        }
-        self.bytes.push(byte);
-        Ok(())
-    }
-
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    /// Reads `reader` to its end into a buffer of `limit` bytes.
-    fn read_from(reader: &mut impl Read, limit: usize) -> std::io::Result<Secret> {
-        let mut secret = Secret {
-            bytes: vec![0; limit],
-        };
-        let mut filled = 0;
-        loop {
-            if filled == limit {
-                return Err(std::io::Error::other(format!(
-                    "more than {limit} bytes of output"
-                )));
-            }
-            match reader.read(&mut secret.bytes[filled..]) {
-                Ok(0) => break,
-                Ok(count) => filled += count,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
-        secret.bytes.truncate(filled);
-        Ok(secret)
-    }
-
-    /// Zeroes the whole buffer, spare capacity included, and empties it.
-    pub fn wipe(&mut self) {
-        // Fill spare capacity without reallocating, then volatile-zero the entire allocation.
-        self.bytes.resize(self.bytes.capacity(), 0);
-        self.bytes.zeroize();
-    }
-
-    #[cfg(test)]
-    pub fn buffer_is_zero(&self) -> bool {
-        let start = self.bytes.as_ptr();
-        // SAFETY: `wipe` initialised every byte of the allocation.
-        (0..self.bytes.capacity()).all(|offset| unsafe { start.add(offset).read_volatile() } == 0)
-    }
-}
-
-impl Drop for Secret {
-    fn drop(&mut self) {
-        self.wipe();
-    }
-}
 
 /// Turns off core dumps and makes the process non-dumpable, so no password ends up in a core
 /// file or in a same-user debugger.
@@ -216,38 +140,28 @@ pub fn run_privileged(
 pub const PASSWORDLESS_PROBE: [&str; 6] = ["sudo", "-k", "-n", "--", "env", "true"];
 
 /// Finds how to reach root on each host and gets, verifies or asks for the passwords sudo
-/// needs. Runs `password_command` at most once. Without `interactive`, a password that is missing
-/// or rejected refuses the run (exit 3). Changes nothing on the hosts.
+/// needs, talking to `at_once` hosts at a time. Runs `password_command` at most once. Without
+/// `interactive`, a password that is missing or rejected refuses the run (exit 3). Changes nothing on
+/// the hosts.
 pub fn collect(
     hosts: &[Login],
+    at_once: usize,
     password_command: Option<&[String]>,
     programs: &Programs,
     interactive: bool,
 ) -> Result<Credentials> {
     let mut credentials = Credentials::default();
     let mut need: Vec<&Login> = Vec::new();
-    for login in hosts {
-        let name = login.name;
-        if login.root {
-            credentials.access.insert(name.to_string(), Access::Root);
-            continue;
-        }
-        let output = ssh::run(
-            login.target,
-            Connection::Shared,
-            &PASSWORDLESS_PROBE.map(str::to_string),
-            None,
-            Stderr::Capture,
-        )?;
-        if output.unreachable() {
-            return Err(unreachable(name, &output));
-        }
-        if output.success() {
-            credentials
-                .access
-                .insert(name.to_string(), Access::Sudo(None));
-        } else {
-            need.push(login);
+    let found = parallel::map(hosts.iter().collect(), at_once, |login: &Login| {
+        interrupt::check()?;
+        without_password(login)
+    });
+    for (login, found) in hosts.iter().zip(found) {
+        match found? {
+            Some(access) => {
+                credentials.access.insert(login.name.to_string(), access);
+            }
+            None => need.push(login),
         }
     }
     if need.is_empty() {
@@ -265,15 +179,28 @@ pub fn collect(
         interrupt::check()?;
         let (passwords, warnings) = parse_passwords(&output, &names);
         for warning in warnings {
-            eprintln!("belay: {warning}");
+            errln!("belay: {warning}");
         }
         batch = passwords;
     }
-    for login in need {
+    let candidates = need
+        .into_iter()
+        .map(|login| (login, batch.remove(login.name)))
+        .collect();
+    let tried = parallel::map(candidates, at_once, |(login, candidate): (&Login, _)| {
+        interrupt::check()?;
+        let candidate: Option<Secret> = candidate;
+        let verdict = candidate
+            .as_ref()
+            .map(|password| verify(login, password))
+            .transpose()?;
+        Ok((login, candidate.zip(verdict)))
+    });
+    for tried in tried {
+        let (login, candidate): (&Login, _) = tried?;
         let name = login.name;
-        let candidate = batch.remove(name);
         if candidate.is_none() && password_command.is_some() {
-            eprintln!("belay: the password command gave no sudo password for {name}");
+            errln!("belay: the password command gave no sudo password for {name}");
         }
         let verify = |password: &Secret| verify(login, password);
         let password = settle(
@@ -289,6 +216,24 @@ pub fn collect(
     Ok(credentials)
 }
 
+/// How root is reached on the host when that takes no password.
+fn without_password(login: &Login) -> Result<Option<Access>> {
+    if login.root {
+        return Ok(Some(Access::Root));
+    }
+    let output = ssh::run(
+        login.target,
+        Connection::Shared,
+        &PASSWORDLESS_PROBE.map(str::to_string),
+        None,
+        Stderr::Capture,
+    )?;
+    if ssh::unreachable(&output) {
+        return Err(unreachable(login.name, &output));
+    }
+    Ok(output.success().then_some(Access::Sudo(None)))
+}
+
 fn unreachable(name: &str, output: &Output) -> Error {
     Error::refused(format!(
         "cannot reach {name} over SSH while checking sudo ({}): {}",
@@ -297,8 +242,17 @@ fn unreachable(name: &str, output: &Output) -> Error {
     ))
 }
 
-/// Whether sudo on the host accepts `password`.
-fn verify(login: &Login, password: &Secret) -> Result<bool> {
+/// What sudo on a host said to a password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Accepted,
+    /// Not accepted, with sudo's own words: another password may do.
+    Rejected(String),
+    /// The login may not use sudo at all, whatever the password.
+    Forbidden(String),
+}
+
+fn verify(login: &Login, password: &Secret) -> Result<Verdict> {
     let output = run_privileged(
         login.target,
         Connection::Shared,
@@ -307,10 +261,31 @@ fn verify(login: &Login, password: &Secret) -> Result<bool> {
         b"",
         Stderr::Capture,
     )?;
-    if output.unreachable() {
+    if ssh::unreachable(&output) {
         return Err(unreachable(login.name, &output));
     }
-    Ok(output.success())
+    Ok(if output.success() {
+        Verdict::Accepted
+    } else {
+        refusal(&output)
+    })
+}
+
+/// Reads sudo's words. In another language than English they are shown, and the operator may try
+/// again.
+fn refusal(output: &Output) -> Verdict {
+    let said = output.stderr.trim();
+    let said = if said.is_empty() {
+        output.status()
+    } else {
+        said.replace('\n', " ")
+    };
+    let forbidden = ["not in the sudoers file", "not allowed to", "may not run"];
+    if forbidden.iter().any(|words| said.contains(words)) {
+        Verdict::Forbidden(said)
+    } else {
+        Verdict::Rejected(said)
+    }
 }
 
 /// The password command's input: the host names, one per line.
@@ -326,6 +301,7 @@ pub fn password_command_stdin(hosts: &[String]) -> Vec<u8> {
 /// password.
 pub fn run_password_command(mut command: Command, label: &str, hosts: &[String]) -> Result<Secret> {
     let failed = |message: String| Error::refused(message);
+    let limits = Limits::default();
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -336,22 +312,38 @@ pub fn run_password_command(mut command: Command, label: &str, hosts: &[String])
         })?;
     let input = password_command_stdin(hosts);
     let mut pipe = child.stdin.take();
-    let mut out = child.stdout.take();
+    let out = child.stdout.take();
+    let ended = AtomicBool::new(false);
     let output = std::thread::scope(|scope| {
         let writer = scope.spawn(move || match pipe.as_mut() {
             Some(pipe) => pipe.write_all(&input),
             None => Ok(()),
         });
-        let output = match out.as_mut() {
-            Some(out) => Secret::read_from(out, MAX_PASSWORD_OUTPUT),
+        let waited = scope.spawn(|| {
+            let waited = child::wait(&mut child, limits);
+            ended.store(true, Ordering::Release);
+            waited
+        });
+        // Closed once read, or a command that prints more than fits would wait for ever.
+        let output = match out {
+            Some(mut out) => {
+                Secret::read_from(&mut UntilEnded::new(&mut out, &ended), MAX_PASSWORD_OUTPUT)
+            }
             None => Ok(Secret::with_capacity(0)),
         };
-        (output, writer.join())
+        (output, writer.join(), child::joined(waited))
     });
-    let status = child.wait().map_err(|source| {
+    let (output, written, waited) = output;
+    let (status, _) = waited.map_err(|source| {
         failed(format!("waiting for the password command `{label}` failed")).with_source(source)
     })?;
-    let (output, written) = output;
+    // First: a command whose output is not read to its end fails because of that.
+    let output = output.map_err(|source| {
+        failed(format!(
+            "reading the password command `{label}`'s output failed"
+        ))
+        .with_source(source)
+    })?;
     if !status.success() {
         return Err(failed(format!(
             "the password command `{label}` failed ({status})"
@@ -368,12 +360,7 @@ pub fn run_password_command(mut command: Command, label: &str, hosts: &[String])
         }
         Err(panic) => std::panic::resume_unwind(panic),
     }
-    output.map_err(|source| {
-        failed(format!(
-            "reading the password command `{label}`'s output failed"
-        ))
-        .with_source(source)
-    })
+    Ok(output)
 }
 
 /// Reads `host=password` lines (split at the first `=`) for the `wanted` hosts. Warnings name a
@@ -411,19 +398,24 @@ pub fn parse_passwords(
     (passwords, warnings)
 }
 
-/// Settles one host's password: the candidate if `verify` accepts it, else up to three typed
-/// with `prompt`. Without a prompt, a missing or rejected candidate refuses the run.
+/// Settles one host's password: the password command's candidate if it was accepted, else up to three
+/// typed with `prompt`. Without a prompt, a missing or rejected candidate refuses the run, and so does
+/// a login that may not use sudo.
 pub fn settle(
     host: &str,
-    candidate: Option<Secret>,
-    mut verify: impl FnMut(&Secret) -> Result<bool>,
+    candidate: Option<(Secret, Verdict)>,
+    mut verify: impl FnMut(&Secret) -> Result<Verdict>,
     mut prompt: Option<impl FnMut() -> Result<Secret>>,
 ) -> Result<Secret> {
-    if let Some(candidate) = candidate {
-        if verify(&candidate)? {
-            return Ok(candidate);
+    let forbidden =
+        |why: String| Error::refused(format!("the login on {host} may not use sudo: {why}"));
+    match candidate {
+        Some((password, Verdict::Accepted)) => return Ok(password),
+        Some((_, Verdict::Forbidden(why))) => return Err(forbidden(why)),
+        Some((_, Verdict::Rejected(why))) => {
+            errln!("belay: sudo on {host} rejected the password from the password command: {why}");
         }
-        eprintln!("belay: sudo on {host} rejected the password from the password command");
+        None => {}
     }
     let Some(prompt) = prompt.as_mut() else {
         return Err(Error::refused(format!(
@@ -431,18 +423,21 @@ pub fn settle(
              only without --non-interactive"
         )));
     };
+    let mut said = String::new();
     for attempt in 1..=ATTEMPTS {
         interrupt::check()?;
         let typed = prompt()?;
-        if verify(&typed)? {
-            return Ok(typed);
+        match verify(&typed)? {
+            Verdict::Accepted => return Ok(typed),
+            Verdict::Forbidden(why) => return Err(forbidden(why)),
+            Verdict::Rejected(why) => said = why,
         }
         if attempt < ATTEMPTS {
-            eprintln!("belay: sudo on {host} rejected the password; try again");
+            errln!("belay: sudo on {host} rejected the password ({said}); try again");
         }
     }
     Err(Error::refused(format!(
-        "sudo on {host} rejected the password {ATTEMPTS} times"
+        "sudo on {host} rejected the password {ATTEMPTS} times ({said})"
     )))
 }
 

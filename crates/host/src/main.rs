@@ -17,7 +17,8 @@ use std::path::PathBuf;
 
 use belay_host::Error;
 use belay_protocol::{
-    BootCheckState, CheckStatus, ConfirmMode, Goal, PROTOCOL, Reason, Report, ResultKind, exit,
+    BootCheckState, CheckStatus, ConfirmMode, Goal, PROTOCOL, Reason, Report, ResultKind,
+    RollbackReport, exit,
 };
 use serde::Serialize;
 
@@ -25,11 +26,17 @@ use crate::trial::StartOptions;
 
 const USAGE: &str = "usage:
   belay-host start --confirm self|remote [--goal switch|test|boot] [--specialisation NAME] [--timeout SECONDS] [--wait] [--json]
+      try this system: activate it, run its checks, and go back unless it is confirmed in time
   belay-host status [--wait] [--json]
+      show what runs, what boots next, and the last trial; --wait until that trial has ended
   belay-host confirm --id ID [--json]
+      keep the system on trial and make it the one to boot
   belay-host rollback [--json]
+      end the trial that runs and go back to the old system
   belay-host check [--json]
+      run the health checks of the running system once
   belay-host restart [--json]
+      reboot into the system that waits for it, once it is sure what boots
   belay-host --help | --version";
 
 /// Why a command ends without its report.
@@ -42,6 +49,16 @@ pub enum Failure {
     RefusedWith(Box<Report>, String),
     /// Needs a human: exit 4.
     Error(Error),
+}
+
+impl Failure {
+    /// An error of a step that comes before any change on the host: refused, not a host in need.
+    pub fn before_change(failure: impl Into<Failure>) -> Failure {
+        match failure.into() {
+            Failure::Error(error) => Failure::Refused(error.to_string()),
+            other => other,
+        }
+    }
 }
 
 impl From<Error> for Failure {
@@ -382,8 +399,12 @@ fn render_report(report: &Report, lines: &[String], styled: bool) -> String {
         }
         if let Some(rollback) = &trial.rollback {
             out.push_str(&format!(
-                "  rollback clean: {}, exit {:?}\n",
-                rollback.clean, rollback.exit
+                "  rollback: {}\n",
+                if rollback.clean {
+                    "clean".to_string()
+                } else {
+                    format!("not clean, {}", rollback_trouble(rollback))
+                }
             ));
         }
         if let Some(message) = &trial.message {
@@ -435,6 +456,23 @@ fn render_report(report: &Report, lines: &[String], styled: bool) -> String {
     out
 }
 
+/// What is known about a rollback that was not clean.
+fn rollback_trouble(rollback: &RollbackReport) -> String {
+    let mut text = match rollback.exit {
+        Some(exit::OK) => {
+            "the old system runs again, but its boot entry or an afterRollback hook failed"
+                .to_string()
+        }
+        Some(code) => format!("the old system's activation exited with status {code}"),
+        None => "the old system's activation did not finish, or left no record".to_string(),
+    };
+    if !rollback.failed_units.is_empty() {
+        let units = rollback.failed_units.join(", ");
+        text.push_str(&format!("; failed units: {units}"));
+    }
+    text
+}
+
 fn push_check(out: &mut String, check: &belay_protocol::CheckReport, styled: bool) {
     let state_text = name(&check.state);
     let state = match check.state {
@@ -477,6 +515,27 @@ fn name<T: Serialize>(value: &T) -> String {
 mod tests {
     use super::*;
     use belay_protocol::{BootCheckReport, BootReport, CheckReport, Protection, RestartReport};
+
+    #[test]
+    fn an_unclean_rollback_is_told_in_words() {
+        let mut rollback = RollbackReport {
+            clean: false,
+            exit: Some(4),
+            failed_units: vec!["a.service".into(), "b.service".into()],
+        };
+        assert_eq!(
+            rollback_trouble(&rollback),
+            "the old system's activation exited with status 4; failed units: a.service, b.service"
+        );
+        rollback.failed_units.clear();
+        rollback.exit = Some(0);
+        assert!(rollback_trouble(&rollback).contains("runs again, but"));
+        rollback.exit = None;
+        assert_eq!(
+            rollback_trouble(&rollback),
+            "the old system's activation did not finish, or left no record"
+        );
+    }
 
     #[test]
     fn renders_rich_host_report_plain_and_styled() {

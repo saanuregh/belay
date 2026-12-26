@@ -1,31 +1,33 @@
 //! Starting a trial: the refusals, then arming the rollback before anything changes, then the
 //! worker (`arm`). Also a trial's files under `/run/belay/<id>`, the decision link and the system
-//! profile.
+//! profile (`profile`).
 
 mod arm;
+pub mod profile;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::ops::ControlFlow;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use belay_host::Error;
 use belay_host::config::BelayConfig;
-use belay_host::outcome::{self, ConfirmRecord, RollbackRecord, TrialFiles};
+use belay_host::outcome::{self, ConfirmRecord, Owed, RollbackRecord, TrialFiles};
 use belay_host::script::RUN_DIR;
 use belay_host::state::{self, StateFile, TrialState};
 use belay_protocol::{
-    ConfirmMode, DecisionLink, Goal, Refusal, RefusalReason, Report, ResultKind, exit,
+    ConfirmMode, DecisionLink, Goal, Phase, Refusal, RefusalReason, Report, ResultKind, exit, units,
 };
 
 use self::arm::{Arm, arm};
+pub use self::arm::{move_timer, start_timer};
 use crate::systemd::{self, Ran};
 use crate::{Failure, loader, report};
 
-pub const PROFILE: &str = "/nix/var/nix/profiles/system";
-const SYSTEM_PROFILES: &str = "/nix/var/nix/profiles/system-profiles";
 const SWITCH_LOCK: &str = "/run/nixos/switch-to-configuration.lock";
 /// The caller's settings every `switch-to-configuration` of the trial gets.
 const RECORDED_ENVIRONMENT: [&str; 2] = ["NIXOS_NO_CHECK", "NIXOS_INSTALL_BOOTLOADER"];
@@ -137,6 +139,55 @@ impl TrialDir {
         })
     }
 
+    /// The state and the files as a caller may judge them: when the units that owe the trial's last
+    /// record ended without it, the trial reads as one that needs a human, because nothing else
+    /// would ever settle it.
+    pub fn standing(&self) -> Result<(TrialState, TrialFiles), Error> {
+        let (state, files) = (self.state()?, self.files()?);
+        let owed = outcome::owed_record(&state, &files);
+        let lost = match owed {
+            Some(Owed::Confirm) => {
+                outcome::unit_ended(&unit_properties(&units::confirm_service(&self.id)))
+            }
+            Some(Owed::Rollback) => self.nothing_can_act(&state, &files),
+            None => false,
+        };
+        if !lost {
+            return Ok((state, files));
+        }
+        // They may have written it and ended since the files were read.
+        let (mut state, mut files) = (self.state()?, self.files()?);
+        if outcome::owed_record(&state, &files) == owed {
+            outcome::settle_lost(&mut state, &mut files);
+        }
+        Ok((state, files))
+    }
+
+    /// Whether everything that could still roll this trial back has ended: the worker, both timers
+    /// and the rollback itself. Asked in this order, because each starts only the later ones.
+    fn nothing_can_act(&self, state: &TrialState, files: &TrialFiles) -> bool {
+        let id = &self.id;
+        // Without a trace of any of them the trial is still being armed, by a `start` that holds the
+        // engine lock. A free lock says that it ended, and is looked at first: what it started before
+        // that has a trace below.
+        let mut started = files.decision.is_some()
+            || state.phase != Phase::Activating
+            || matches!(lock_held(&engine_lock_path()), Ok(false));
+        for unit in [
+            units::trial_service(id),
+            units::rollback_activation_timer(id),
+            units::rollback_confirm_timer(id),
+            units::rollback_service(id),
+        ] {
+            let properties = unit_properties(&unit);
+            if !outcome::unit_ended(&properties) {
+                return false;
+            }
+            started |= outcome::unit_ran(&properties);
+        }
+        started
+    }
+
     /// Creates the decision link; the first to create it decides the trial.
     pub fn claim(&self, decision: DecisionLink) -> Result<Option<DecisionLink>, Error> {
         let target = match decision {
@@ -151,17 +202,33 @@ impl TrialDir {
         }
     }
 
+    /// Stops both rollback timers of a trial whose decision was claimed. A failure is only logged: a
+    /// timer that fires now finds the link and skips its rollback.
+    pub fn stop_timers(&self) {
+        if let Err(error) = systemd::stop(&[
+            &units::rollback_activation_timer(&self.id),
+            &units::rollback_confirm_timer(&self.id),
+        ]) {
+            eprintln!("belay-host: {error}");
+        }
+    }
+
     /// Waits until the trial settles ([`outcome::settled`]) and returns how it stands.
     pub fn wait(&self) -> Result<(TrialState, TrialFiles), Error> {
         loop {
-            let state = self.state()?;
-            let files = self.files()?;
+            let (state, files) = self.standing()?;
             if outcome::settled(outcome::phase(&state, &files)) {
                 return Ok((state, files));
             }
             std::thread::sleep(Duration::from_millis(500));
         }
     }
+}
+
+/// What `systemctl show` says of a trial's unit. The trial's own switch may restart systemd or D-Bus:
+/// without an answer the properties are empty, which reads as a unit that may run.
+fn unit_properties(unit: &str) -> BTreeMap<String, String> {
+    systemd::show(unit, &outcome::UNIT_PROPERTIES).unwrap_or_default()
 }
 
 pub fn read_optional(path: &Path) -> Result<Option<String>, Error> {
@@ -183,49 +250,6 @@ pub fn running() -> Result<String, Error> {
     fs::canonicalize(path)
         .map(|path| path.to_string_lossy().into_owned())
         .map_err(Error::io("resolve", path))
-}
-
-/// The system a profile entry holds: the entry itself, or the system inside a wrapper that links
-/// to its files, which deploy-rs makes. Every NixOS system has `nixos-version` at its top.
-pub fn held_system(entry: &Path) -> Option<String> {
-    let version = fs::canonicalize(entry.join("nixos-version")).ok()?;
-    version
-        .parent()
-        .map(|system| system.to_string_lossy().into_owned())
-}
-
-/// The system the system profile holds.
-pub fn profile_system() -> Option<String> {
-    held_system(Path::new(PROFILE))
-}
-
-/// Whether the system profile, or a profile in `system-profiles`, holds `target`.
-pub fn profile_points_at(target: &str) -> bool {
-    if profile_system().as_deref() == Some(target) {
-        return true;
-    }
-    let Ok(entries) = fs::read_dir(SYSTEM_PROFILES) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        !name.ends_with("-link") && held_system(&entry.path()).as_deref() == Some(target)
-    })
-}
-
-/// The system whose specialisation `toplevel` is, and its name: nixos-rebuild and other tools
-/// point the system profile at the parent before they run a specialisation's program.
-pub fn parent_of(toplevel: &Path) -> Option<(PathBuf, String)> {
-    let profile = PathBuf::from(profile_system()?);
-    if profile == toplevel {
-        return None;
-    }
-    fs::read_dir(profile.join("specialisation"))
-        .ok()?
-        .flatten()
-        .find(|entry| fs::canonicalize(entry.path()).is_ok_and(|path| path == toplevel))
-        .map(|entry| (profile, entry.file_name().to_string_lossy().into_owned()))
 }
 
 /// A system's real `switch-to-configuration`: `-direct` when the shim replaced the other.
@@ -306,16 +330,37 @@ fn refused(
     Ok((report, code))
 }
 
-/// Waits until no other `start` or `check` runs, and holds them off until it is dropped.
+fn engine_lock_path() -> PathBuf {
+    Path::new(RUN_DIR).join("lock")
+}
+
+/// Waits until no other `start` or `check`, nor a `boot` through the shim, runs, and holds them off
+/// until it is dropped.
 pub fn engine_lock() -> Result<fs::File, Error> {
     create_run_dir()?;
-    let path = Path::new(RUN_DIR).join("lock");
+    lock_file(&engine_lock_path())
+}
+
+/// Locks a file that only its owner may open, because any user who can open it can hold the lock.
+fn lock_file(path: &Path) -> Result<fs::File, Error> {
     let lock = fs::File::options()
         .create(true)
         .append(true)
-        .open(&path)
-        .map_err(Error::io("open", &path))?;
-    lock.lock().map_err(Error::io("lock", &path))?;
+        .mode(0o600)
+        .open(path)
+        .map_err(Error::io("open", path))?;
+    // An earlier engine left it readable by everyone.
+    lock.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(Error::io("set permissions of", path))?;
+    match lock.try_lock() {
+        Ok(()) => return Ok(lock),
+        Err(fs::TryLockError::WouldBlock) => eprintln!(
+            "belay-host: waiting for another belay-host to end what it does; it holds {}",
+            path.display()
+        ),
+        Err(fs::TryLockError::Error(error)) => return Err(Error::io("lock", path)(error)),
+    }
+    lock.lock().map_err(Error::io("lock", path))?;
     Ok(lock)
 }
 
@@ -334,92 +379,32 @@ pub fn busy() -> Result<Option<(Report, i32)>, Failure> {
     .map(Some)
 }
 
+/// Whether `start` goes on, with the engine lock held, or answers that it does nothing.
+type Look<'a> = ControlFlow<(Report, i32), (fs::File, Arm<'a>)>;
+
 /// `belay-host start`.
 pub fn start(toplevel: &Path, options: &StartOptions) -> Result<(Report, i32), Failure> {
     if !systemd::is_root() {
         return Err(Failure::Refused("starting a trial needs root".into()));
     }
-    let (new, parent) = resolve_new(toplevel, options.specialisation.as_deref())?;
-    for needed in ["bin/switch-to-configuration", "bin/belay-host"] {
-        if !Path::new(&new).join(needed).exists() {
-            return Err(Error::Invalid {
-                path: Path::new(&new).join(needed),
-                message: "missing; the new system needs belay.enable".into(),
-            }
-            .into());
-        }
-    }
-    let config = BelayConfig::read(Path::new(&new))?;
-    let lock = engine_lock()?;
-    if let Some(busy) = busy()? {
-        return Ok(busy);
-    }
-    if switch_lock_held()? {
-        return refused(
-            ResultKind::Refused,
-            RefusalReason::Locked,
-            format!("another switch-to-configuration holds {SWITCH_LOCK}"),
-            exit::REFUSED,
-        );
-    }
-    let environment = recorded_environment();
-    let running = running()?;
-    let target = parent.clone().unwrap_or_else(|| new.clone());
+    let (lock, trial) = match look(toplevel, options).map_err(Failure::before_change)? {
+        ControlFlow::Break(answer) => return Ok(answer),
+        ControlFlow::Continue(go) => go,
+    };
     // `boot` activates nothing, so there is no trial: the new system is kept for the next boot,
     // staged when the protection defers, where `switch-to-configuration boot` would make it the
     // default.
     if options.goal == Goal::Boot {
-        if running == new && loader::boots_next(&new, &target) {
-            return Ok((report::host(ResultKind::Unchanged)?, exit::OK));
-        }
-        loader::keep(&new, &target, &environment, loader::Activated::No)?;
+        let Arm {
+            new,
+            target,
+            environment,
+            ..
+        } = &trial;
+        loader::keep(new, target, environment, loader::Activated::No)?;
         return Ok((report::host(ResultKind::Ok)?, exit::OK));
     }
-    let check: Ran = systemd::capture(&mut switch_command(&new, "check", &environment))?;
-    if !check.success() {
-        return refused(
-            ResultKind::Refused,
-            RefusalReason::Inhibitors,
-            check.output(),
-            exit::REFUSED,
-        );
-    }
-    let interface =
-        |toplevel: &str| read_optional(&Path::new(toplevel).join("init-interface-version"));
-    if interface("/run/current-system")? != interface(&new)? {
-        let mut report = report::host(ResultKind::NeedsReboot)?;
-        report.refusal = Some(Refusal {
-            reason: RefusalReason::InitInterface,
-            output: "the new system's init interface differs; it takes effect only after a reboot"
-                .into(),
-        });
-        report.restart = Some(report::restart(&report.booted, &new)?);
-        return Ok((report, exit::NEEDS_REBOOT));
-    }
-
-    // A running system that the next boot would not start is checked before it is kept.
-    let mut result = ResultKind::Started;
-    if running == new {
-        if options.goal == Goal::Test || loader::boots_next(&new, &target) {
-            return Ok((report::host(ResultKind::Unchanged)?, exit::OK));
-        }
-        result = ResultKind::Unconfirmed;
-    }
-    let old = if result == ResultKind::Unconfirmed {
-        loader::boot_default().unwrap_or(running)
-    } else {
-        running
-    };
-    let dir = arm(Arm {
-        result,
-        new,
-        parent,
-        old,
-        target,
-        config,
-        environment,
-        options,
-    })?;
+    let dir = arm(trial)?;
     drop(lock);
     if options.wait {
         let (state, files) = dir.wait()?;
@@ -437,6 +422,85 @@ pub fn start(toplevel: &Path, options: &StartOptions) -> Result<(Report, i32), F
     Ok((report, exit::OK))
 }
 
+/// Everything `start` checks before it changes anything on the host.
+fn look<'a>(toplevel: &Path, options: &'a StartOptions) -> Result<Look<'a>, Failure> {
+    let (new, parent) = resolve_new(toplevel, options.specialisation.as_deref())?;
+    for needed in ["bin/switch-to-configuration", "bin/belay-host"] {
+        if !Path::new(&new).join(needed).exists() {
+            return Err(Error::Invalid {
+                path: Path::new(&new).join(needed),
+                message: "missing; the new system needs belay.enable".into(),
+            }
+            .into());
+        }
+    }
+    let config = BelayConfig::read(Path::new(&new))?;
+    let lock = engine_lock()?;
+    if let Some(busy) = busy()? {
+        return Ok(ControlFlow::Break(busy));
+    }
+    if lock_held(Path::new(SWITCH_LOCK))? {
+        return refused(
+            ResultKind::Refused,
+            RefusalReason::Locked,
+            format!("another switch-to-configuration holds {SWITCH_LOCK}"),
+            exit::REFUSED,
+        )
+        .map(ControlFlow::Break);
+    }
+    let environment = recorded_environment();
+    let running = running()?;
+    let target = parent.clone().unwrap_or_else(|| new.clone());
+    if options.goal != Goal::Boot {
+        let check: Ran = systemd::capture(&mut switch_command(&new, "check", &environment))?;
+        if !check.success() {
+            return refused(
+                ResultKind::Refused,
+                RefusalReason::Inhibitors,
+                check.output(),
+                exit::REFUSED,
+            )
+            .map(ControlFlow::Break);
+        }
+        let interface =
+            |toplevel: &str| read_optional(&Path::new(toplevel).join("init-interface-version"));
+        if interface("/run/current-system")? != interface(&new)? {
+            let mut report = report::host(ResultKind::NeedsReboot)?;
+            report.refusal = Some(Refusal {
+                reason: RefusalReason::InitInterface,
+                output:
+                    "the new system's init interface differs; it takes effect only after a reboot"
+                        .into(),
+            });
+            report.restart = Some(report::restart(&report.booted, &new)?);
+            return Ok(ControlFlow::Break((report, exit::NEEDS_REBOOT)));
+        }
+    }
+
+    let mut result = ResultKind::Started;
+    let mut old = running.clone();
+    if running == new {
+        if options.goal == Goal::Test || loader::boots_next(&new, &target) {
+            let report = report::host(ResultKind::Unchanged)?;
+            return Ok(ControlFlow::Break((report, exit::OK)));
+        }
+        // A running system that the next boot would not start is checked before it is kept.
+        result = ResultKind::Unconfirmed;
+        old = loader::boot_default().unwrap_or(running);
+    }
+    let trial = Arm {
+        result,
+        new,
+        parent,
+        old,
+        target,
+        config,
+        environment,
+        options,
+    };
+    Ok(ControlFlow::Continue((lock, trial)))
+}
+
 fn create_run_dir() -> Result<(), Error> {
     let run = Path::new(RUN_DIR);
     fs::create_dir_all(run).map_err(Error::io("create", run))?;
@@ -444,8 +508,8 @@ fn create_run_dir() -> Result<(), Error> {
         .map_err(Error::io("set permissions of", run))
 }
 
-fn switch_lock_held() -> Result<bool, Error> {
-    let path = Path::new(SWITCH_LOCK);
+/// Whether another process, or another descriptor of this one, holds a lock file; it is not kept.
+fn lock_held(path: &Path) -> Result<bool, Error> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
@@ -472,6 +536,30 @@ pub fn recorded_environment() -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_engine_lock_is_for_its_owner_only_and_waits_for_its_holder() {
+        let path = std::env::temp_dir().join(format!("belay-lock-{}", std::process::id()));
+        let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        // An earlier engine's lock.
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!lock_held(&path).unwrap());
+        let held = lock_file(&path).unwrap();
+        assert!(lock_held(&path).unwrap());
+        assert_eq!(mode(), 0o600);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| lock_file(&path).map(drop));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!waiting.is_finished(), "two hold the lock");
+            drop(held);
+            waiting.join().unwrap().unwrap();
+        });
+        fs::remove_file(&path).unwrap();
+        drop(lock_file(&path).unwrap());
+        assert_eq!(mode(), 0o600);
+        fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn validates_trial_ids_and_specialisations() {

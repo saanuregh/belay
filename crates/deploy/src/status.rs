@@ -1,22 +1,22 @@
 //! `belay status`: this machine, read without SSH, and the hosts belay deploys. Needs no sudo and no
 //! settings.
 
-use std::io::Write;
-use std::time::Duration;
+use std::io::IsTerminal;
+use std::time::{Duration, SystemTime};
 
 use belay_protocol::exit;
 
 use crate::cli::Global;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::inventory::{self, Host, Inventory, Selection, Selector, Source};
+use crate::reach::Contact;
+use crate::report::next::Typed;
 use crate::report::status::{self, Found, Status};
 use crate::ssh::Connection;
-use crate::ui::{self, Palette};
+use crate::ui::screen::Screen;
+use crate::ui::{self, Palette, errln};
 use crate::{interrupt, local, parallel, reach};
 
-/// How many hosts are read at once. By default sshd starts to drop logins when more than ten are
-/// under way, which matters for a bastion in front of the hosts.
-const READERS: usize = 8;
 /// Refresh interval for `belay status --watch`.
 const WATCH_INTERVAL: Duration = Duration::from_secs(3);
 
@@ -36,7 +36,7 @@ pub fn show(
             Ok(inventory) => pick(&inventory, selection, here)?,
             Err(error) if asks_for(selection, here) => {
                 interrupt::check()?;
-                eprintln!("belay: showing only this machine: {error}");
+                errln!("belay: showing only this machine: {error}");
                 eval_failed = true;
                 (true, Vec::new())
             }
@@ -44,52 +44,72 @@ pub fn show(
         },
     };
     let palette = Palette::stdout(global.color);
-    loop {
-        let mut code = if eval_failed { exit::FAILED } else { exit::OK };
+    let read_all = |connection| -> Vec<Status> {
+        let contacting = (hosts.len() > 1).then(|| reach::contacting(&hosts));
         let mut machines: Vec<Status> = here
             .filter(|_| shows_here)
             .map(read_here)
             .into_iter()
             .collect();
-        let connection = if hosts.len() > 1 {
-            Connection::Unattended
-        } else {
-            Connection::Fresh
-        };
-        machines.extend(parallel::map(hosts.clone(), READERS, |host| {
-            read(&host, connection)
+        machines.extend(parallel::map(hosts.clone(), parallel::HOSTS, |host| {
+            let machine = read(&host, connection);
+            if let Some(contacting) = &contacting {
+                contacting.done(&host.name);
+            }
+            machine
         }));
-        interrupt::check()?;
-        if machines
-            .iter()
-            .any(|machine| matches!(machine.found, Found::Unreachable(_) | Found::Unreadable(_)))
-        {
-            code = exit::FAILED;
-        }
+        machines
+    };
+    // Alone it may ask for a passphrase or a host key, and wait for the login.
+    let mut machines = read_all(if hosts.len() > 1 {
+        Connection::Unattended
+    } else {
+        Connection::Login
+    });
+    interrupt::check()?;
+    let details = global.verbose > 0;
+    let typed = Typed::now();
+    if !watch {
         if global.json {
             for machine in &machines {
                 ui::println_out(&status::json(machine));
             }
         } else {
-            if watch && palette.styled {
-                ui::print_out(&format!(
-                    "\x1b[2J\x1b[H{}\n\n",
-                    palette.dim("belay status --watch (every 3s · Ctrl-C to stop)")
-                ));
-            }
-            ui::print_out(&status::render_styled(
-                &machines,
-                global.verbose > 0,
-                palette,
-            ));
-            let _ = std::io::stdout().flush();
+            ui::print_out(&status::render(&machines, details, &typed, palette));
         }
-        if !watch {
-            return Ok(code);
+        let unread = |machine: &Status| {
+            matches!(machine.found, Found::Unreachable(_) | Found::Unreadable(_))
+        };
+        return Ok(if eval_failed || machines.iter().any(unread) {
+            exit::FAILED
+        } else {
+            exit::OK
+        });
+    }
+    let mut screen = (palette.styled && std::io::stdout().is_terminal()).then(Screen::enter);
+    loop {
+        let table = status::render(&machines, details, &typed, palette);
+        match &mut screen {
+            Some(screen) => {
+                let updated = ui::clock(SystemTime::now());
+                let head = format!(
+                    "belay status · updated {updated} · every {}s · Ctrl-C stops",
+                    WATCH_INTERVAL.as_secs()
+                );
+                let height = Screen::height().saturating_sub(2);
+                let shown = status::render_within(&machines, details, &typed, palette, height);
+                screen.draw(&format!("{head}\n\n{shown}"), table);
+            }
+            None => ui::print_out(&table),
         }
         if !interrupt::sleep(WATCH_INTERVAL) {
             return Ok(exit::INTERRUPTED);
         }
+        let read = read_all(Connection::Unattended);
+        if interrupt::interrupted() {
+            return Ok(exit::INTERRUPTED);
+        }
+        machines = read;
     }
 }
 
@@ -161,24 +181,24 @@ fn read_here(name: &str) -> Status {
         address: name.to_string(),
         found: match local::own_report() {
             Ok(report) => Found::Report(Box::new(report)),
-            Err(error) => Found::Unreadable(tell(&error)),
+            Err(error) => Found::Unreadable(error.to_string()),
         },
     }
 }
 
 fn read(host: &Host, connection: Connection) -> Status {
-    let contacted = reach::try_contact(host, None, connection);
+    let contacted = reach::try_contact(host, &host.deploy.addresses, connection);
     let mut address = host.deploy.addresses.join(" ");
     let found = match contacted {
-        Ok(Some((target, probe))) => {
+        Ok(Contact::Answered(target, probe)) => {
             address = target.address;
             match probe.engine {
                 Some((_, report)) => Found::Report(Box::new(report)),
                 None => Found::NoEngine,
             }
         }
-        Ok(None) => Found::Unreachable(tell(&reach::unreachable(host, None))),
-        Err(error) => Found::Unreadable(tell(&error)),
+        Ok(Contact::Silent { why, .. }) => Found::Unreachable(why),
+        Err(error) => Found::Unreadable(error.to_string()),
     };
     Status {
         host: host.name.clone(),
@@ -186,14 +206,6 @@ fn read(host: &Host, connection: Connection) -> Status {
         address,
         found,
     }
-}
-
-/// Prints why a machine could not be read, and returns it for the `--json` line.
-fn tell(error: &Error) -> String {
-    if !interrupt::interrupted() {
-        eprintln!("belay: {error}");
-    }
-    error.to_string()
 }
 
 #[cfg(test)]

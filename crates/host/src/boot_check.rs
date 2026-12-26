@@ -83,7 +83,7 @@ pub fn boot_check(toplevel: &Path) -> Result<i32, Error> {
             .filter(|s| s.armed && s.protection != Protection::Counting)
     {
         staged.armed = false;
-        boot::write_record(STAGED_FILE, staged)?;
+        loader::write_staged(staged)?;
     }
     if kind == LoaderKind::SystemdBoot && note_given_up(staged.as_ref(), &booted, &boot_id)? {
         staged = None;
@@ -130,18 +130,19 @@ pub fn boot_check(toplevel: &Path) -> Result<i32, Error> {
 }
 
 /// Samples the required checks every round until all have kept passing for `stableSeconds`, or until
-/// `bootCheck.timeout`. Units that failed meanwhile are only logged.
+/// `bootCheck.timeout`, which also ends the wait for a check that hangs. Units that failed meanwhile
+/// are only logged.
 fn judge(config: &BelayConfig) -> (bool, Vec<CheckSample>) {
     let deadline = Instant::now() + Duration::from_secs(config.boot_check_timeout);
     let required = config.required_checks();
     let mut window = None;
     loop {
         let round = Instant::now();
-        let (samples, _) = worker::sample(&required, None, None);
+        let (checks, _) = worker::sample(&required, None, Some(deadline));
         let observations = Observations {
             activation: Activation::Exited(0),
-            checks: samples,
-            new_failed_units: Vec::new(),
+            checks,
+            new_failed_units: Some(Vec::new()),
             now_mono: systemd::monotonic_now(),
         };
         window = next_window(window.as_ref(), &observations);
@@ -149,13 +150,13 @@ fn judge(config: &BelayConfig) -> (bool, Vec<CheckSample>) {
             stable_for(window, observations.now_mono).as_secs() >= config.stable_seconds
         });
         if stable || Instant::now() >= deadline {
-            if let Ok(failed) = systemd::failed_units()
-                && !failed.is_empty()
-            {
-                eprintln!(
+            match systemd::failed_units() {
+                Ok(failed) if failed.is_empty() => {}
+                Ok(failed) => eprintln!(
                     "belay-host: failed units (a warning): {}",
                     failed.join(", ")
-                );
+                ),
+                Err(error) => eprintln!("belay-host: {error}; failed units are not known"),
             }
             return (stable, observations.checks);
         }
@@ -175,7 +176,7 @@ fn commit(staged: &Staged, kind: LoaderKind) -> Result<(), Error> {
             plan.boot.proof = proof;
         }
     }
-    boot::remove_record(STAGED_FILE)?;
+    loader::remove_staged()?;
     boot::remove_record(FAILED_FILE)?;
     if let Some(plan) = plan.as_mut() {
         plan.boot.staged = None;
@@ -223,7 +224,7 @@ fn note_given_up(staged: Option<&Staged>, booted: &str, boot_id: &str) -> Result
 fn record_failure(failed: &FailedBoot) -> Result<(), Error> {
     boot::write_record(FAILED_FILE, failed)?;
     boot::remove_record(PLAN_FILE)?;
-    boot::remove_record(STAGED_FILE)
+    loader::remove_staged()
 }
 
 /// A staged system failed its boot check: once, and only when the proof holds, reboot into the
@@ -290,8 +291,13 @@ fn way_back(staged: &Staged, kind: LoaderKind) -> Result<(String, String), Strin
     if let Ok(Some(entry)) = loader::armed(kind) {
         return Err(format!("a one-time entry is still armed ({entry})"));
     }
-    let proof = loader::prove_default(kind, &staged.previous)?;
-    Ok((staged.previous.clone(), proof))
+    let back = match staged.protection {
+        // `kexec` leaves the loader as it was, so its default may be a system that is untested too.
+        Protection::Kexec => loader::fallback(kind, &staged.system, &staged.previous),
+        _ => staged.default.clone(),
+    };
+    let proof = loader::prove_default(kind, &back)?;
+    Ok((back, proof))
 }
 
 /// `belay-host restart`: proves where the next boot lands, then the caller reboots (or kexecs).
@@ -328,12 +334,19 @@ pub fn restart() -> Result<(Report, i32), Failure> {
         })
     };
     match &staged {
+        Some(staged) if staged.default.is_empty() => {
+            return Err(fail(format!(
+                "belay could not keep a tested system as the boot default when it staged {}; \
+                 deploy it again",
+                staged.system
+            )));
+        }
         Some(staged) => match staged.protection {
             Protection::Oneshot | Protection::GrubReboot => {
                 proof.push(loader::prove_default(kind, &staged.default).map_err(fail)?);
                 // Arms the entry again unless it is armed for the staged system; a restart that
                 // cannot arm it is not protected, so it is refused.
-                let line = loader::rearm(kind, &staged.system).map_err(|error| {
+                let line = loader::rearm(kind, &staged.system, &staged.default).map_err(|error| {
                     Failure::RefusedWith(
                         Box::new(report.clone()),
                         format!(

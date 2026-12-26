@@ -9,10 +9,12 @@
 //! names no request, so each client holds a lock on a file in `BELAY_RUN_DIR` from its request
 //! to its answer: commands a hook runs at once each read their own answer.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{BorrowedFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, PoisonError};
 
 use belay_protocol::exit;
@@ -25,11 +27,12 @@ use crate::error::{Error, Result};
 use crate::hooks;
 use crate::interrupt;
 use crate::inventory::{self, Selection, Selector};
-use crate::reach;
+use crate::reach::{self, Contacts};
+use crate::root;
 use crate::session::Session;
 use crate::setup::OnDemand;
 use crate::ssh::{Stream, UNREACHABLE};
-use crate::sudo::{self, Login};
+use crate::ui::{Palette, errln};
 
 /// The environment variable that names a hook's end of the session.
 pub const ENV: &str = "BELAY_SESSION";
@@ -58,41 +61,43 @@ pub fn exec(global: &Global, selection: &Selection, sudo: bool, argv: &[String])
 /// wave order. Returns the first non-zero exit status.
 fn direct(global: &Global, selection: &Selection, sudo: bool, argv: &[String]) -> Result<i32> {
     let hosts = inventory::in_wave_order(inventory::selected(&global.source, selection)?);
-    let mut contacts = Vec::new();
-    for host in &hosts {
-        let (target, probe) = reach::contact(host, None)?;
-        contacts.push((target, probe.uid == 0));
-    }
-    let session = Session::default();
-    for (host, (target, _)) in hosts.iter().zip(&contacts) {
-        session.reached(&host.name, target.clone());
-    }
-    if sudo {
-        let logins: Vec<Login> = hosts
+    let Contacts { found, at_once } = reach::contact_all(&hosts, &BTreeMap::new());
+    interrupt::check()?;
+    let contacted = found.into_iter().collect::<Result<Vec<_>>>()?;
+    let on_demand = OnDemand::new(&global.source);
+    let session = if sudo {
+        let named: Vec<_> = hosts
             .iter()
-            .zip(&contacts)
-            .map(|(host, (target, root))| Login {
-                name: &host.name,
-                target,
-                root: *root,
-            })
+            .map(|host| host.name.as_str())
+            .zip(&contacted)
             .collect();
-        let on_demand = OnDemand::new(&global.source);
-        let setup = on_demand.get(logins.iter().any(|login| !login.root))?;
-        let credentials = sudo::collect(
-            &logins,
-            setup.settings.sudo.password_command.as_deref(),
-            &setup.programs,
-            !global.non_interactive,
-        )?;
-        session.set_credentials(credentials);
-    }
+        root::session(global, &on_demand, false, &named, at_once)?.0
+    } else {
+        let session = Session::default();
+        for (host, (target, _)) in hosts.iter().zip(contacted) {
+            session.reached(&host.name, target);
+        }
+        session
+    };
     let sink = |stream: Stream, bytes: &[u8]| write_out(stream, bytes);
     let mut first = exit::OK;
+    let palette = Palette::stderr(global.color);
+    // On stderr, so that stdout holds only what the commands print.
+    let say = |line: String| {
+        let _ = std::io::stdout().flush();
+        errln!("{line}");
+    };
     for host in &hosts {
         interrupt::check()?;
-        let code = session.stream(&host.name, argv, sudo, &sink)?;
+        if hosts.len() > 1 {
+            say(palette.step_heading(&host.name));
+        }
+        let code = session.stream(&host.name, argv, sudo, &sink, None)?;
         let code = code.unwrap_or(UNREACHABLE);
+        if hosts.len() > 1 && code != exit::OK {
+            let host = palette.bold(&host.name);
+            say(format!("{} {host} exited {code}", palette.cross_mark()));
+        }
         if first == exit::OK {
             first = code;
         }
@@ -215,7 +220,7 @@ fn ask(socket: &UnixStream, request: &Request) -> std::io::Result<i32> {
             }
         }
         if let Some(error) = frame.get("error").and_then(serde_json::Value::as_str) {
-            eprintln!("belay exec: {error}");
+            errln!("belay exec: {error}");
         }
         if let Some(code) = frame.get("exit").and_then(serde_json::Value::as_i64) {
             return Ok(i32::try_from(code).unwrap_or(exit::FAILED));
@@ -224,12 +229,12 @@ fn ask(socket: &UnixStream, request: &Request) -> std::io::Result<i32> {
 }
 
 /// Serves `belay exec` requests on one hook's end of the session until every copy of the other
-/// end is closed or `socket` is shut down.
-pub fn serve(session: &Session, socket: UnixStream) {
+/// end is closed or `socket` is shut down. A command that still runs once the hook is `over` is ended.
+pub fn serve(session: &Session, socket: UnixStream, over: &AtomicBool) {
     let writer = match socket.try_clone() {
         Ok(writer) => Mutex::new(writer),
         Err(error) => {
-            eprintln!("belay: cannot serve the hooks' session: {error}");
+            errln!("belay: cannot serve the hooks' session: {error}");
             return;
         }
     };
@@ -264,7 +269,13 @@ pub fn serve(session: &Session, socket: UnixStream) {
             };
             send(json!({ key: bytes.len() }), bytes);
         };
-        match session.stream(&request.host, &request.argv, request.sudo, &sink) {
+        match session.stream(
+            &request.host,
+            &request.argv,
+            request.sudo,
+            &sink,
+            Some(over),
+        ) {
             Ok(code) => send(json!({"exit": code.unwrap_or(UNREACHABLE)}), b""),
             Err(error) => send(json!({"error": error.to_string(), "exit": error.exit}), b""),
         }

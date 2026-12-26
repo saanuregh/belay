@@ -22,10 +22,11 @@ use crate::hooks::{self, RunDir};
 use crate::inventory::Source;
 use crate::reach::ENGINE;
 use crate::source::{Flake, Place};
+use crate::ui::errln;
 use crate::ui::{self, Palette};
-use crate::{interrupt, setup, terminal};
+use crate::{engine, interrupt, setup, terminal};
 
-use generations::{Generation, HostContext};
+use generations::{Generation, HostContext, Profile};
 use outcome::Attempt;
 
 const CURRENT: &str = "/run/current-system";
@@ -45,12 +46,7 @@ pub fn switch(global: &Global, options: &SwitchOptions) -> Result<i32> {
     before(global, || folder(&global.source))?;
     let run_dir = RunDir::create(&hooks::run_id())?;
     let host = host_name(&options.build)?;
-    if err_palette.styled {
-        eprintln!(
-            "{}",
-            err_palette.step_heading(&format!("Building configuration `{host}`"))
-        );
-    }
+    heading(err_palette, &format!("Building configuration `{host}`"));
     let system = show::build(
         &global.source,
         &host,
@@ -58,9 +54,7 @@ pub fn switch(global: &Global, options: &SwitchOptions) -> Result<i32> {
         &run_dir,
         global.color,
     )?;
-    if err_palette.styled {
-        eprintln!("{}", err_palette.step_heading("Package changes"));
-    }
+    heading(err_palette, "Package changes");
     show::diff(
         Path::new(CURRENT),
         &system,
@@ -86,18 +80,16 @@ pub fn switch(global: &Global, options: &SwitchOptions) -> Result<i32> {
     };
     if options.ask && !terminal::yes(question) {
         interrupt::check()?;
-        return Err(Error::refused("not switched; nothing changed"));
+        return Err(Error::declined("not switched; nothing changed"));
     }
-    if err_palette.styled {
-        let step = match options.goal {
-            DeployGoal::Switch => "Switching in a trial (Ctrl-C rolls back)",
-            DeployGoal::Boot => "Installing for the next boot",
-        };
-        eprintln!("{}", err_palette.step_heading(step));
-    }
+    let step = match options.goal {
+        DeployGoal::Switch => "Switching in a trial (Ctrl-C rolls back)",
+        DeployGoal::Boot => "Installing for the next boot",
+    };
+    heading(err_palette, step);
     let code = activate(global, &helper, &attempt)?;
     if err_palette.styled && code == exit::OK {
-        eprintln!(
+        errln!(
             "{}",
             err_palette.dim(&format!(
                 "finished in {}",
@@ -108,18 +100,20 @@ pub fn switch(global: &Global, options: &SwitchOptions) -> Result<i32> {
     Ok(code)
 }
 
+/// Names the step that starts now, on a terminal only.
+fn heading(palette: Palette, step: &str) {
+    if palette.styled {
+        errln!("{}", palette.step_heading(step));
+    }
+}
+
 /// `belay build` of this machine's system. Changes nothing.
 pub fn build(global: &Global, options: &LocalBuild) -> Result<i32> {
     let started = Instant::now();
     let err_palette = Palette::stderr(global.color);
     let run_dir = RunDir::create(&hooks::run_id())?;
     let host = host_name(options)?;
-    if err_palette.styled {
-        eprintln!(
-            "{}",
-            err_palette.step_heading(&format!("Building configuration `{host}`"))
-        );
-    }
+    heading(err_palette, &format!("Building configuration `{host}`"));
     let system = show::build(
         &global.source,
         &host,
@@ -127,9 +121,7 @@ pub fn build(global: &Global, options: &LocalBuild) -> Result<i32> {
         &run_dir,
         global.color,
     )?;
-    if err_palette.styled {
-        eprintln!("{}", err_palette.step_heading("Package changes"));
-    }
+    heading(err_palette, "Package changes");
     show::diff(
         Path::new(CURRENT),
         &system,
@@ -138,10 +130,10 @@ pub fn build(global: &Global, options: &LocalBuild) -> Result<i32> {
     );
     ui::println_out(&system);
     if err_palette.styled {
-        eprintln!(
+        errln!(
             "{}",
             err_palette.dim(&format!(
-                "built in {} · switch with `belay switch`",
+                "built in {} · to switch: belay switch",
                 ui::format_duration(started.elapsed())
             ))
         );
@@ -167,8 +159,7 @@ pub fn generations(global: &Global) -> Result<i32> {
         ));
         if palette.styled && all.len() > 1 {
             ui::println_out(
-                &palette
-                    .dim("Roll back with `belay rollback --to <GEN>` or `belay rollback --pick`."),
+                "to go back to one of them: belay rollback --to GEN, or belay rollback --pick",
             );
         }
     }
@@ -200,7 +191,7 @@ pub fn rollback(
     interrupt::only_ctrl_c()?;
     let helper = helper()?;
     let found = status(&helper)?;
-    if pending(&found) {
+    if engine::open_trial(&found).is_some() {
         if to.is_some() || pick {
             return Err(Error::refused(
                 "a switch still runs here; undo it with `belay rollback`, or wait for it, and then \
@@ -208,7 +199,12 @@ pub fn rollback(
             ));
         }
         let (code, report) = as_root(global, &helper, &["undo"])?;
-        return outcome::tell_undone(code, report.as_ref(), Palette::stdout(global.color));
+        return outcome::tell_undone(
+            code,
+            report.as_ref(),
+            &Profile::now(),
+            Palette::stdout(global.color),
+        );
     }
     let (all, current) = generations::read()?;
     let chosen_to = if pick {
@@ -218,16 +214,12 @@ pub fn rollback(
             ));
         }
         let context = HostContext::from_report(Some(&found));
-        Some(generations::pick_interactive(
-            &all,
-            current,
-            &context,
-            Palette::stderr(global.color),
-        )?)
+        Some(generations::pick_interactive(&all, current, &context)?)
     } else {
         to
     };
-    let target = generations::choose(&all, current, &found.running, chosen_to)?;
+    let staged = found.boot.as_ref().and_then(|boot| boot.staged.as_deref());
+    let target = generations::choose(&all, current, &found.running, staged, chosen_to)?;
     let plain = generations::plain_rollback(target, "switch");
     if !Path::new(&target.system).join("bin/belay-host").exists() {
         return Err(Error::refused(format!(
@@ -251,13 +243,13 @@ pub fn rollback(
     );
     if chosen_to.is_none() && !terminal::yes(&format!("Go back to generation {}?", target.number)) {
         interrupt::check()?;
-        return Err(Error::refused("not going back; nothing changed"));
+        return Err(Error::declined("not going back; nothing changed"));
     }
     // A broken flake is a reason to go back, so it only costs the steps their folder.
     before(global, || {
         source.map_or(Ok(None), folder).or_else(|error| {
             interrupt::check()?;
-            eprintln!("belay: warning: {error}; `belay.switch.before` runs in this folder instead");
+            errln!("belay: warning: {error}; `belay.switch.before` runs in this folder instead");
             Ok(None)
         })
     })?;
@@ -291,7 +283,7 @@ fn describe(all: &[Generation], found: &Report, target: &Generation) {
         && trial.phase == Phase::RolledBack
     {
         ui::println_out(&format!(
-            "last switch: to {}, already undone (trial {})",
+            "last switch: to {}, already rolled back (trial {})",
             trial.new, trial.id
         ));
     }
@@ -310,25 +302,29 @@ fn activate(global: &Global, helper: &Path, attempt: &Attempt) -> Result<i32> {
         code,
         report.as_ref(),
         attempt,
+        &Profile::now(),
         Palette::stdout(global.color),
     )
+}
+
+/// `program` as root on this machine, through sudo when belay does not run as root, and which of the two
+/// to name in messages.
+pub fn root_command(global: &Global, program: &Path) -> (Command, &'static str) {
+    if nix::unistd::geteuid().is_root() {
+        return (Command::new(program), "belay-host");
+    }
+    let mut sudo = Command::new("sudo");
+    if global.non_interactive {
+        sudo.arg("--non-interactive");
+    }
+    sudo.arg("--").arg(program);
+    (sudo, "sudo")
 }
 
 /// Runs `belay-host local …` as root. sudo asks for its password on the terminal; the trial's
 /// journal goes to stderr.
 fn as_root(global: &Global, helper: &Path, arguments: &[&str]) -> Result<(i32, Option<Report>)> {
-    let is_root = nix::unistd::geteuid().is_root();
-    let mut command = if is_root {
-        Command::new(helper)
-    } else {
-        let mut sudo = Command::new("sudo");
-        if global.non_interactive {
-            sudo.arg("--non-interactive");
-        }
-        sudo.arg("--").arg(helper);
-        sudo
-    };
-    let label = if is_root { "belay-host" } else { "sudo" };
+    let (mut command, label) = root_command(global, helper);
     // The last moment at which Ctrl-C needs no undo: sudo may not ask for a password.
     interrupt::check()?;
     let output = command
@@ -342,7 +338,7 @@ fn as_root(global: &Global, helper: &Path, arguments: &[&str]) -> Result<(i32, O
         })?;
     let report = Report::last_in(&String::from_utf8_lossy(&output.stdout));
     let code = output.status.code().unwrap_or(exit::NEEDS_HUMAN);
-    if report.is_none() && !is_root && code == exit::FAILED {
+    if report.is_none() && label == "sudo" && code == exit::FAILED {
         // The helper never exits 1 without a report, so this is sudo's own refusal.
         interrupt::check()?;
         return Err(Error::refused(
@@ -385,16 +381,9 @@ fn status(helper: &Path) -> Result<Report> {
     })
 }
 
-fn pending(report: &Report) -> bool {
-    report
-        .trial
-        .as_ref()
-        .is_some_and(|trial| !matches!(trial.phase, Phase::Confirmed | Phase::RolledBack))
-}
-
 /// Refuses early, because the engine would only refuse after the build.
 fn refuse_while_pending(helper: &Path) -> Result<()> {
-    if status(helper).is_ok_and(|report| pending(&report)) {
+    if status(helper).is_ok_and(|report| engine::open_trial(&report).is_some()) {
         return Err(Error::refused(
             "another switch still runs here; wait for it (`belay status`), or undo it with `belay \
              rollback`",

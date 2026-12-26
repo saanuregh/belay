@@ -1,27 +1,41 @@
 //! The system `ssh`: argv building (pure) and a runner that feeds stdin and captures output.
 //!
 //! Every call carries keepalives, so a session that a switch cuts (a VPN restarting under it)
-//! ends within seconds instead of hanging past a deadline. A fresh connection never joins or
-//! starts a multiplexed master, so it proves that a new login works.
+//! ends within seconds instead of hanging past a deadline; only a run's first login may take
+//! [`LOGIN_WAIT`]. A fresh connection never joins or starts a multiplexed master, so it proves that
+//! a new login works.
 
-use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
-use std::process::{ChildStdin, Command, Stdio};
-use std::thread::Scope;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use crate::child::{self, Limits, Output, Stderr};
 use crate::error::{Error, Result};
 
 /// `ssh`'s exit status when it could not connect or the connection broke.
 pub const UNREACHABLE: i32 = 255;
 
-const OPTIONS: [&str; 6] = [
-    "-o",
-    "ConnectTimeout=10",
-    "-o",
-    "ServerAliveInterval=5",
-    "-o",
-    "ServerAliveCountMax=3",
-];
+/// How long a login may take when the server holds it open until the operator has done something
+/// elsewhere, such as approving it in a browser. OpenSSH counts the time until it is logged in
+/// against the keepalive limits.
+pub const LOGIN_WAIT: Duration = Duration::from_secs(120);
+
+const KEEPALIVE_SECONDS: u64 = 5;
+/// Keepalives without an answer after which the connection counts as broken.
+const KEEPALIVES: u64 = 3;
+
+fn options(keepalives: u64) -> [String; 6] {
+    [
+        "-o".to_string(),
+        "ConnectTimeout=10".to_string(),
+        "-o".to_string(),
+        format!("ServerAliveInterval={KEEPALIVE_SECONDS}"),
+        "-o".to_string(),
+        format!("ServerAliveCountMax={keepalives}"),
+    ]
+}
+
 const FRESH: [&str; 4] = ["-o", "ControlMaster=no", "-o", "ControlPath=none"];
 const UNATTENDED: [&str; 2] = ["-o", "BatchMode=yes"];
 
@@ -30,6 +44,48 @@ const UNATTENDED: [&str; 2] = ["-o", "BatchMode=yes"];
 pub struct Target {
     pub address: String,
     pub user: Option<String>,
+}
+
+/// Whether ssh could not connect, or the connection broke.
+pub fn unreachable(output: &Output) -> bool {
+    output.code == Some(UNREACHABLE)
+}
+
+/// Whether ssh's messages say that there was no connection at all, so that a login that may ask for
+/// something would fail the same way. A login that ran out of time is one too: it was given all the time
+/// that the next would get.
+pub fn no_connection(stderr: &str) -> bool {
+    [
+        "Connection refused",
+        "Connection timed out",
+        "No route to host",
+        "Network is unreachable",
+        "Could not resolve hostname",
+    ]
+    .iter()
+    .any(|reason| stderr.contains(reason))
+        || stderr
+            .lines()
+            .any(|line| login_ran_out(line) || line.contains("Timeout, server "))
+}
+
+/// OpenSSH's words for a server that answered, and then did not finish the login. What the server itself
+/// wrote stands before them, on the same line when it has no end.
+fn login_ran_out(line: &str) -> bool {
+    line.contains("Connection to ") && line.ends_with(" timed out")
+}
+
+/// Why ssh could not log in, from its messages, without the address that the caller names.
+pub fn reason(stderr: &str) -> String {
+    let text = crate::ui::plain_text(stderr);
+    let last = text.lines().map(str::trim).rfind(|line| !line.is_empty());
+    let last = last.unwrap_or("ssh gave no reason");
+    match last.strip_prefix("ssh: connect to host ") {
+        Some(rest) => rest.split_once(": ").map_or(rest, |(_, why)| why),
+        None if login_ran_out(last) => "the login was not finished in time",
+        None => last,
+    }
+    .to_string()
 }
 
 /// Whether a call may use the operator's connection sharing.
@@ -42,41 +98,24 @@ pub enum Connection {
     /// A fresh one that fails instead of asking for a passphrase or a host key: several at once
     /// would ask on the same terminal.
     Unattended,
+    /// The first login of a run: a fresh one that may take [`LOGIN_WAIT`].
+    Login,
+    /// A [`Connection::Login`] that asks nothing on the terminal.
+    UnattendedLogin,
 }
 
-/// Where a command's stderr goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stderr {
-    /// The operator's terminal, so prompts and login URLs (a VPN's browser check) show at once.
-    Inherit,
-    Capture,
-}
-
-/// What a finished command printed. `code` is `None` when a signal ended it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Output {
-    pub code: Option<i32>,
-    pub stdout: String,
-    /// Empty unless captured.
-    pub stderr: String,
-}
-
-impl Output {
-    pub fn success(&self) -> bool {
-        self.code == Some(0)
-    }
-
-    /// ssh could not connect, or the connection broke.
-    pub fn unreachable(&self) -> bool {
-        self.code == Some(UNREACHABLE)
-    }
-
-    /// The exit status in words, for messages.
-    pub fn status(&self) -> String {
-        match self.code {
-            Some(code) => format!("exit status {code}"),
-            None => "killed by a signal".to_string(),
+impl Connection {
+    fn keepalives(self) -> u64 {
+        match self {
+            Connection::Login | Connection::UnattendedLogin => {
+                LOGIN_WAIT.as_secs() / KEEPALIVE_SECONDS
+            }
+            Connection::Shared | Connection::Fresh | Connection::Unattended => KEEPALIVES,
         }
+    }
+
+    fn may_ask(self) -> bool {
+        !matches!(self, Connection::Unattended | Connection::UnattendedLogin)
     }
 }
 
@@ -114,11 +153,11 @@ pub fn validate_user(user: &str) -> Result<()> {
 /// be parsed as an `ssh` option.
 pub fn argv(target: &Target, connection: Connection, remote: &[String]) -> Vec<String> {
     let mut argv = vec!["ssh".to_string()];
-    argv.extend(OPTIONS.map(str::to_string));
+    argv.extend(options(connection.keepalives()));
     if connection != Connection::Shared {
         argv.extend(FRESH.map(str::to_string));
     }
-    if connection == Connection::Unattended {
+    if !connection.may_ask() {
         argv.extend(UNATTENDED.map(str::to_string));
     }
     if let Some(user) = &target.user {
@@ -164,7 +203,7 @@ fn is_bare_ipv6(address: &str) -> bool {
 
 /// `NIX_SSHOPTS` for Nix's own ssh: the operator's value, then the same options as [`argv`].
 pub fn nix_sshopts(existing: Option<&str>) -> String {
-    let ours = OPTIONS.join(" ");
+    let ours = options(KEEPALIVES).join(" ");
     match existing.map(str::trim) {
         Some(existing) if !existing.is_empty() => format!("{existing} {ours}"),
         _ => ours,
@@ -174,9 +213,9 @@ pub fn nix_sshopts(existing: Option<&str>) -> String {
 /// Runs one remote command whose answer the run needs. A failed connection is an `Ok` output
 /// with [`UNREACHABLE`]; only a missing `ssh` is an error.
 ///
-/// The terminal's Ctrl-C reaches every process of its foreground group, so ssh ignores SIGINT
-/// (OpenSSH keeps an ignored SIGINT ignored): the remote command (a trial's `start`) runs to its
-/// end, and the run, which saw the Ctrl-C, decides what to undo. ssh stays in the terminal's
+/// The terminal's Ctrl-C, and the hang-up of a closed terminal, reach every process of its foreground
+/// group, so ssh ignores both (OpenSSH keeps an ignored signal ignored): the remote command (a trial's `start`) runs to its
+/// end, and the run, which saw the signal, decides what to undo. ssh stays in the terminal's
 /// process group, so its own prompts (a passphrase, a host key) still reach the terminal.
 pub fn run(
     target: &Target,
@@ -185,19 +224,41 @@ pub fn run(
     stdin: Option<&[u8]>,
     stderr: Stderr,
 ) -> Result<Output> {
-    let argv = argv(target, connection, remote);
-    let mut command = Command::new(&argv[0]);
-    command.args(&argv[1..]);
+    let mut command = command(target, connection, remote);
     // SAFETY: only `signal`, which is async-signal-safe, runs between fork and exec.
     unsafe {
         command.pre_exec(|| {
-            if libc::signal(libc::SIGINT, libc::SIG_IGN) == libc::SIG_ERR {
-                return Err(std::io::Error::last_os_error());
+            for signal in [libc::SIGINT, libc::SIGHUP] {
+                if libc::signal(signal, libc::SIG_IGN) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
             Ok(())
         });
     }
-    capture(command, "ssh", stdin, stderr)
+    let limits = Limits {
+        stops_with_belay: false,
+        ..Limits::default()
+    };
+    child::capture_within(command, "ssh", stdin, stderr, limits)
+}
+
+/// [`run`] for a command that changes nothing on the host, such as a build or the first look at it:
+/// Ctrl-C ends it.
+pub fn run_until_stopped(
+    target: &Target,
+    connection: Connection,
+    remote: &[String],
+    stderr: Stderr,
+) -> Result<Output> {
+    child::capture(command(target, connection, remote), "ssh", None, stderr)
+}
+
+fn command(target: &Target, connection: Connection, remote: &[String]) -> Command {
+    let argv = argv(target, connection, remote);
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]);
+    command
 }
 
 /// Which of a command's outputs a chunk came from.
@@ -209,18 +270,22 @@ pub enum Stream {
 
 /// Runs one remote command, handing its output to `sink` as it arrives. Returns its exit status,
 /// [`UNREACHABLE`] when ssh could not connect, or `None` when a signal ended it. Unlike [`run`],
-/// the terminal's Ctrl-C ends it: `belay exec` streams commands the operator may want to stop.
+/// the terminal's Ctrl-C ends it: `belay exec` streams commands the operator may want to stop. So does
+/// `stop`, once it is set.
 pub fn stream(
     target: &Target,
     connection: Connection,
     remote: &[String],
     stdin: Option<&[u8]>,
     sink: &(dyn Fn(Stream, &[u8]) + Sync),
+    stop: Option<&AtomicBool>,
 ) -> Result<Option<i32>> {
-    let argv = argv(target, connection, remote);
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdin(stdin_for(stdin))
+    let limits = Limits {
+        stop,
+        ..Limits::default()
+    };
+    let mut child = command(target, connection, remote)
+        .stdin(child::stdin_for(stdin))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -228,120 +293,26 @@ pub fn stream(
     let input = child.stdin.take();
     let out = child.stdout.take();
     let err = child.stderr.take();
-    let forward = |pipe: Option<&mut dyn Read>, stream: Stream| -> std::io::Result<()> {
-        let Some(pipe) = pipe else { return Ok(()) };
-        let mut buffer = [0u8; 8192];
-        loop {
-            match pipe.read(&mut buffer) {
-                Ok(0) => return Ok(()),
-                Ok(count) => sink(stream, &buffer[..count]),
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
-    };
-    let read = std::thread::scope(|scope| {
-        feed(scope, input, stdin, "ssh");
-        let errors = scope.spawn(move || {
-            let mut err = err;
-            forward(
-                err.as_mut().map(|pipe| pipe as &mut dyn Read),
-                Stream::Stderr,
-            )
+    let ended = AtomicBool::new(false);
+    let (waited, read) = std::thread::scope(|scope| {
+        child::feed(scope, input, stdin, "ssh");
+        let errors = scope.spawn(|| match err {
+            Some(mut pipe) => child::drain(&mut pipe, &ended, |bytes| sink(Stream::Stderr, bytes)),
+            None => Ok(()),
         });
-        let mut out = out;
-        let read = forward(
-            out.as_mut().map(|pipe| pipe as &mut dyn Read),
-            Stream::Stdout,
-        );
-        let errors = errors
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        read.and(errors)
+        let read = scope.spawn(|| match out {
+            Some(mut pipe) => child::drain(&mut pipe, &ended, |bytes| sink(Stream::Stdout, bytes)),
+            None => Ok(()),
+        });
+        let waited = child::wait(&mut child, limits);
+        ended.store(true, Ordering::Release);
+        let read = child::joined(read);
+        (waited, read.and(child::joined(errors)))
     });
-    let status = child
-        .wait()
-        .map_err(|source| Error::failed("waiting for `ssh` failed").with_source(source))?;
+    let (status, _) =
+        waited.map_err(|source| Error::failed("waiting for `ssh` failed").with_source(source))?;
     read.map_err(|source| Error::failed("reading `ssh`'s output failed").with_source(source))?;
     Ok(status.code())
-}
-
-/// Runs `command`, writing `stdin` (or nothing) to it and capturing stdout, and stderr when
-/// asked. `label` names the program in errors.
-pub fn capture(
-    mut command: Command,
-    label: &str,
-    stdin: Option<&[u8]>,
-    stderr: Stderr,
-) -> Result<Output> {
-    command
-        .stdin(stdin_for(stdin))
-        .stdout(Stdio::piped())
-        .stderr(match stderr {
-            Stderr::Inherit => Stdio::inherit(),
-            Stderr::Capture => Stdio::piped(),
-        });
-    let mut child = command
-        .spawn()
-        .map_err(|source| Error::failed(format!("cannot run `{label}`")).with_source(source))?;
-    let input = child.stdin.take();
-    let mut out = child.stdout.take();
-    let mut err = child.stderr.take();
-    let (stdout, stderr) = std::thread::scope(|scope| {
-        feed(scope, input, stdin, label);
-        let errors = scope.spawn(move || read_all(err.as_mut()));
-        let stdout = read_all(out.as_mut());
-        let stderr = errors
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        (stdout, stderr)
-    });
-    let status = child.wait().map_err(|source| {
-        Error::failed(format!("waiting for `{label}` failed")).with_source(source)
-    })?;
-    let read_failed =
-        |source| Error::failed(format!("reading `{label}`'s output failed")).with_source(source);
-    Ok(Output {
-        code: status.code(),
-        stdout: stdout.map_err(read_failed)?,
-        stderr: stderr.map_err(read_failed)?,
-    })
-}
-
-/// A pipe when there is input to write, else nothing.
-fn stdin_for(stdin: Option<&[u8]>) -> Stdio {
-    if stdin.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    }
-}
-
-/// Writes `bytes` to the child's stdin from its own thread. A program that exits without reading
-/// its input closes the pipe; that is its business, and its exit status tells what happened.
-fn feed<'scope, 'env>(
-    scope: &'scope Scope<'scope, 'env>,
-    pipe: Option<ChildStdin>,
-    bytes: Option<&'env [u8]>,
-    label: &'env str,
-) {
-    if let (Some(mut pipe), Some(bytes)) = (pipe, bytes) {
-        scope.spawn(move || {
-            if let Err(error) = pipe.write_all(bytes)
-                && error.kind() != std::io::ErrorKind::BrokenPipe
-            {
-                eprintln!("belay: writing to `{label}`'s stdin failed: {error}");
-            }
-        });
-    }
-}
-
-fn read_all(pipe: Option<&mut impl Read>) -> std::io::Result<String> {
-    let mut bytes = Vec::new();
-    if let Some(pipe) = pipe {
-        pipe.read_to_end(&mut bytes)?;
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(test)]

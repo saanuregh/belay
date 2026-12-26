@@ -31,7 +31,7 @@ the host at run time, in this order:
 
 | Method | Needs | How it protects |
 |---|---|---|
-| `counting` | systemd-boot with `boot.loader.systemd-boot.bootCounting.enable` | the new entry gets tries; a failed boot check marks it bad and reboots once |
+| `counting` | systemd-boot with `boot.loader.systemd-boot.bootCounting.enable` and a `configurationLimit` other than 1 | the new entry gets tries; a failed boot check marks it bad and reboots once |
 | `oneshot` | systemd-boot or Limine (UEFI), `boot.loader.efi.canTouchEfiVariables` | `LoaderEntryOneShot` boots the new entry once; the default stays old |
 | `grub-reboot` | GRUB, `/boot` a plain partition, no `boot.loader.grub.users` | GRUB's `next_entry` boots the new entry once; the default stays old |
 | `kexec` | only when chosen; no appended initrd secrets | loads the new kernel without touching `/boot` or the profile until the boot check passes |
@@ -60,6 +60,28 @@ tries the new system once, whether it comes from `belay restart`, `system.autoUp
 installed until the boot check passes: only `belay restart` boots the new system, and any other
 reboot starts the old one.
 
+The old system is what the boot loader starts by default at that moment, usually the last one you
+confirmed. It need not have booted itself: its kernel, initrd and other boot inputs must be those of
+the booted system. Otherwise the booted system becomes the default instead.
+systemd-boot lists only generations that exist, and of those the newest `configurationLimit`. When the old
+system or the new one is not one of them, for example because `nix-collect-garbage -d` deleted the old
+generations or another tool went back to an early one, belay makes both the newest generations, the new one last, so `nixos-rebuild list-generations` shows them again. With `counting` the
+same keeps a system in the menu that has started here, or that has the kernel of one. If the loader still
+starts another system by default than belay asked for, the deploy ends with exit 4, and `belay restart`
+refuses.
+
+belay records the staged system before it arms the entry. So a power cut at any moment leaves either
+the old system as the next boot, or a boot into the new one that is judged and can go back. While a
+system is staged, links in `/nix/var/nix/gcroots` (`belay-staged` and `belay-default`) keep it and the
+system to go back to from garbage collection.
+
+`configurationLimit = 1` leaves no room for the new system beside the old one; evaluation warns about it.
+
+- The one-time entry of a new system can never be armed. The limit of the old system counts: raise it to 2
+  or more in a deploy that needs no restart, before the next new kernel.
+- `counting` has nothing to go back to, so it resolves to `none`. `auto` takes `oneshot` there when it can,
+  because that at least keeps the old system the default.
+
 If the one-time entry cannot be armed (a full EFI variable store, a read-only `grubenv`), the
 system stays staged but unarmed: the default stays the old system, a warning says why, and
 `belay restart` tries to arm it again and refuses with exit 3 if it still cannot. `restart.when =
@@ -78,7 +100,8 @@ nothing.
 1. It clears any one-time entry, so a failure cannot loop.
 2. If a trial is pending, it records `skipped`.
 3. It runs the host's `belay.checks` until they pass, or until `belay.bootCheck.timeout` (300 s by
-   default). Checks with `required = false` are left out, and other failed units are logged, not
+   default), when a check that still runs counts as failed. A check may be `multi-user.target` or a
+   unit ordered after it, because the boot does not wait for the boot check. Checks with `required = false` are left out, and other failed units are logged, not
    fatal.
 4. If the booted system is the staged one and the checks pass, it commits it: profile, boot
    default, and a readback of the loader configuration.
@@ -102,9 +125,26 @@ checks with `required = false`, which only warn. If the host
 comes back on any other system than the one it should boot (the staged system, else the boot
 default), it reports that the new system failed and exits 4.
 
+## After a rollback
+
+A tool that uses the shim has already pointed the system profile at the new system. The rollback points
+it back and installs the boot loader of the old system. When systemd-boot's `configurationLimit` would
+leave the old system out of the menu, or a garbage collection deleted its generation, the rollback makes it
+the newest generation, as staging does. An old system that was only tested, as with `nixos-rebuild test`,
+gets no generation and does not become the boot default: the profile then stays, and the trial says that
+the rollback was not clean. The same goes for one that is not staged when belay cannot read what the boot
+loader starts, as on extlinux. When
+the old system is a specialisation, the profile goes back to its parent, the system that has it.
+
+The boot loader of the old system is not installed when its kernel or initrd has never booted here and
+another system is the default, because that would make them the default. The trial did not change the boot
+loader, which goes on to start the system it started before. The old system is installed even then when a
+tool made the new system the default before it switched to it, or when the default cannot be read and the
+old system is not staged.
+
 ## A failing rollback
 
 If the rollback itself cannot activate the old system and `belay.rollbackFailure = "reboot"` (the
-default), the host reboots once into the boot default, which is still the old system during a
-trial. When a system is staged, the rollback first clears the one-time entry and checks that the
-default is the old system; if it cannot prove that, it does not reboot and says why.
+default), the host reboots once into the old system, when that is the boot default. When a system is
+staged, the rollback first clears the one-time entry and checks that the default is the old system. If it
+cannot prove that, or when installing the old system's boot loader failed, it does not reboot and says why.

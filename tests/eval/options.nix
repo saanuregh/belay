@@ -95,6 +95,9 @@ let
     modules:
     !(builtins.tryEval (builtins.deepSeq (eval modules).system.build.toplevel.drvPath true)).success;
 
+  failedAssertions =
+    modules: map (a: a.message) (lib.filter (a: !a.assertion) (eval modules).assertions);
+
   enabledWith = extra: [
     {
       belay = {
@@ -185,8 +188,25 @@ let
     "wrapper and belay.json are written into the toplevel" =
       lib.hasInfix "$out/bin/belay-host" enabled.system.systemBuilderCommands
       && lib.hasInfix "$out/belay.json" enabled.system.systemBuilderCommands;
-    "package is on the system path" =
-      builtins.elem enabled.belay.package enabled.environment.systemPackages;
+    "a belay.package that has the command too is the command" =
+      let
+        whole = pkgs.runCommand "whole" { meta.mainProgram = "belay"; } "";
+        config = eval (enabledWith {
+          package = whole;
+        });
+      in
+      config.belay.command.package == whole;
+    "the command is on the system path, or the engine alone" =
+      builtins.elem enabled.belay.command.package enabled.environment.systemPackages
+      && (
+        let
+          without = eval (enabledWith {
+            command.enable = false;
+          });
+        in
+        builtins.elem without.belay.package without.environment.systemPackages
+        && !(builtins.elem without.belay.command.package without.environment.systemPackages)
+      );
     "deploy facts do not change the toplevel" =
       enabled.system.build.toplevel.drvPath == withDeploy.system.build.toplevel.drvPath;
     "deploy facts evaluate" =
@@ -247,6 +267,33 @@ let
     "refuses an activation timeout under 30 s" = refuses (enabledWith {
       activationTimeout = 10;
     });
+    "refuses a stable time that no trial can reach" =
+      refuses (enabledWith {
+        timeout = 60;
+        stableSeconds = 60;
+      })
+      && refuses (enabledWith {
+        stableSeconds = 40;
+        bootCheck.timeout = 40;
+      })
+      && !(refuses (enabledWith {
+        timeout = 60;
+        stableSeconds = 59;
+      }));
+    "refuses check and hook names that fit no unit name, and says which" =
+      let
+        messages = failedAssertions (enabledWith {
+          checks."my check".script = "true";
+          checks."a:b_c.d@e".script = "true";
+          # Names no unit of its own.
+          checks."any name".unit = "x.service";
+          hooks.afterRollback."tell/me".script = "true";
+        });
+      in
+      lib.length messages == 2
+      && lib.hasInfix "belay.checks.\"my check\"" (lib.head messages)
+      && lib.hasInfix "belay.hooks.afterRollback.\"tell/me\"" (lib.last messages)
+      && lib.all (lib.hasInfix "[A-Za-z0-9:_.@\\-]+") messages;
     "refuses remote shim confirm with autoUpgrade" = refuses [
       {
         belay = {
@@ -283,6 +330,40 @@ let
         boot.initrd.secrets."/etc/key" = null;
       }
     ];
+    "warns of a systemd-boot menu that cannot hold a new system beside the old one" =
+      let
+        warned =
+          systemdBoot: protection:
+          lib.any (lib.hasInfix "configurationLimit = 1")
+            (eval [
+              {
+                belay = {
+                  enable = true;
+                  boot = { inherit protection; };
+                };
+                boot.loader = {
+                  grub.enable = false;
+                  efi.canTouchEfiVariables = true;
+                  systemd-boot = {
+                    enable = true;
+                    configurationLimit = 1;
+                  }
+                  // systemdBoot;
+                };
+              }
+            ]).warnings;
+      in
+      warned { } "auto"
+      && warned { } "oneshot"
+      && !(warned { } "none")
+      && warned { bootCounting.enable = true; } "auto"
+      && warned { bootCounting.enable = true; } "counting"
+      && !(warned {
+        bootCounting.enable = true;
+        configurationLimit = 2;
+      } "auto")
+      && !(warned { configurationLimit = 2; } "auto")
+      && !(warned { configurationLimit = null; } "auto");
     "accepts grub-reboot on plain GRUB" =
       !(refuses (enabledWith {
         boot.protection = "grub-reboot";
@@ -333,6 +414,7 @@ pkgs.runCommand "belay-options" { nativeBuildInputs = [ pkgs.jq ]; } ''
     and .failedUnits == "fail" and .rollbackFailure == "reboot" and .bootProtection == "auto"
     and .bootCheckTimeout == 300 and .shimConfirm == "self" and .restartTriggers == {}
     and .bootLoader.efiSysMountPoint == "/boot"
+    and (.bootLoader | has("configurationLimit"))
     and .checks == [{"name":"app","required":true,"unit":"app.service"},{"name":"site","required":false,"unit":"belay-check-site.service"},{"name":"wan","required":true,"unit":"belay-check-wan.service"}]
     and .hooks == {"beforeTrial":["belay-hook-beforeTrial-snapshot.service"],"afterConfirm":[],"afterRollback":[]}
     and .switchBefore == [{"name":"settings","command":["sync-settings","--ask"]}]

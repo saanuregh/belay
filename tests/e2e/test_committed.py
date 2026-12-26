@@ -2,21 +2,22 @@
 `nix flake metadata` are real; the fakes stand in for the evaluation, the build and the hosts."""
 
 import re
+import shutil
 import subprocess
 import unittest
 
 from harness import (
     BELAY,
+    REMOTE,
     Run,
     belay,
     calls_in,
     deploying,
+    ended,
     git,
     prepared,
     repository,
-    summary,
 )
-from test import REMOTE
 
 
 def shell(script):
@@ -190,6 +191,32 @@ class Committed(unittest.TestCase):
         self.assertEqual(deploy.code, 0, deploy.err)
         self.assertEqual(sorted(deploy.files), ["flake.nix", "secrets/moved.yaml"])
 
+    def test_a_change_inside_a_submodule_refuses_the_host(self):
+        def with_submodule(repository):
+            other = repository.parent / "other"
+            shutil.copytree(repository, other)
+            git(
+                repository,
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "--quiet",
+                "add",
+                str(other),
+                "vendor",
+            )
+            git(repository, "commit", "-qm", "submodule")
+            return repository
+
+        hook = {**shell("echo new > vendor/flake.nix"), "mayChange": ["vendor"]}
+        deploy = Deploy(
+            "canary",
+            settings=committed(beforeBuild={"10": hook}),
+            prepare=with_submodule,
+        )
+        self.assertEqual(deploy.code, 3, deploy.err)
+        self.assertIn("Git submodule `vendor`", deploy.err)
+
     def test_a_file_that_was_only_touched_did_not_change(self):
         hook = shell("sleep 1.1; touch flake.nix")
         deploy = Deploy("canary", settings=committed(beforeBuild={"10": hook}))
@@ -235,10 +262,10 @@ class Committed(unittest.TestCase):
             },
         )
         self.assertEqual(deploy.code, 3, deploy.err)
-        rows = summary(deploy.run)
-        self.assertEqual(rows["canary"][2], "kept")
-        self.assertEqual(rows["web-1"][2], "refused")
-        self.assertEqual(rows["web-2"][2], "refused")
+        rows = ended(deploy.run)
+        self.assertEqual(rows["canary"].word, "switched")
+        self.assertEqual(rows["web-1"].word, "refused")
+        self.assertEqual(rows["web-2"].word, "refused")
         self.assertIn("was already changed during this run", deploy.err)
         self.assertEqual(deploy.files["secrets/gw.yaml"], "new\n")
 
@@ -285,7 +312,7 @@ class Committed(unittest.TestCase):
         breaks = shell("echo broken > $BELAY_RUN_DIR/.belay/index")
         deploy = Deploy("canary", settings=committed(afterRun={"10": breaks}))
         self.assertEqual(deploy.code, 0, deploy.err)
-        self.assertEqual(summary(deploy.run)["canary"][2], "kept")
+        self.assertEqual(ended(deploy.run)["canary"].word, "switched")
         self.assertIn("warning: ", deploy.err)
 
     def test_the_commit_is_fixed_before_the_hosts_are_read(self):

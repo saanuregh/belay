@@ -27,25 +27,31 @@ pub fn confirm_unit(id: &str) -> Result<i32, Error> {
         && !matches!(state.phase, Phase::AwaitingConfirm | Phase::Confirming)
     {
         eprintln!(
-            "belay-host: trial {id} is not healthy yet ({:?})",
-            state.phase
+            "belay-host: trial {id} is not healthy yet ({})",
+            crate::name(&state.phase)
         );
         return Ok(exit::PENDING);
+    }
+    // A rollback that could not create the decision link, because /run was full, ran without it.
+    let rollback = systemd::show(&units::rollback_service(id), &["SubState"])?;
+    let state_of = rollback.get("SubState").map_or("", String::as_str);
+    if !matches!(state_of, "dead" | "condition") {
+        eprintln!(
+            "belay-host: trial {id} is being rolled back or was ({state_of}); not confirming"
+        );
+        return Ok(exit::FAILED);
     }
     match dir.claim(DecisionLink::Confirmed)? {
         None | Some(DecisionLink::Confirmed) => {}
         Some(held) => {
-            eprintln!("belay-host: trial {id} is already decided ({held:?}); not confirming");
+            eprintln!(
+                "belay-host: trial {id} is already decided ({}); not confirming",
+                crate::name(&held)
+            );
             return Ok(exit::FAILED);
         }
     }
-    // Won: a timer that fires now finds the link and skips its rollback.
-    if let Err(error) = systemd::stop(&[
-        &units::rollback_activation_timer(id),
-        &units::rollback_confirm_timer(id),
-    ]) {
-        eprintln!("belay-host: {error}");
-    }
+    dir.stop_timers();
     let mut record = ConfirmRecord {
         exit: exit::OK,
         message: None,
@@ -56,7 +62,7 @@ pub fn confirm_unit(id: &str) -> Result<i32, Error> {
             Err(error) => {
                 record.exit = exit::NEEDS_HUMAN;
                 record.message = Some(format!(
-                    "{} runs but is not the boot default: {error}",
+                    "{} runs but could not be kept for the next boot: {error}",
                     state.new
                 ));
             }

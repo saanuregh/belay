@@ -3,10 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use belay_host::Error;
-use belay_host::boot::{self, STAGED_FILE, Staged};
 use belay_host::checks::{CheckKind, CheckState};
 use belay_host::config::BelayConfig;
 use belay_host::decide::stable_for;
@@ -28,8 +27,7 @@ pub fn host(result: ResultKind) -> Result<Report, Error> {
     let booted = realpath("/run/booted-system").unwrap_or_default();
     let boot_default = boot_default();
     // A staged system is what a restart is owed to, though the default stays old meanwhile.
-    let staged: Option<Staged> = boot::read_record(STAGED_FILE).ok().flatten();
-    let target = staged
+    let target = loader::staged()
         .map(|staged| staged.system)
         .or_else(|| boot_default.clone())
         .unwrap_or_else(|| running.clone());
@@ -135,11 +133,7 @@ pub fn status(wait: bool) -> Result<(Report, i32), Failure> {
     let Some(dir) = TrialDir::latest()? else {
         return Ok((host(ResultKind::Ok)?, exit::OK));
     };
-    let (state, files) = if wait {
-        dir.wait()?
-    } else {
-        (dir.state()?, dir.files()?)
-    };
+    let (state, files) = if wait { dir.wait()? } else { dir.standing()? };
     let mut report = trial(&dir, &state, &files)?;
     report.result = ResultKind::Ok;
     let code = if wait {
@@ -174,14 +168,14 @@ pub fn check() -> Result<(Report, i32, Vec<String>), Failure> {
         return Ok((report, code, Vec::new()));
     }
     let config = BelayConfig::read(Path::new("/run/current-system"))?;
-    // A trial waits for the lock, so a check that hangs must not hold it for good.
-    let limit = Duration::from_secs(config.boot_check_timeout);
-    let (samples, outputs) = worker::sample(&config.checks, None, Some(limit));
+    // A trial waits for the lock, so checks that hang must not hold it for good.
+    let deadline = Instant::now() + Duration::from_secs(config.boot_check_timeout);
+    let (samples, outputs) = worker::sample(&config.checks, None, Some(deadline));
     let mut lines = Vec::new();
     let (mut failed, mut pending) = (false, false);
     for sample in &samples {
         let report = sample.report();
-        let state = format!("{:?}", report.state).to_lowercase();
+        let state = crate::name(&report.state);
         let mut line = format!("{} ({}): {state}", report.name, report.unit);
         if let Some(message) = report.message {
             line.push_str(&format!(": {message}"));

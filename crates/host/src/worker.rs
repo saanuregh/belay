@@ -13,12 +13,12 @@ use belay_host::Error;
 use belay_host::checks::{self, CheckKind, CheckSample, CheckState};
 use belay_host::config::{BelayConfig, CheckConfig, FailedUnits};
 use belay_host::decide::{Activation, Decision, Observations, decide, newly_failed, next_window};
-use belay_host::script::{self, Transient};
+use belay_host::script::{self, TimerKind, Transient};
 use belay_host::state::TrialState;
 use belay_protocol::{ConfirmMode, DecisionLink, Goal, Phase, Refusal, RefusalReason, units};
 
 use crate::systemd;
-use crate::trial::{TrialDir, switch_command};
+use crate::trial::{TrialDir, move_timer, start_timer, switch_command};
 
 const ROUND: Duration = Duration::from_secs(2);
 
@@ -75,6 +75,12 @@ pub fn worker(id: &str) -> Result<i32, Error> {
         if let Err(output) = run_hooks(&before) {
             return refuse(&dir, state, RefusalReason::BeforeTrialHook, output);
         }
+        // Until here the timer allowed for the longest the hooks may take.
+        if !before.is_empty()
+            && let Err(error) = move_timer(id, TimerKind::Activation, config.activation_timeout)
+        {
+            eprintln!("belay-host: {error}; the activation timer keeps its later deadline");
+        }
         let status = switch_command(&state.new, "test", &state.environment)
             .status()
             .map_err(|source| Error::Command {
@@ -104,7 +110,7 @@ pub fn worker(id: &str) -> Result<i32, Error> {
         );
     }
     // The confirm timer is active before the activation timer stops, so a timer always runs.
-    systemd::systemctl(&["start", "--", &units::rollback_confirm_timer(id)])?;
+    start_timer(id, TimerKind::Confirm, state.timeout)?;
     systemd::stop(&[&units::rollback_activation_timer(id)])?;
     state.phase = Phase::Checking;
     dir.write_state(&state)?;
@@ -120,14 +126,16 @@ pub fn worker(id: &str) -> Result<i32, Error> {
         } else {
             (Vec::new(), BTreeMap::new())
         };
-        let failed = match systemd::failed_units() {
-            Ok(failed) => failed,
+        let (new_failed, unlisted) = match systemd::failed_units() {
+            Ok(failed) => {
+                let new = newly_failed(&state.failed_before, &optional, &failed);
+                (Some(new), None)
+            }
             Err(error) => {
-                eprintln!("belay-host: {error}; judging this round without failed units");
-                Vec::new()
+                eprintln!("belay-host: {error}; this round does not count as healthy");
+                (None, Some(error))
             }
         };
-        let new_failed = newly_failed(&state.failed_before, &optional, &failed);
         let observations = Observations {
             activation: activation.clone(),
             checks: samples,
@@ -142,9 +150,15 @@ pub fn worker(id: &str) -> Result<i32, Error> {
             .map(CheckSample::report)
             .collect();
         write_outputs(&dir, &outputs)?;
+        let new_failed = new_failed.unwrap_or_default();
         if !acted {
-            state.message = (state.failed_units == FailedUnits::Warn && !new_failed.is_empty())
-                .then(|| format!("units failed during the trial: {}", new_failed.join(", ")));
+            state.message = match unlisted {
+                Some(error) => Some(format!(
+                    "not healthy while the failed units are not known: {error}"
+                )),
+                None => (state.failed_units == FailedUnits::Warn && !new_failed.is_empty())
+                    .then(|| format!("units failed during the trial: {}", new_failed.join(", "))),
+            };
         }
         match decision {
             _ if acted => {}
@@ -170,9 +184,6 @@ pub fn worker(id: &str) -> Result<i32, Error> {
                 dir.write_state(&state)?;
                 systemd::start_no_block(&units::rollback_service(id))?;
                 acted = true;
-            }
-            Decision::Fail(reason) => {
-                return refuse(&dir, state, RefusalReason::InitInterface, reason);
             }
         }
         dir.write_state(&state)?;
@@ -200,24 +211,22 @@ pub fn confirm_unit_args(state: &TrialState, wait: bool) -> Vec<String> {
 }
 
 /// Ends a trial before anything was activated, or with nothing to undo: claims the decision so
-/// no timer rolls back, and records the refusal.
+/// no timer rolls back, and records the refusal. When the claim fails, the timer still runs and
+/// rolls back.
 fn refuse(
     dir: &TrialDir,
     mut state: TrialState,
     reason: RefusalReason,
     output: String,
 ) -> Result<i32, Error> {
-    let id = &state.id;
-    systemd::stop(&[
-        &units::rollback_activation_timer(id),
-        &units::rollback_confirm_timer(id),
-    ])?;
     if let Some(held) = dir.claim(DecisionLink::RollingBack)? {
         eprintln!(
-            "belay-host: the trial was already decided ({held:?}); not recording the refusal"
+            "belay-host: the trial was already decided ({}); not recording the refusal",
+            crate::name(&held)
         );
         return Ok(0);
     }
+    dir.stop_timers();
     eprintln!("belay-host: refused: {output}");
     state.message = Some("nothing was activated".into());
     let mut keep_failed = false;
@@ -259,17 +268,18 @@ fn refuse(
 }
 
 /// One round of these checks. A oneshot check is started again and its output kept; while it runs,
-/// the file `running` names its unit. One that still runs after `limit` is pending.
+/// the file `running` names its unit. One that still runs at `deadline`, one time for all of them, is
+/// pending.
 pub fn sample(
     checks: &[CheckConfig],
     running: Option<&Path>,
-    limit: Option<Duration>,
+    deadline: Option<Instant>,
 ) -> (Vec<CheckSample>, BTreeMap<String, String>) {
     let mut samples = Vec::new();
     let mut outputs = BTreeMap::new();
     for check in checks {
         let mut output = String::new();
-        let sampled = sample_one(check, running, limit, &mut output);
+        let sampled = sample_one(check, running, deadline, &mut output);
         samples.push(sampled.unwrap_or_else(|message| CheckSample {
             name: check.name.clone(),
             unit: check.unit.clone(),
@@ -298,11 +308,12 @@ impl Drop for RunningCheckGuard<'_> {
 fn sample_one(
     check: &CheckConfig,
     running: Option<&Path>,
-    limit: Option<Duration>,
+    deadline: Option<Instant>,
     output: &mut String,
 ) -> Result<CheckSample, String> {
     let unit = check.unit.as_str();
     let mut properties = systemd::show(unit, checks::PROPERTIES).map_err(|e| e.to_string())?;
+    let mut ended = true;
     if checks::kind(&properties) == CheckKind::Rerun {
         // Clears an earlier failure and the start limit, so neither decides this round.
         reset_failed(unit);
@@ -312,7 +323,7 @@ fn sample_one(
         }
         let _guard = RunningCheckGuard(running);
         let cursor = systemd::journal_cursor();
-        systemd::start_and_wait(unit, limit).map_err(|e| e.to_string())?;
+        ended = systemd::start_and_wait(unit, deadline).map_err(|e| e.to_string())?;
         if let Some(cursor) = cursor {
             *output = systemd::journal_since(unit, &cursor);
         }
@@ -321,7 +332,12 @@ fn sample_one(
         reset_failed(unit);
         properties = shown.map_err(|e| e.to_string())?;
     }
-    checks::sample(&check.name, unit, &properties)
+    let mut sample = checks::sample(&check.name, unit, &properties)?;
+    if !ended && sample.passed() {
+        // A unit that has not even started looks like one that passed.
+        sample.state = CheckState::Pending(format!("{unit} did not end in time"));
+    }
+    Ok(sample)
 }
 
 fn reset_failed(unit: &str) {

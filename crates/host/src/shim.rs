@@ -138,6 +138,24 @@ struct Shim<'a> {
 }
 
 impl Shim<'_> {
+    /// Takes the engine lock and then looks for a pending trial, so none can start while it is held.
+    /// `None`, and the refusal told, when there is one.
+    fn hold_engine(&self) -> Result<Option<fs::File>, Failure> {
+        let lock = trial::engine_lock().map_err(Failure::before_change)?;
+        let pending = systemd::pending()?;
+        if pending.is_empty() {
+            return Ok(Some(lock));
+        }
+        eprintln!(
+            "belay: refusing {}: a belay trial is pending:\n  {}\nWait for it to settle, confirm \
+             it (belay-host confirm --id ID) or roll it back (belay-host rollback); {} bypasses belay.",
+            self.args.first().map_or("", String::as_str),
+            pending.join("\n  "),
+            self.toplevel.join(DIRECT).display()
+        );
+        Ok(None)
+    }
+
     /// Replaces this process with the real program and the caller's arguments and environment.
     fn direct(&self) -> Failure {
         let program = self.toplevel.join(DIRECT);
@@ -175,17 +193,9 @@ fn shim(args: &[String]) -> Result<i32, Failure> {
     };
     use_engine_path(shim.caller_path.as_ref());
 
-    let pending = systemd::pending()?;
-    if !pending.is_empty() {
-        eprintln!(
-            "belay: refusing {}: a belay trial is pending:\n  {}\nWait for it to settle, confirm \
-             it (belay-host confirm --id ID) or roll it back (belay-host rollback); {} bypasses belay.",
-            action.unwrap_or_default(),
-            pending.join("\n  "),
-            shim.toplevel.join(DIRECT).display()
-        );
+    let Some(lock) = shim.hold_engine()? else {
         return Ok(exit::FAILED);
-    }
+    };
     // `boot` keeps a changed system for the next boot without activating it.
     let Some(goal) = goal else {
         if let Some(code) = crate::loader::shim_boot(&shim.toplevel)? {
@@ -201,7 +211,7 @@ fn shim(args: &[String]) -> Result<i32, Failure> {
     let interface_changed =
         interface(Path::new("/run/current-system"))? != interface(&shim.toplevel)?;
     let running_and_staged = trial::running()? == new
-        && crate::loader::staged().is_some_and(|staged| staged.system == new);
+        && crate::loader::staged().is_some_and(|staged| staged.holds(&new));
     match switch_step(goal, interface_changed, running_and_staged) {
         SwitchStep::Trial => {}
         SwitchStep::NextBoot => return next_boot(&shim.toplevel),
@@ -212,8 +222,10 @@ fn shim(args: &[String]) -> Result<i32, Failure> {
         SwitchStep::Direct => return Err(shim.direct()),
     }
 
+    // `start` takes it again, and would wait for this process for ever.
+    drop(lock);
     let confirm = BelayConfig::read(&shim.toplevel)?.shim_confirm;
-    let (start_from, specialisation) = match trial::parent_of(&shim.toplevel) {
+    let (start_from, specialisation) = match trial::profile::parent_of(&shim.toplevel) {
         Some((parent, name)) => (parent, Some(name)),
         None => (shim.toplevel.clone(), None),
     };
@@ -232,7 +244,12 @@ fn shim(args: &[String]) -> Result<i32, Failure> {
             return Ok(exit::OK);
         }
         // The init interface changed after the shim looked.
-        ResultKind::NeedsReboot => return next_boot(&shim.toplevel),
+        ResultKind::NeedsReboot => {
+            let Some(_lock) = shim.hold_engine()? else {
+                return Ok(exit::FAILED);
+            };
+            return next_boot(&shim.toplevel);
+        }
         _ => {
             if let Some(refusal) = &report.refusal {
                 eprintln!("{}", refusal.output);
@@ -270,7 +287,8 @@ fn shim(args: &[String]) -> Result<i32, Failure> {
 }
 
 /// A `switch` whose init interface changed: nothing is activated, and the new system is kept for
-/// the next boot as `boot` would keep it. Exit 100, as the real program asks for a reboot.
+/// the next boot as `boot` would keep it, with the engine lock held. Exit 100, as the real program
+/// asks for a reboot.
 fn next_boot(toplevel: &Path) -> Result<i32, Failure> {
     let new = toplevel.to_string_lossy().into_owned();
     let kept = crate::loader::keep(
@@ -335,6 +353,8 @@ fn explain(state: &TrialState, files: &TrialFiles) {
                 state.new
             );
         }
+        // The message has said why the new system is not kept as asked.
+        Phase::Confirmed if files.confirm.as_ref().is_some_and(|c| c.exit != exit::OK) => {}
         Phase::Confirmed => eprintln!("belay: trial {id} kept {}", state.new),
         Phase::RolledBack if state.refusal.is_some() => {
             if let Some(refusal) = &state.refusal {
@@ -350,14 +370,13 @@ fn explain(state: &TrialState, files: &TrialFiles) {
                 eprintln!("belay: trial {id} rolled back to {}", state.old);
             }
             record => eprintln!(
-                "belay: trial {id} was rolled back to {}, but not cleanly (exit {:?}, failed \
-                 units: {:?}); check the host with belay-host status",
+                "belay: trial {id} was rolled back to {}, but not cleanly ({}); check the host \
+                 with belay-host status",
                 state.old,
-                record.as_ref().and_then(|r| r.exit),
-                record
-                    .as_ref()
-                    .map(|r| r.failed_units.clone())
-                    .unwrap_or_default()
+                record.as_ref().map_or_else(
+                    || "it left no record".to_string(),
+                    |record| crate::rollback_trouble(&record.report())
+                )
             ),
         },
         phase => eprintln!("belay: trial {id} is {}", crate::name(&phase)),
@@ -430,6 +449,7 @@ mod tests {
             } else {
                 Phase::Checking
             },
+            timeout: 180,
             stable_seconds: 15,
             failed_units: FailedUnits::Fail,
             failed_before: vec![],

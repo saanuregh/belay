@@ -22,7 +22,7 @@ def pending(host, address=None):
     """The fixture hosts, with a trial on `host` that awaits its confirm."""
     fixture = deploying()
     fixture[address or host]["engine"] = answer(
-        75, trial=trial(host, "awaiting-confirm")
+        0, trial=trial(host, "awaiting-confirm")
     )
     return fixture
 
@@ -41,7 +41,7 @@ class Status(unittest.TestCase):
         self.assertEqual(
             [line.split()[0] for line in lines[1:]], ["canary", "web-1", "gw"]
         )
-        self.assertIn("switch in progress: awaiting-confirm, 120 s left", lines[1])
+        self.assertIn("on trial: waiting for confirm · rolls back in 2m 00s", lines[1])
         self.assertIn("not on belay yet", lines[2])
         self.assertNotIn(TRIAL_ID, run.out)
         self.assertEqual(sudo_calls(run), [])
@@ -101,9 +101,10 @@ class Status(unittest.TestCase):
     def test_an_unreachable_host_fails_the_status_and_hides_no_other(self):
         run = belay("status", fixture=hosts(web_2={"unreachable": True}))
         self.assertEqual(run.code, 1, run.err)
-        self.assertIn("cannot reach web-2", run.err)
         lines = {line.split()[0]: line for line in run.out.splitlines()}
-        self.assertTrue(lines["web-2"].endswith("unreachable"), run.out)
+        self.assertTrue(
+            lines["web-2"].endswith("unreachable: Connection refused"), run.out
+        )
         self.assertIn("gw", lines)
 
 
@@ -157,6 +158,30 @@ class Confirm(unittest.TestCase):
         self.assertEqual(run.code, 0, run.err)
         self.assertEqual({c["address"] for c in run.ssh()}, {"192.168.1.1"})
 
+    def test_a_confirm_without_an_answer_is_looked_into(self):
+        def confirm(*after):
+            fixture = pending("web-1")
+            fake = fixture["web-1"]["trial"]
+            fake["confirm"] = {"exit": 255, "stderr": "Connection reset"}
+            fake["status"]["confirm"] = list(after)
+            return belay("confirm", "web-1", fixture=fixture)
+
+        run = confirm(answer(0, trial=trial("web-1", "confirmed", seconds_left=None)))
+        self.assertEqual(run.code, 0, run.err)
+        self.assertIn("web-1: kept", run.out)
+        run = confirm(answer(0, trial=trial("web-1", "awaiting-confirm")))
+        self.assertEqual(run.code, 3, run.err)
+        self.assertIn("not confirmed", run.err)
+
+    def test_a_host_that_forgot_the_trial_is_not_silent(self):
+        fixture = pending("web-1")
+        fake = fixture["web-1"]["trial"]
+        fake["confirm"] = {"exit": 255, "stderr": "Connection reset"}
+        fake["status"]["confirm"] = [answer(0, boot_id="b2")]
+        run = belay("confirm", "web-1", fixture=fixture)
+        self.assertEqual(run.code, 4, run.err)
+        self.assertIn("is gone from the host", run.out)
+
     def test_nothing_to_confirm_is_refused(self):
         fixture = deploying()
         fixture["web-1"]["engine"] = answer(0)
@@ -173,7 +198,7 @@ class Rollback(unittest.TestCase):
         [(_, _, command, call)] = engine_calls(run, "rollback")
         self.assertEqual(command[0], f"{new('web-1')}/bin/belay-host")
         self.assertIn("ControlPath=none", call["options"])
-        self.assertIn("/nix/store/r", run.out)
+        self.assertIn("rolled back; runs the old system", run.out)
 
     def test_a_degraded_rollback_needs_a_human(self):
         fixture = pending("web-1")
@@ -216,6 +241,16 @@ class Exec(unittest.TestCase):
         self.assertEqual(sudo_calls(run), [])
         self.assertEqual(run.argv("pw"), [])
         self.assertIn("failing on purpose", run.err)
+        self.assertNotIn("▸", run.err)
+
+    def test_names_each_of_several_hosts_beside_the_output(self):
+        run = belay("exec", "web-1", "web-2", "--", "fail", "5", fixture=hosts())
+        self.assertEqual(run.code, 5, run.err)
+        self.assertEqual(run.out, "")
+        said = [line for line in run.err.splitlines() if "web-" in line]
+        self.assertEqual(
+            said, ["▸ web-1", "✗ web-1 exited 5", "▸ web-2", "✗ web-2 exited 5"]
+        )
 
 
 class Check(unittest.TestCase):
@@ -262,6 +297,16 @@ class Check(unittest.TestCase):
         self.assertEqual(line["host"], "web-1")
         self.assertEqual(line["exit"], 0)
         self.assertEqual(line["checks"][0]["name"], "web")
+
+    def test_a_check_without_a_report_has_its_json_line(self):
+        fixture = deploying()
+        fixture["web-1"]["engine"] = answer(0)
+        fixture["web-1"]["trial"]["check"] = {"exit": 1, "stderr": "sudo: no"}
+        run = belay("check", "web-1", "--json", fixture=fixture)
+        self.assertEqual(run.code, 4, run.err)
+        [line] = [json.loads(line) for line in run.out.splitlines()]
+        self.assertEqual((line["type"], line["host"]), ("check", "web-1"))
+        self.assertIn("no report", line["error"])
 
     def test_refuses_host_without_engine(self):
         run = belay("check", "web-1", fixture=deploying())

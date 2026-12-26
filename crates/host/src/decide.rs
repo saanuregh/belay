@@ -1,6 +1,6 @@
 //! The pure trial decision: from the trial's state and one round of observations, whether to wait,
-//! keep the system, roll back, or give up with nothing to undo. Time is monotonic; the confirm
-//! deadline is the confirm timer itself, so it never appears here.
+//! keep the system or roll back. Time is monotonic; the confirm deadline is the confirm timer
+//! itself, so it never appears here.
 
 use std::time::Duration;
 
@@ -8,21 +8,15 @@ use crate::checks::{CheckKind, CheckSample, CheckState};
 use crate::config::FailedUnits;
 use crate::state::{Baseline, StabilityWindow, TrialState};
 
-/// `switch-to-configuration` exit statuses.
-const EXIT_INIT_INTERFACE: i32 = 100;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Wait,
     Healthy,
     RollBack(String),
-    /// Nothing was activated, so there is nothing to undo; report `needs-reboot`.
-    Fail(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Activation {
-    Running,
     Exited(i32),
     Killed,
 }
@@ -31,8 +25,9 @@ pub enum Activation {
 pub struct Observations {
     pub activation: Activation,
     pub checks: Vec<CheckSample>,
-    /// Failed units that were not failed when the trial started ([`newly_failed`]).
-    pub new_failed_units: Vec<String>,
+    /// Failed units that were not failed when the trial started ([`newly_failed`]); `None` when
+    /// systemd did not list them, so the round cannot count as healthy.
+    pub new_failed_units: Option<Vec<String>>,
     /// Monotonic time of this round.
     pub now_mono: Duration,
 }
@@ -41,15 +36,8 @@ pub struct Observations {
 /// the state for the next round.
 pub fn decide(state: &TrialState, obs: &Observations) -> Decision {
     match obs.activation {
-        Activation::Running => return Decision::Wait,
         Activation::Killed => return Decision::RollBack("activation was killed".into()),
         Activation::Exited(0) => {}
-        Activation::Exited(EXIT_INIT_INTERFACE) => {
-            return Decision::Fail(
-                "the init interface changed; nothing was activated, the new system needs a reboot"
-                    .into(),
-            );
-        }
         Activation::Exited(code) => {
             return Decision::RollBack(format!("activation exited with status {code}"));
         }
@@ -65,6 +53,7 @@ pub fn decide(state: &TrialState, obs: &Observations) -> Decision {
     let failed: Vec<&str> = obs
         .new_failed_units
         .iter()
+        .flatten()
         .filter(|unit| !obs.checks.iter().any(|check| &check.unit == *unit))
         .map(String::as_str)
         .collect();
@@ -85,14 +74,17 @@ pub fn decide(state: &TrialState, obs: &Observations) -> Decision {
     }
 }
 
-/// The stability window after this round: none while activation runs or any check does not pass;
-/// it starts again when a long-running check's `NRestarts` or `ActiveEnterTimestampMonotonic`
+/// The stability window after this round: none while any check does not pass or the failed units are
+/// not known; it starts again when a long-running check's `NRestarts` or `ActiveEnterTimestampMonotonic`
 /// differs from the window's start.
 pub fn next_window(
     previous: Option<&StabilityWindow>,
     obs: &Observations,
 ) -> Option<StabilityWindow> {
-    if obs.activation != Activation::Exited(0) || !obs.checks.iter().all(CheckSample::passed) {
+    if obs.activation != Activation::Exited(0)
+        || obs.new_failed_units.is_none()
+        || !obs.checks.iter().all(CheckSample::passed)
+    {
         return None;
     }
     let baselines: Vec<Baseline> = obs

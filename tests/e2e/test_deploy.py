@@ -1,22 +1,21 @@
 """End-to-end tests of `belay deploy` against the stubs and a fake engine (harness.py): the run
-order, waves, check messages, confirms, interrupts and the JSON output."""
+order, waves, check messages, confirms and the JSON output."""
 
 import json
 import os
-import signal
-import subprocess
+import tempfile
 import time
 import unittest
+from pathlib import Path
 
 from harness import (
     ALL,
-    BELAY,
     TOPLEVELS,
     TRIAL_ID,
     answer,
     belay,
-    calls_in,
     deploying,
+    ended,
     engine,
     engine_calls,
     hook,
@@ -25,10 +24,9 @@ from harness import (
     inventory,
     is_engine,
     new,
-    prepared,
-    repository,
+    on_terminal,
+    rolled_back,
     settings,
-    summary,
     trial,
 )
 
@@ -53,11 +51,11 @@ class RunOrder(unittest.TestCase):
             ),
         )
         self.assertEqual(run.code, 0, run.err)
-        rows = summary(run)
+        rows = ended(run)
         self.assertEqual(sorted(rows), sorted(ALL))
         for host in ALL:
-            self.assertEqual(rows[host][2], "kept", run.out)
-            self.assertEqual(rows[host][4:], ["new", "new"], run.out)
+            self.assertEqual(rows[host].word, "switched", run.out)
+            self.assertEqual(rows[host][2:4], ("new", "new"), run.out)
 
         programs = [call["program"] for call in run.calls]
         first_ssh = programs.index("ssh")
@@ -198,7 +196,7 @@ class RunOrder(unittest.TestCase):
         run = belay("deploy", "canary", fixture=deploying(canary=fake))
         self.assertEqual(run.code, 0, run.err)
         self.assertEqual(engine_calls(run, "confirm"), [])
-        self.assertEqual(summary(run)["canary"][2], "unchanged")
+        self.assertEqual(ended(run)["canary"].word, "unchanged")
 
     def test_a_busy_host_is_refused(self):
         fake = engine(
@@ -235,7 +233,7 @@ class RunOrder(unittest.TestCase):
         self.assertEqual(len(starts), 2)
         self.assertEqual(starts[1][2][starts[1][2].index("--goal") + 1], "boot")
         self.assertEqual(run.code, 0, run.err)
-        self.assertEqual(summary(run)["canary"][3], "needed")
+        self.assertEqual(ended(run)["canary"].word, "restart needed")
         self.assertEqual(engine_calls(run, "confirm"), [])
 
     def test_a_trial_that_needs_a_reboot_is_staged_for_the_next_boot(self):
@@ -250,7 +248,7 @@ class RunOrder(unittest.TestCase):
             "deploy", "canary", "--restart", "never", fixture=deploying(canary=fake)
         )
         self.assertEqual(run.code, 0, run.err)
-        self.assertEqual(summary(run)["canary"][3], "needed")
+        self.assertEqual(ended(run)["canary"].word, "restart needed")
         self.assertEqual(engine_calls(run, "confirm"), [])
 
     def test_goal_boot_owes_the_restart_the_engine_reports(self):
@@ -266,8 +264,21 @@ class RunOrder(unittest.TestCase):
             "deploy", "canary", "--goal", "boot", fixture=deploying(canary=fake)
         )
         self.assertEqual(run.code, 0, run.err)
-        self.assertEqual(summary(run)["canary"][3], "needed")
-        self.assertIn("restart needed (the next system never ran)", run.out)
+        self.assertEqual(ended(run)["canary"].word, "restart needed")
+        self.assertIn("the next system never ran", run.out)
+
+    def test_a_boot_goal_that_broke_promises_no_timer(self):
+        # `--goal boot` runs no trial, so nothing on the host would undo it.
+        lost = {"exit": 255, "stderr": "Connection reset"}
+        for start in (lost, {"exit": 4, "stderr": "cannot install the boot loader"}):
+            fake = engine("canary", start=start)
+            run = belay(
+                "deploy", "canary", "--goal", "boot", fixture=deploying(canary=fake)
+            )
+            self.assertEqual(run.code, 4, run.err)
+            self.assertIn("no timer undoes this", run.out)
+            self.assertNotIn("own timer", run.out)
+            self.assertNotIn("its timer", run.out)
 
 
 def staged_fields(host):
@@ -302,12 +313,29 @@ STUCK_CHECK = {
 
 
 class CheckMessages(unittest.TestCase):
+    def test_what_a_host_says_cannot_draw_on_the_terminal(self):
+        hostile = {
+            "name": "web",
+            "unit": "web.service",
+            "state": "passed",
+            "message": "ok\x1b[2K\x1b[1A\x1b]0;title\x07 \x1b[32mdone",
+        }
+        status = answer(0, trial=trial("canary", "awaiting-confirm", checks=[hostile]))
+        run = belay(
+            "deploy",
+            "canary",
+            fixture=deploying(canary=engine("canary", statuses=[status])),
+        )
+        self.assertEqual(run.code, 0, run.err)
+        self.assertIn("check web: ok done", run.err)
+        self.assertNotIn("\x1b", run.out + run.err)
+
     def test_a_kept_trial_shows_what_its_checks_said(self):
         fake = engine(
             "web-1",
             statuses=[
                 answer(
-                    75, trial=trial("web-1", "awaiting-confirm", checks=[WARNING_CHECK])
+                    0, trial=trial("web-1", "awaiting-confirm", checks=[WARNING_CHECK])
                 )
             ],
         )
@@ -341,9 +369,9 @@ class Waves(unittest.TestCase):
         failing = engine(
             "web-1",
             statuses=[
-                answer(75, trial=trial("web-1", "awaiting-confirm", seconds_left=45)),
-                answer(75, trial=trial("web-1", "awaiting-confirm", seconds_left=31)),
-                answer(75, trial=trial("web-1", "awaiting-confirm", seconds_left=20)),
+                answer(0, trial=trial("web-1", "awaiting-confirm", seconds_left=45)),
+                answer(0, trial=trial("web-1", "awaiting-confirm", seconds_left=31)),
+                answer(0, trial=trial("web-1", "awaiting-confirm", seconds_left=20)),
                 {
                     **answer(
                         1,
@@ -373,10 +401,10 @@ class Waves(unittest.TestCase):
         self.assertNotIn(
             "gw.tail.example.net", [a for a, *_ in engine_calls(run, "start")]
         )
-        rows = summary(run)
-        self.assertEqual(rows["web-1"][2], "rolled-back")
-        self.assertEqual(rows["web-1"][4:], ["old", "old"])
-        self.assertEqual(rows["gw"][2], "skipped")
+        rows = ended(run)
+        self.assertEqual(rows["web-1"].word, "rolled back")
+        self.assertEqual(rows["web-1"][2:4], ("old", "old"))
+        self.assertEqual(rows["gw"].word, "skipped")
         self.assertIn("does not answer from outside", run.err)
         self.assertIn("belay status web-1", run.out)
         self.assertGreaterEqual(
@@ -392,7 +420,22 @@ class Waves(unittest.TestCase):
             env=env,
         )
         self.assertEqual(run.code, 1, run.err)
-        self.assertEqual(summary(run)["gw"][2], "kept")
+        self.assertEqual(ended(run)["gw"].word, "switched")
+
+    def test_an_outside_in_check_that_never_ends_is_stopped(self):
+        hanging = inventory(web_1={"checks": {"http": {"command": ["sleep", "60"]}}})
+        fake = engine(
+            "web-1",
+            statuses=[
+                answer(0, trial=trial("web-1", "awaiting-confirm", seconds_left=33)),
+                rolled_back("web-1"),
+            ],
+        )
+        started = time.monotonic()
+        run = belay("deploy", "web-1", inventory=hanging, fixture=deploying(web_1=fake))
+        self.assertEqual(run.code, 1, run.err)
+        self.assertLess(time.monotonic() - started, 40)
+        self.assertIn("did not end in time", run.out)
 
     def test_parallel_drives_hosts_of_a_wave_together(self):
         slow = {
@@ -436,13 +479,13 @@ class Confirm(unittest.TestCase):
         ]
         run = belay("deploy", "canary", fixture=deploying(canary=fake))
         self.assertEqual(run.code, 4, run.err)
-        self.assertEqual(summary(run)["canary"][2], "needs-human")
+        self.assertEqual(ended(run)["canary"].word, "needs a human")
         self.assertIn("not the boot default", run.out)
 
     def test_no_confirm_once_the_timer_ran_low_during_the_proofs(self):
         def awaiting(left):
             return answer(
-                75, trial=trial("canary", "awaiting-confirm", seconds_left=left)
+                0, trial=trial("canary", "awaiting-confirm", seconds_left=left)
             )
 
         fake = engine(
@@ -468,58 +511,6 @@ def rolled_back_cleanly(host):
     )
 
 
-class Interrupt(unittest.TestCase):
-    def test_an_interrupt_rolls_back_trials_in_flight(self):
-        fake = engine("canary", statuses=["activating"])
-        with prepared(fixture=deploying(canary=fake)) as (environment, log):
-            process = subprocess.Popen(
-                [BELAY, "deploy", "canary"],
-                env=environment,
-                cwd=repository(log),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            deadline = time.monotonic() + 60
-            while not any(is_engine("status")(c) for c in calls_in(log)):
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.1)
-            process.send_signal(signal.SIGINT)
-            out, err = process.communicate(timeout=60)
-            calls = calls_in(log)
-        self.assertEqual(process.returncode, 130, err)
-        self.assertTrue(any(is_engine("rollback", "canary")(c) for c in calls), err)
-        self.assertIn("canary", out + err)
-        self.assertIn("/nix/store/r", out + err)
-
-    def test_ctrl_c_in_the_terminal_lets_start_answer_then_rolls_back(self):
-        started = answer(0, result="started", trial=trial("canary", "activating"))
-        fake = engine("canary", start={**started, "delay": 3})
-        with prepared(fixture=deploying(canary=fake)) as (environment, log):
-            # Its own process group, as a terminal's foreground job.
-            process = subprocess.Popen(
-                [BELAY, "deploy", "canary"],
-                env=environment,
-                cwd=repository(log),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
-            deadline = time.monotonic() + 60
-            while not any(is_engine("start")(c) for c in calls_in(log)):
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.1)
-            # The terminal's Ctrl-C reaches every process of the foreground group.
-            os.killpg(process.pid, signal.SIGINT)
-            _out, err = process.communicate(timeout=60)
-            calls = calls_in(log)
-        self.assertEqual(process.returncode, 130, err)
-        self.assertTrue(any(is_engine("rollback", "canary")(c) for c in calls), err)
-
-
 class Json(unittest.TestCase):
     def test_host_lines_then_a_summary(self):
         run = belay(
@@ -539,6 +530,61 @@ class Ask(unittest.TestCase):
         self.assertEqual(run.code, 3, run.err)
         self.assertIn("--ask", run.err)
         self.assertEqual(run.calls, [])
+
+    def test_what_was_approved_is_built(self):
+        def evaluations(run):
+            return len([argv for argv in run.nix("eval") if "drvPath" in argv[-1]])
+
+        yes = [("Deploy canary?", "y\n")]
+        run = on_terminal("deploy", "canary", "--ask", answers=yes, fixture=deploying())
+        self.assertEqual(run.code, 0, run.out)
+        self.assertEqual(evaluations(run), 1)
+
+        # A hook may change the flake, so its system is evaluated again: here, to the same one.
+        run = on_terminal(
+            "deploy",
+            "canary",
+            "--ask",
+            answers=yes,
+            fixture=deploying(),
+            settings=settings(beforeBuild={"10": hook("build")}),
+        )
+        self.assertEqual(run.code, 0, run.out)
+        self.assertEqual(evaluations(run), 2)
+
+    def test_a_no_changes_nothing(self):
+        run = on_terminal(
+            "deploy",
+            "canary",
+            "--ask",
+            answers=[("Deploy canary?", "n\n")],
+            fixture=deploying(),
+        )
+        self.assertEqual(run.code, 3, run.out)
+        self.assertEqual(engine_calls(run), [])
+
+    def test_systems_a_hook_changed_are_approved_again(self):
+        # The hook gives the canary another system.
+        change = (
+            "import json, os; path = os.environ['STUB_TOPLEVELS'];"
+            "systems = json.load(open(path)); systems['canary'] = systems['web-1'];"
+            "json.dump(systems, open(path, 'w'))"
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            systems = Path(folder) / "toplevels.json"
+            systems.write_text(json.dumps(TOPLEVELS))
+            run = on_terminal(
+                "deploy",
+                "canary",
+                "--ask",
+                answers=[("Deploy canary?", "y\n"), ("Deploy them?", "n\n")],
+                fixture=deploying(),
+                settings=settings(beforeBuild={"10": ["python3", "-c", change]}),
+                env={"STUB_TOPLEVELS": str(systems)},
+            )
+        self.assertEqual(run.code, 3, run.out)
+        self.assertEqual(engine_calls(run), [])
+        self.assertEqual(run.nix("build"), [])
 
     def test_ask_and_json_exclude_each_other(self):
         run = belay("deploy", "canary", "--ask", "--json")

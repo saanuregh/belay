@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use belay_protocol::Report;
 use serde_json::json;
 
+use crate::drive::words;
 use crate::error::{Error, Result};
 use crate::ui::{self, Palette};
 
@@ -36,6 +37,50 @@ impl Generation {
             local_time(self.made),
             self.system
         )
+    }
+}
+
+/// The system profile's generations, to name systems by. Without any, a system is its store path.
+#[derive(Debug, Default)]
+pub struct Profile {
+    all: Vec<Generation>,
+    current: Option<u64>,
+}
+
+impl Profile {
+    /// As it is now; empty when it cannot be read.
+    pub fn now() -> Profile {
+        read().map_or_else(
+            |_| Profile::default(),
+            |(all, current)| Profile { all, current },
+        )
+    }
+
+    #[cfg(test)]
+    pub fn with(all: Vec<Generation>, current: u64) -> Profile {
+        Profile {
+            all,
+            current: Some(current),
+        }
+    }
+
+    /// `generation 349 (NixOS 26.11)`, the newest one that holds `system`.
+    pub fn name(&self, system: &str) -> String {
+        let holds = |generation: &&Generation| generation.system == system;
+        match self.all.iter().rev().find(holds) {
+            Some(generation) => match &generation.nixos_version {
+                Some(version) => format!("generation {} (NixOS {version})", generation.number),
+                None => format!("generation {}", generation.number),
+            },
+            None => system.to_string(),
+        }
+    }
+
+    /// The generation `belay rollback` would go to from `running`.
+    pub fn before(&self, running: &str, staged: Option<&str>) -> Option<u64> {
+        choose(&self.all, self.current, running, staged, None)
+            .ok()
+            .map(|generation| generation.number)
     }
 }
 
@@ -118,13 +163,7 @@ impl HostContext {
         let booted = report
             .map(|r| r.booted.clone())
             .or_else(|| canonical("/run/booted-system"));
-        let next_boot = report.and_then(|r| {
-            r.boot
-                .as_ref()
-                .filter(|b| b.armed)
-                .and_then(|b| b.staged.clone())
-                .or_else(|| r.boot_default.clone())
-        });
+        let next_boot = report.and_then(words::next_boot).map(str::to_string);
         HostContext {
             running,
             booted,
@@ -154,19 +193,19 @@ pub fn render_table(
             let is_next = context.next_boot.as_deref() == Some(entry.system.as_str());
             let mut tags = Vec::new();
             if is_running {
-                tags.push(palette.ok("running"));
+                tags.push("running");
             }
             if is_booted {
-                tags.push(palette.info("booted"));
+                tags.push("booted");
             }
             if is_profile && !is_running {
-                tags.push(palette.warn("profile"));
+                tags.push("profile");
             }
             if is_next && !is_running {
-                tags.push(palette.warn("next boot"));
+                tags.push("next boot");
             }
             if !entry.has_engine {
-                tags.push(palette.dim("no belay"));
+                tags.push("no belay");
             }
             let num = if is_running || is_profile {
                 palette.bold(&entry.number.to_string())
@@ -181,7 +220,7 @@ pub fn render_table(
             let hash_cell = ui::hyperlink(
                 palette,
                 &format!("file://{}", entry.system),
-                &palette.dim(short_hash(&entry.system)),
+                words::short(&entry.system),
             );
             vec![
                 num,
@@ -197,6 +236,7 @@ pub fn render_table(
         palette,
         &["gen", "built", "nixos", "kernel", "system", "state"],
         &rows,
+        &["system", "kernel", "nixos"],
     )
 }
 
@@ -226,26 +266,18 @@ pub fn render_json(all: &[Generation], current: Option<u64>, context: &HostConte
     json!({"type": "generations", "generations": items}).to_string()
 }
 
-fn short_hash(system: &str) -> &str {
-    system
-        .strip_prefix("/nix/store/")
-        .and_then(|rest| rest.get(..8))
-        .unwrap_or(system)
-}
-
 /// Opens a fuzzy-searchable `demand::Select` menu listing every generation newest-first and
 /// returns the chosen generation number.
 pub fn pick_interactive(
     all: &[Generation],
     current: Option<u64>,
     context: &HostContext,
-    palette: Palette,
 ) -> Result<u64> {
     if all.is_empty() {
         return Err(Error::refused("no system generations found"));
     }
     let now = SystemTime::now();
-    let theme = ui::prompt_theme(palette);
+    let theme = ui::prompt_theme();
     let mut select = demand::Select::new("Roll back to generation")
         .description("Type to filter, ↑/↓ to choose, Enter to confirm, Esc to cancel")
         .filterable(true)
@@ -279,7 +311,7 @@ pub fn pick_interactive(
             "NixOS {} · kernel {} · {}",
             entry.nixos_version.as_deref().unwrap_or("-"),
             entry.kernel.as_deref().unwrap_or("-"),
-            short_hash(&entry.system)
+            words::short(&entry.system)
         );
         select = select.option(
             demand::DemandOption::new(entry.number)
@@ -291,16 +323,21 @@ pub fn pick_interactive(
     let result = select.run();
     crate::terminal::finish_demand();
     crate::interrupt::check()?;
-    result.map_err(|err| Error::refused(format!("no generation selected ({err})")))
+    result.map_err(|err| match err.kind() {
+        std::io::ErrorKind::Interrupted => Error::declined("nothing chosen; nothing changed"),
+        _ => Error::refused("could not read the choice from the terminal").with_source(err),
+    })
 }
 
 /// Where a rollback goes: the generation `to`; else, when the running system is in no generation
-/// (`nixos-rebuild test`), the profile's own; else the newest one before the profile's that holds
+/// (`nixos-rebuild test`), or another system than the profile's is `staged` (the boot menu had no room
+/// for the old one, or `kexec` tries it), the profile's own; else the newest one before the profile's that holds
 /// another system. Two generations may hold the same system, and after a rollback the newest does.
 pub fn choose<'a>(
     all: &'a [Generation],
     current: Option<u64>,
     running: &str,
+    staged: Option<&str>,
     to: Option<u64>,
 ) -> Result<&'a Generation> {
     if let Some(to) = to {
@@ -320,7 +357,8 @@ pub fn choose<'a>(
         .iter()
         .find(|generation| Some(generation.number) == current)
         .ok_or_else(|| Error::refused("the system profile points at no generation"))?;
-    if !all.iter().any(|generation| generation.system == running) {
+    let staged_behind_profile = staged.is_some_and(|staged| staged != profile.system);
+    if staged_behind_profile || !all.iter().any(|generation| generation.system == running) {
         return Ok(profile);
     }
     all.iter()
@@ -379,7 +417,9 @@ mod tests {
 
     fn chosen(systems: &[(u64, &str)], current: u64, running: &str) -> u64 {
         let all = generations(systems);
-        choose(&all, Some(current), running, None).unwrap().number
+        choose(&all, Some(current), running, None, None)
+            .unwrap()
+            .number
     }
 
     #[test]
@@ -410,6 +450,20 @@ mod tests {
     }
 
     #[test]
+    fn a_staged_system_goes_back_to_the_old_one_the_profile_holds_again() {
+        // `c` runs, staged, and belay made `a` the newest generation to keep it in the boot menu.
+        let all = generations(&[(1, "a"), (2, "c"), (3, "a")]);
+        let target = choose(&all, Some(3), "c", Some("c"), None).unwrap();
+        assert_eq!(target.number, 3);
+        // Kept for the next boot only, so `a` still runs.
+        let target = choose(&all, Some(3), "a", Some("c"), None).unwrap();
+        assert_eq!(target.number, 3);
+        // As usual the profile holds the staged system.
+        let target = choose(&all, Some(2), "c", Some("c"), None).unwrap();
+        assert_eq!(target.number, 1);
+    }
+
+    #[test]
     fn a_profile_that_was_moved_back_looks_further_back_only() {
         assert_eq!(chosen(&[(1, "a"), (2, "b"), (3, "c")], 2, "b"), 1);
     }
@@ -417,8 +471,8 @@ mod tests {
     #[test]
     fn a_named_generation() {
         let all = generations(&[(1, "a"), (2, "b"), (3, "c")]);
-        assert_eq!(choose(&all, Some(3), "c", Some(1)).unwrap().number, 1);
-        let error = choose(&all, Some(3), "c", Some(9)).unwrap_err();
+        assert_eq!(choose(&all, Some(3), "c", None, Some(1)).unwrap().number, 1);
+        let error = choose(&all, Some(3), "c", None, Some(9)).unwrap_err();
         assert_eq!(error.exit, exit::USAGE);
         assert!(error.to_string().contains("1, 2, 3"), "{error}");
         assert!(error.hint.as_deref().unwrap().contains("belay generations"));
@@ -427,9 +481,17 @@ mod tests {
     #[test]
     fn nothing_to_go_back_to() {
         let all = generations(&[(4, "a"), (5, "a")]);
-        let error = choose(&all, Some(5), "a", None).unwrap_err();
+        let error = choose(&all, Some(5), "a", None, None).unwrap_err();
         assert_eq!(error.exit, exit::REFUSED);
-        assert!(choose(&all, None, "a", None).is_err());
+        assert!(choose(&all, None, "a", None, None).is_err());
+    }
+
+    #[test]
+    fn a_system_is_named_by_its_newest_generation() {
+        let profile = Profile::with(generations(&[(1, "a"), (2, "b"), (3, "a")]), 3);
+        assert_eq!(profile.name("a"), "generation 3 (NixOS 26.11)");
+        assert_eq!(profile.name("/tested"), "/tested");
+        assert_eq!(profile.before("a", None), Some(2));
     }
 
     #[test]

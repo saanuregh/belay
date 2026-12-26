@@ -13,6 +13,7 @@ fn facts(loader: LoaderKind) -> LoaderFacts {
         kexec_supported: false,
         initrd_secrets: false,
         watchdog_or_panic: false,
+        menu_limit: None,
         booted_engine: true,
     }
 }
@@ -90,6 +91,37 @@ fn auto_never_picks_kexec_and_says_why_it_found_none() {
             "{:?}",
             resolved.warnings
         );
+    }
+}
+
+#[test]
+fn counting_needs_room_in_the_menu_for_a_system_to_go_back_to() {
+    let limited = |limit, facts| LoaderFacts {
+        menu_limit: Some(limit),
+        ..facts
+    };
+    assert_eq!(protection(P::Auto, &limited(2, counting())), P::Counting);
+    assert_eq!(
+        protection(P::Counting, &limited(2, counting())),
+        P::Counting
+    );
+    // The one-time entry cannot be armed there either, but it keeps the old system the default.
+    assert_eq!(protection(P::Auto, &limited(1, counting())), P::Oneshot);
+    assert_eq!(protection(P::Auto, &limited(1, oneshot())), P::Oneshot);
+    let no_variables = LoaderFacts {
+        efi_vars_writable: false,
+        ..limited(1, counting())
+    };
+    for (wanted, facts) in [
+        (P::Counting, limited(1, counting())),
+        (P::Auto, no_variables),
+    ] {
+        let resolved = resolve_protection(wanted, &facts);
+        assert_eq!(resolved.protection, P::None, "{wanted:?}");
+        let [warning] = resolved.warnings.as_slice() else {
+            panic!("{:?}", resolved.warnings);
+        };
+        assert!(warning.contains("configurationLimit = 1"), "{warning}");
     }
 }
 
@@ -276,4 +308,21 @@ fn a_boot_check_that_has_not_run_yet_is_pending() {
     assert!(!unit("loaded", "active", "123"));
     assert!(!unit("loaded", "failed", "123"));
     assert!(!unit("not-found", "inactive", "0"));
+}
+
+#[test]
+fn a_rollback_leaves_the_loader_alone_only_when_it_starts_another_tested_system() {
+    let leaves = |default, staged, untested| {
+        rollback_leaves_loader(default, "/old", "/new", staged, || untested)
+    };
+    assert!(leaves(Some("/other"), false, true));
+    assert!(leaves(Some("/other"), true, false));
+    assert!(!leaves(Some("/other"), false, false));
+    // A tool ran `boot` before it switched.
+    assert!(!leaves(Some("/new"), true, true));
+    // The old system is the default already, or nobody knows: only a stage is kept.
+    for default in [Some("/old"), None] {
+        assert!(!leaves(default, false, true));
+        assert!(leaves(default, true, true));
+    }
 }

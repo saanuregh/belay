@@ -2,6 +2,8 @@
 //! link, the confirm record and the rollback record. Each file has one writer, so a reader never
 //! sees two units race on one file.
 
+use std::collections::BTreeMap;
+
 use belay_protocol::{DecisionLink, Phase, RefusalReason, RollbackReport, exit};
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +20,55 @@ pub struct ConfirmRecord {
     pub message: Option<String>,
 }
 
+impl ConfirmRecord {
+    /// Stands in for the record of a confirm unit that died before it wrote one. The confirm may be
+    /// run again: the decision stands, and keeping the system twice does no harm.
+    pub fn cut_short(state: &TrialState) -> ConfirmRecord {
+        let TrialState { id, new, .. } = state;
+        ConfirmRecord {
+            exit: exit::NEEDS_HUMAN,
+            message: Some(format!(
+                "{new} runs, but the confirm of trial {id} died before it finished keeping it; to \
+                 finish, run on the host: sudo {new}/bin/belay-host confirm --id {id}"
+            )),
+        }
+    }
+}
+
+/// The properties of a trial's unit that the functions below read.
+pub const UNIT_PROPERTIES: [&str; 4] = ["LoadState", "ActiveState", "SubState", "Job"];
+
+/// Whether a unit neither runs nor waits to start. One that stays active after its program ended
+/// (`RemainAfterExit=`) has ended too.
+pub fn unit_ended(properties: &BTreeMap<String, String>) -> bool {
+    let ended = matches!(
+        (
+            property(properties, "ActiveState"),
+            property(properties, "SubState")
+        ),
+        ("inactive" | "failed", _) | ("active", "exited")
+    );
+    ended && !has_job(properties)
+}
+
+/// Whether systemd still knows that an ended unit was started.
+pub fn unit_ran(properties: &BTreeMap<String, String>) -> bool {
+    matches!(property(properties, "ActiveState"), "active" | "failed")
+}
+
+/// Whether systemd knows no such unit, so a transient one that stays after its end never started.
+pub fn unit_unknown(properties: &BTreeMap<String, String>) -> bool {
+    property(properties, "LoadState") == "not-found" && !has_job(properties)
+}
+
+fn has_job(properties: &BTreeMap<String, String>) -> bool {
+    !matches!(property(properties, "Job"), "" | "0")
+}
+
+fn property<'a>(properties: &'a BTreeMap<String, String>, name: &str) -> &'a str {
+    properties.get(name).map_or("", String::as_str)
+}
+
 /// What the rollback unit wrote when it finished (`/run/belay/<id>/rollback`), as `key=value`
 /// lines from its shell script.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -32,8 +83,6 @@ pub struct RollbackRecord {
     /// Restoring the profile and boot default succeeded (or was not needed).
     pub boot_ok: bool,
     pub failed_units: Vec<String>,
-    /// It rebooted the host because the rollback failed.
-    pub rebooted: bool,
 }
 
 impl RollbackRecord {
@@ -51,7 +100,6 @@ impl RollbackRecord {
                 "failed" if !value.is_empty() && !is_login_session(value) => {
                     record.failed_units.push(value.to_string());
                 }
-                "reboot" => record.rebooted = value == "yes",
                 _ => {}
             }
         }
@@ -79,6 +127,48 @@ pub struct TrialFiles {
     pub decision: Option<DecisionLink>,
     pub confirm: Option<ConfirmRecord>,
     pub rollback: Option<RollbackRecord>,
+}
+
+/// The record that a trial's units still owe before the trial settles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owed {
+    Confirm,
+    /// Of the rollback, or of the worker's refusal; also while the trial is undecided.
+    Rollback,
+}
+
+/// `None` once the trial has its last record, or when another engine decided it.
+pub fn owed_record(state: &TrialState, files: &TrialFiles) -> Option<Owed> {
+    match files.decision {
+        Some(DecisionLink::Confirmed) => files.confirm.is_none().then_some(Owed::Confirm),
+        Some(DecisionLink::RollingBack) | None => {
+            (files.rollback.is_none() && state.phase != Phase::RolledBack).then_some(Owed::Rollback)
+        }
+        Some(_) => None,
+    }
+}
+
+/// Stands in for the owed record of units that ended without it, so that the trial settles and needs
+/// a human.
+pub fn settle_lost(state: &mut TrialState, files: &mut TrialFiles) {
+    match owed_record(state, files) {
+        Some(Owed::Confirm) => files.confirm = Some(ConfirmRecord::cut_short(state)),
+        Some(Owed::Rollback) => {
+            // A rollback that could not create the link, because /run was full, ran without it.
+            files.decision = Some(DecisionLink::RollingBack);
+            files.rollback = Some(RollbackRecord::default());
+            let id = &state.id;
+            let lost = format!(
+                "trial {id} ended without a record of how; look at what runs, and at: sudo \
+                 journalctl -u belay-trial-{id} -u belay-rollback-{id}"
+            );
+            state.message = Some(match state.message.take() {
+                Some(message) => format!("{message}; {lost}"),
+                None => lost,
+            });
+        }
+        None => {}
+    }
 }
 
 /// The phase to report. The decision link outranks the worker's phase, because the worker may
@@ -153,6 +243,7 @@ mod tests {
             environment: vec![],
             profile_had_new: false,
             phase,
+            timeout: 180,
             stable_seconds: 15,
             failed_units: FailedUnits::Fail,
             failed_before: vec![],
@@ -178,7 +269,6 @@ mod tests {
                 hooks_ok: true,
                 boot_ok: true,
                 failed_units: vec!["a.service".into(), "b.service".into()],
-                rebooted: false,
             }
         );
         assert!(!record.clean());
@@ -193,7 +283,7 @@ mod tests {
         );
         let killed = RollbackRecord::parse("exit=KILL\nlock=unknown\nhooks=ok\nreboot=yes\n");
         assert_eq!(killed.exit, None);
-        assert!(killed.rebooted && !killed.clean());
+        assert!(!killed.clean());
     }
 
     #[test]
@@ -278,6 +368,94 @@ mod tests {
             output: String::new(),
         });
         assert_eq!(exit_status(&refused, &with(rolling, None, None)), 100);
+    }
+
+    #[test]
+    fn a_confirm_that_died_settles_the_trial_and_needs_a_human() {
+        let mut checking = state(Phase::Checking);
+        let mut files = TrialFiles {
+            decision: Some(DecisionLink::Confirmed),
+            ..TrialFiles::default()
+        };
+        assert_eq!(owed_record(&checking, &files), Some(Owed::Confirm));
+        settle_lost(&mut checking, &mut files);
+        assert_eq!(files.confirm, Some(ConfirmRecord::cut_short(&checking)));
+        assert!(settled(phase(&checking, &files)));
+        assert_eq!(exit_status(&checking, &files), exit::NEEDS_HUMAN);
+    }
+
+    #[test]
+    fn units_that_ended_or_never_started() {
+        let unit = |load: &str, active: &str, sub: &str, job: &str| {
+            let values = [load, active, sub, job].map(String::from);
+            UNIT_PROPERTIES
+                .map(String::from)
+                .into_iter()
+                .zip(values)
+                .collect::<BTreeMap<_, _>>()
+        };
+        // Its program ended, though `RemainAfterExit=` keeps it active.
+        let done = unit("loaded", "active", "exited", "");
+        let failed = unit("loaded", "failed", "failed", "0");
+        let gone = unit("not-found", "inactive", "dead", "");
+        assert!([&done, &failed, &gone].into_iter().all(unit_ended));
+        assert!(unit_ran(&done) && unit_ran(&failed) && !unit_ran(&gone));
+        assert!(unit_unknown(&gone) && !unit_unknown(&done) && !unit_unknown(&failed));
+        // It runs, is being stopped, waits for its time, or waits to start.
+        for unit in [
+            unit("loaded", "activating", "start", "12"),
+            unit("loaded", "deactivating", "stop-post", ""),
+            unit("loaded", "active", "waiting", ""),
+            unit("loaded", "inactive", "dead", "12"),
+            unit("not-found", "inactive", "dead", "12"),
+            // systemd did not say.
+            BTreeMap::new(),
+        ] {
+            assert!(!unit_ended(&unit) && !unit_unknown(&unit), "{unit:?}");
+        }
+    }
+
+    #[test]
+    fn a_rollback_or_refusal_that_died_settles_the_trial_and_needs_a_human() {
+        for (decision, at) in [
+            // The refusal could not be written, or the rollback died.
+            (Some(DecisionLink::RollingBack), Phase::Activating),
+            // The rollback ran without its link.
+            (None, Phase::AwaitingConfirm),
+        ] {
+            let mut state = state(at);
+            state.message = Some("activation exited with status 4".into());
+            let mut files = TrialFiles {
+                decision,
+                ..TrialFiles::default()
+            };
+            assert_eq!(owed_record(&state, &files), Some(Owed::Rollback));
+            settle_lost(&mut state, &mut files);
+            assert_eq!(phase(&state, &files), Phase::RolledBack);
+            assert_eq!(exit_status(&state, &files), exit::NEEDS_HUMAN);
+            let message = state.message.unwrap();
+            assert!(
+                message.starts_with("activation exited with status 4; trial t ended"),
+                "{message}"
+            );
+        }
+        // What was refused, rolled back or decided by another engine owes nothing.
+        for (decision, rollback, at) in [
+            (Some(DecisionLink::RollingBack), None, Phase::RolledBack),
+            (
+                Some(DecisionLink::RollingBack),
+                Some(RollbackRecord::parse(CLEAN)),
+                Phase::Checking,
+            ),
+            (Some(DecisionLink::Unknown), None, Phase::Checking),
+        ] {
+            let files = TrialFiles {
+                decision,
+                confirm: None,
+                rollback,
+            };
+            assert_eq!(owed_record(&state(at), &files), None, "{files:?}");
+        }
     }
 
     #[test]

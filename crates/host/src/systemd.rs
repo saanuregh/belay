@@ -123,14 +123,13 @@ pub fn failed_units() -> Result<Vec<String>, Error> {
         .collect())
 }
 
-/// Starts a unit and waits for its job, for up to `limit`; the unit runs on after that. How it
-/// ended is for its properties to say.
-pub fn start_and_wait(unit: &str, limit: Option<Duration>) -> Result<(), Error> {
+/// Starts a unit and waits for its job, at most until `deadline`; the unit runs on after that.
+/// Returns whether the job ended in time; how it ended is for the unit's properties to say.
+pub fn start_and_wait(unit: &str, deadline: Option<Instant>) -> Result<bool, Error> {
     let failed = |source: std::io::Error| Error::Command {
         command: format!("systemctl start {unit}"),
         message: format!("cannot run: {source}"),
     };
-    let since = Instant::now();
     let mut client = Command::new("systemctl")
         .args(["start", "--", unit])
         .stdin(Stdio::null())
@@ -139,14 +138,14 @@ pub fn start_and_wait(unit: &str, limit: Option<Duration>) -> Result<(), Error> 
         .spawn()
         .map_err(failed)?;
     while client.try_wait().map_err(failed)?.is_none() {
-        if limit.is_some_and(|limit| since.elapsed() >= limit) {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             client.kill().map_err(failed)?;
             client.wait().map_err(failed)?;
-            break;
+            return Ok(false);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// What makes a trial pending, from any engine version: an active `belay-rollback-*.timer`, or a
@@ -281,16 +280,18 @@ pub fn start_no_block(unit: &str) -> Result<(), Error> {
 /// `systemctl`'s status when a unit is not loaded.
 const NOT_LOADED: i32 = 5;
 
-/// Stops units; a unit that is not loaded is already stopped.
+/// Stops units, in order; a unit that is not loaded is already stopped. One call for each, because
+/// systemd 262 stops all units of a call or, when one is not loaded, none.
 pub fn stop(units: &[&str]) -> Result<(), Error> {
-    let mut args = vec!["stop", "--"];
-    args.extend_from_slice(units);
-    let ran = capture(Command::new("systemctl").args(&args))?;
-    if ran.success() || ran.code == Some(NOT_LOADED) {
-        Ok(())
-    } else {
-        Err(exited(describe("systemctl", &args), &ran))
+    let mut stopped = Ok(());
+    for unit in units {
+        let args = ["stop", "--", unit];
+        let ran = capture(Command::new("systemctl").args(args))?;
+        if !ran.success() && ran.code != Some(NOT_LOADED) {
+            stopped = stopped.and(Err(exited(describe("systemctl", &args), &ran)));
+        }
     }
+    stopped
 }
 
 /// The journal's current position, so output written after it can be read back.

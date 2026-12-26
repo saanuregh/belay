@@ -40,6 +40,10 @@ pub struct TrialState {
     /// it), so a rollback restores it.
     pub profile_had_new: bool,
     pub phase: Phase,
+    /// Seconds after activation in which the trial must be confirmed. Only the worker of the engine
+    /// that wrote it reads it; an earlier engine's state has none.
+    #[serde(default)]
+    pub timeout: u64,
     /// From the new system's `belay.json`.
     pub stable_seconds: u64,
     pub failed_units: FailedUnits,
@@ -151,6 +155,7 @@ mod tests {
             environment: vec![("NIXOS_NO_CHECK".into(), "1".into())],
             profile_had_new: false,
             phase: Phase::Checking,
+            timeout: 180,
             stable_seconds: 15,
             failed_units: FailedUnits::Fail,
             failed_before: vec!["old.service".into()],

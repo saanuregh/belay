@@ -7,13 +7,15 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use belay_protocol::PROTOCOL;
 use serde::{Deserialize, Serialize};
 
+use crate::child;
 use crate::error::{Error, Result};
 use crate::settings::{locked_belay, own_arguments, unreadable};
+use crate::ui::progress::{self, Step};
 
 /// `belay.bootCheck.timeout`'s default, for an engine module that does not declare it.
 const DEFAULT_BOOT_CHECK_TIMEOUT: u64 = 300;
@@ -28,6 +30,21 @@ pub enum Source {
     Commit(String),
     /// `--file PATH --attr A`: an attribute set of NixOS systems.
     File { path: String, attr: String },
+}
+
+impl Source {
+    /// [`fetch_may_ask`] for this source.
+    pub fn may_ask(&self) -> bool {
+        match self {
+            Source::Flake(reference) | Source::Commit(reference) => fetch_may_ask(reference),
+            Source::File { .. } => false,
+        }
+    }
+}
+
+/// Whether fetching the flake may ask for a passphrase or a host key, which a live row would draw over.
+pub fn fetch_may_ask(reference: &str) -> bool {
+    reference.contains("ssh")
 }
 
 impl fmt::Display for Source {
@@ -72,6 +89,17 @@ pub enum BuildOn {
     Auto,
     Local,
     Target,
+}
+
+impl BuildOn {
+    /// Where that is, seen from the operator.
+    pub fn words(self) -> &'static str {
+        match self {
+            BuildOn::Auto => "auto",
+            BuildOn::Local => "here",
+            BuildOn::Target => "on the host",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,21 +305,18 @@ pub fn nix_string(text: &str) -> String {
 /// Runs the evaluation; nix's own messages go to the terminal.
 pub fn evaluate(source: &Source, names: Option<&[String]>) -> Result<Inventory> {
     let argv = eval_command(source, names);
-    let output = Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|source| Error::failed("cannot run `nix eval`").with_source(source))?;
-    if !output.status.success() {
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]);
+    let step = (!source.may_ask()).then(|| Step::start("evaluating the hosts"));
+    let output = child::capture(command, "nix eval", None, progress::nix_stderr())?;
+    drop(step);
+    if !output.success() {
         return Err(Error::failed(format!(
             "`nix eval` of the host configurations failed ({}); its messages are above",
-            output.status
+            output.status()
         )));
     }
-    let text = String::from_utf8(output.stdout)
-        .map_err(|source| Error::failed("`nix eval` printed invalid UTF-8").with_source(source))?;
-    let inventory = parse(&text, source)?;
+    let inventory = parse(&output.stdout, source)?;
     if names.is_none() {
         crate::cli::complete::cache_inventory(&inventory);
     }

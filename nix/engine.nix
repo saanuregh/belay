@@ -10,80 +10,7 @@ let
   inherit (lib) mkOption types;
   cfg = config.belay;
 
-  scriptSubmodule = defaultTimeout: {
-    path = mkOption {
-      type = types.listOf types.package;
-      default = [ ];
-      description = "Packages on the script's PATH.";
-    };
-    timeout = mkOption {
-      type = types.ints.positive;
-      default = defaultTimeout;
-      description = "Seconds before one run of the script counts as failed.";
-    };
-  };
-
-  checkType = types.submodule {
-    options = {
-      unit = mkOption {
-        # With its suffix, as systemd lists failed units.
-        type = types.nullOr (
-          types.strMatching ".+\\.(service|socket|target|mount|automount|swap|path|timer|slice|scope|device)"
-        );
-        default = null;
-        example = "nginx.service";
-        description = ''
-          A unit that decides health. A long-running unit must stay active; a oneshot without
-          `RemainAfterExit` is started again every round and must pass every round.
-        '';
-      };
-      script = mkOption {
-        type = types.nullOr types.lines;
-        default = null;
-        example = "ping -c1 -W2 192.0.2.1";
-        description = ''
-          A shell script run as a oneshot unit every round; exit 0 passes. Name the packages it
-          needs in `path`.
-        '';
-      };
-      url = mkOption {
-        type = types.nullOr (types.strMatching "https?://.+");
-        default = null;
-        example = "http://127.0.0.1:8080/health";
-        description = ''
-          A URL fetched every round by a sandboxed oneshot unit; a status below 400 passes.
-          Redirects are not followed.
-        '';
-      };
-      unixSocket = mkOption {
-        type = types.nullOr types.str;
-        default = null;
-        example = "/run/app/http.sock";
-        description = "A Unix socket to send the request for `url` through.";
-      };
-      required = mkOption {
-        type = types.bool;
-        default = true;
-        description = ''
-          Whether the check decides: a trial it fails is rolled back, and a staged system whose boot
-          it fails is given up. Otherwise the new system is kept, and the deploy command waits up to
-          `belay.bootCheck.timeout` for the check to pass and then only warns. Use that when a
-          failure may come from outside this host, or when a rollback costs more than it saves.
-        '';
-      };
-    }
-    // scriptSubmodule 30;
-  };
-
-  hookType = types.submodule {
-    options = {
-      script = mkOption {
-        type = types.lines;
-        description = "Shell script run as root in its own oneshot unit.";
-      };
-    }
-    // scriptSubmodule 300;
-  };
+  inherit (import ./check-types.nix { inherit lib; }) checkType hookType;
 
   hookPoints = [
     "beforeTrial"
@@ -97,6 +24,13 @@ let
   checkUnit = name: "${checkService name}.service";
   hookUnit = point: name: "${hookService point name}.service";
   generatedChecks = lib.filterAttrs (_: c: c.unit == null) cfg.checks;
+  # What a unit is named after. A check of a unit that exists may have any name.
+  namesInUnits = {
+    "belay.checks" = lib.attrNames generatedChecks;
+  }
+  // lib.mapAttrs' (
+    point: hooks: lib.nameValuePair "belay.hooks.${point}" (lib.attrNames hooks)
+  ) cfg.hooks;
 
   oneshot = description: s: {
     inherit description;
@@ -171,12 +105,25 @@ let
     counting = countingEnabled;
     efiVariables = canTouchEfi && (!(limine.enable or false) || limine.efiSupport);
     efiSysMountPoint = config.boot.loader.efi.efiSysMountPoint;
+    configurationLimit = if systemdBoot.enable then systemdBoot.configurationLimit else null;
   };
   # Marking an entry good or bad needs the boot partition. systemd looks for one typed as an EFI
   # system partition unless told where it is, and NixOS's installer tells `bootctl` the same way.
   bootPartition.SYSTEMD_ESP_PATH = config.boot.loader.efi.efiSysMountPoint;
   usesCounting =
     cfg.boot.protection == "counting" || (cfg.boot.protection == "auto" && countingEnabled);
+  # Methods that need the old system and a new one in systemd-boot's menu.
+  needsRoomInMenu =
+    systemdBoot.enable
+    && (
+      usesCounting
+      ||
+        canTouchEfi
+        && lib.elem cfg.boot.protection [
+          "auto"
+          "oneshot"
+        ]
+    );
   watchdogSet = (config.systemd.settings.Manager.RuntimeWatchdogSec or null) != null;
   panicSet = lib.any (p: lib.hasPrefix "panic=" p) config.boot.kernelParams;
 
@@ -224,9 +171,32 @@ in
 
     package = mkOption {
       type = types.package;
-      default = pkgs.callPackage ./package.nix { };
-      defaultText = lib.literalExpression "pkgs.callPackage <belay>/nix/package.nix { }";
-      description = "The belay package that provides `belay-host`.";
+      default = pkgs.callPackage ./package-host.nix { };
+      defaultText = lib.literalExpression "pkgs.callPackage <belay>/nix/package-host.nix { }";
+      description = "The package that provides the engine, `belay-host`.";
+    };
+
+    command = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Whether to install the `belay` command, for `belay switch`, `belay status` and the rest on
+          this machine. A host that is only deployed to can do without: then a belay update that
+          changes only the command gives it no new system.
+        '';
+      };
+      package = mkOption {
+        type = types.package;
+        # `belay.package` was the command with the engine beside it, and may still be set to that.
+        default =
+          if (cfg.package.meta.mainProgram or null) == "belay" then
+            cfg.package
+          else
+            pkgs.callPackage ./package.nix { belay-host = cfg.package; };
+        defaultText = lib.literalExpression "pkgs.callPackage <belay>/nix/package.nix { belay-host = config.belay.package; }";
+        description = "The package that provides the `belay` command.";
+      };
     };
 
     activationTimeout = mkOption {
@@ -234,7 +204,8 @@ in
       default = 300;
       description = ''
         Seconds the activation may take. A rollback timer armed before the switch fires after
-        this long if activation has not finished.
+        this long if activation has not finished. The time counts from the end of the `beforeTrial`
+        hooks.
       '';
     };
 
@@ -408,10 +379,27 @@ in
         assertion = c.unixSocket == null || c.url != null;
         message = "belay.checks.${name}.unixSocket needs `url`.";
       }) cfg.checks
+      ++ lib.concatLists (
+        lib.mapAttrsToList (
+          option:
+          map (name: {
+            assertion = builtins.match "[A-Za-z0-9:_.@\\-]+" name != null;
+            message = "${option}.\"${name}\" has a name that cannot be part of a systemd unit's name; it must match [A-Za-z0-9:_.@\\-]+.";
+          })
+        ) namesInUnits
+      )
       ++ [
         {
           assertion = cfg.timeout >= 60;
           message = "belay.timeout must be at least 60 seconds.";
+        }
+        {
+          assertion = cfg.stableSeconds < cfg.timeout;
+          message = "belay.stableSeconds (${toString cfg.stableSeconds}) must be less than belay.timeout (${toString cfg.timeout}); otherwise the host rolls back every trial before it counts as healthy.";
+        }
+        {
+          assertion = cfg.stableSeconds < cfg.bootCheck.timeout;
+          message = "belay.stableSeconds (${toString cfg.stableSeconds}) must be less than belay.bootCheck.timeout (${toString cfg.bootCheck.timeout}); otherwise every boot check fails and no new kernel is ever kept.";
         }
         {
           assertion = cfg.activationTimeout >= 30;
@@ -453,12 +441,23 @@ in
         }
       ];
 
-    warnings = lib.optional (cfg.boot.protection == "kexec" && !watchdogSet && !panicSet) ''
-      belay.boot.protection = "kexec" without systemd.settings.Manager.RuntimeWatchdogSec or a
-      panic= kernel parameter: a new kernel that hangs keeps the host down until someone resets it.
-    '';
+    warnings =
+      lib.optional (cfg.boot.protection == "kexec" && !watchdogSet && !panicSet) ''
+        belay.boot.protection = "kexec" without systemd.settings.Manager.RuntimeWatchdogSec or a
+        panic= kernel parameter: a new kernel that hangs keeps the host down until someone resets it.
+      ''
+      ++ lib.optional (needsRoomInMenu && systemdBoot.configurationLimit == 1) ''
+        boot.loader.systemd-boot.configurationLimit = 1 leaves room for one system in the boot menu,
+        but belay needs two there, the old one and a new one to try: ${
+          if canTouchEfi && cfg.boot.protection != "counting" then
+            "no new kernel can be tried, and `belay restart` refuses"
+          else
+            "a new kernel replaces the old one unprotected"
+        }. Set it to 2 or more.
+      '';
 
-    environment.systemPackages = [ cfg.package ];
+    # The command's package has the engine beside it.
+    environment.systemPackages = [ (if cfg.command.enable then cfg.command.package else cfg.package) ];
 
     # Trials keep their state in /run/belay, so a reboot forgets them; staged systems live in
     # /var/lib/belay.
@@ -482,7 +481,18 @@ in
           description = "belay boot check";
           wantedBy = [ "multi-user.target" ];
           restartIfChanged = false;
+          # The default dependencies without the one that makes multi-user.target wait for this unit:
+          # a check may need that target, or a unit ordered after it. This unit does not wait for the
+          # target either, so a boot that never reaches it is still judged.
+          requires = [ "sysinit.target" ];
+          after = [
+            "sysinit.target"
+            "basic.target"
+          ];
+          conflicts = [ "shutdown.target" ];
+          before = [ "shutdown.target" ] ++ lib.optional usesCounting "boot-complete.target";
           unitConfig = {
+            DefaultDependencies = false;
             RequiresMountsFor = lib.unique [
               "/boot"
               config.boot.loader.efi.efiSysMountPoint
@@ -500,7 +510,6 @@ in
         }
         // lib.optionalAttrs usesCounting {
           requiredBy = [ "boot-complete.target" ];
-          before = [ "boot-complete.target" ];
           environment = bootPartition;
         };
       }

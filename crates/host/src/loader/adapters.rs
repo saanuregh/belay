@@ -10,9 +10,9 @@ use belay_host::boot::LoaderKind;
 use belay_host::boot::files::{self, SystemdBootEntry};
 use belay_host::config::BelayConfig;
 
-use super::GRUB_CFG;
+use super::{GRUB_CFG, menu_limit};
 use crate::systemd;
-use crate::trial::profile_system;
+use crate::trial::profile::profile_system;
 
 const ONESHOT_VAR: &str =
     "/sys/firmware/efi/efivars/LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
@@ -110,7 +110,7 @@ pub fn default_system(kind: LoaderKind) -> Result<Option<String>, Error> {
 }
 
 /// The one-time entry identifier that starts `system`, outside the default entry.
-pub(super) fn entry_for(kind: LoaderKind, system: &str) -> Result<Option<String>, Error> {
+fn entry_for(kind: LoaderKind, system: &str) -> Result<Option<String>, Error> {
     let starts = |found: &Option<String>| found.as_deref() == Some(system);
     Ok(match kind {
         LoaderKind::SystemdBoot => systemd_boot_entries()?
@@ -145,7 +145,7 @@ fn tool(name: &str) -> String {
     }
 }
 
-pub(super) fn arm(kind: LoaderKind, entry: &str) -> Result<(), Error> {
+fn arm(kind: LoaderKind, entry: &str) -> Result<(), Error> {
     match kind {
         LoaderKind::SystemdBoot | LoaderKind::Limine => {
             systemd::run("bootctl", &["set-oneshot", entry]).map(drop)
@@ -264,11 +264,25 @@ pub fn load_kexec(system: &str) -> Result<String, Error> {
     }
 }
 
-/// Arms a staged system's one-time entry, unless it is armed already; the proof line.
-pub fn rearm(kind: LoaderKind, system: &str) -> Result<String, Error> {
+/// Why there is no entry to arm. With one generation in the menu there is never one: the default has
+/// it.
+fn no_entry(system: &str, default: &str, menu_limit: Option<usize>) -> String {
+    let mut message = format!("the boot loader has no entry for {system}");
+    if menu_limit == Some(1) {
+        message.push_str(&format!(
+            ": boot.loader.systemd-boot.configurationLimit = 1 in {default} leaves room for one \
+             system; belay needs at least 2 to try a new kernel"
+        ));
+    }
+    message
+}
+
+/// Arms a staged system's one-time entry, unless it is armed already; the proof line. `default` is the
+/// system whose installer wrote the menu.
+pub fn rearm(kind: LoaderKind, system: &str, default: &str) -> Result<String, Error> {
     let entry = entry_for(kind, system)?.ok_or_else(|| Error::Command {
         command: "arm".into(),
-        message: format!("the boot loader has no entry for {system}"),
+        message: no_entry(system, default, menu_limit(default, kind)),
     })?;
     if armed(kind)?.as_deref() != Some(entry.as_str()) {
         arm(kind, &entry)?;
@@ -277,7 +291,10 @@ pub fn rearm(kind: LoaderKind, system: &str) -> Result<String, Error> {
         Some(armed) if armed == entry => Ok(format!("the next boot tries {system} once ({entry})")),
         other => Err(Error::Command {
             command: "arm".into(),
-            message: format!("the one-time entry reads back as {other:?}, not {entry}"),
+            message: format!(
+                "the one-time entry reads back as {}, not {entry}",
+                other.as_deref().unwrap_or("not set")
+            ),
         }),
     }
 }
@@ -285,6 +302,9 @@ pub fn rearm(kind: LoaderKind, system: &str) -> Result<String, Error> {
 /// A proof line that the loader starts `expected` by default, or why not.
 pub fn prove_default(kind: LoaderKind, expected: &str) -> Result<String, String> {
     match default_system(kind) {
+        Ok(Some(default)) if default == expected && !Path::new(expected).exists() => Err(format!(
+            "the boot loader starts {expected} by default, which is no longer in the Nix store"
+        )),
         Ok(Some(default)) if default == expected => {
             Ok(format!("the boot loader starts {expected} by default"))
         }
@@ -297,5 +317,23 @@ pub fn prove_default(kind: LoaderKind, expected: &str) -> Result<String, String>
         )),
         Ok(None) => Err("the boot loader's default cannot be read back".into()),
         Err(error) => Err(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::no_entry;
+
+    #[test]
+    fn a_missing_entry_is_blamed_on_a_menu_of_one() {
+        let one = no_entry("/nix/store/n", "/nix/store/o", Some(1));
+        assert!(
+            one.contains("configurationLimit = 1 in /nix/store/o"),
+            "{one}"
+        );
+        for limit in [None, Some(2)] {
+            let other = no_entry("/nix/store/n", "/nix/store/o", limit);
+            assert_eq!(other, "the boot loader has no entry for /nix/store/n");
+        }
     }
 }

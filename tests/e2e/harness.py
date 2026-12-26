@@ -10,9 +10,17 @@ import contextlib
 import fcntl
 import json
 import os
+import pty
+import re
+import select
 import shutil
+import signal
+import struct
 import subprocess
 import tempfile
+import termios
+import time
+from collections import namedtuple
 from pathlib import Path
 
 BELAY = os.environ["BELAY"]
@@ -47,7 +55,7 @@ def awaiting_confirm():
         "new": "/nix/store/n",
         "seconds_left": 120,
     }
-    return {"exit": 75, "report": report(trial=trial)}
+    return {"exit": 0, "report": report(trial=trial)}
 
 
 def hosts(**changes):
@@ -133,6 +141,16 @@ def reads_settings(call):
     """Whether a `nix` call evaluates the settings or fetches their programs."""
     argv = call["argv"]
     return any("belaySettings" in word for word in argv) or "--out-link" in argv
+
+
+# What `nix flake metadata` says about a flake on GitHub.
+REMOTE = json.dumps(
+    {
+        "url": "github:o/r/abc",
+        "resolved": {"type": "github", "owner": "o", "repo": "r"},
+        "revision": "abc",
+    }
+)
 
 
 class Run:
@@ -245,17 +263,114 @@ def belay(*args, program=BELAY, stdin=None, cwd=None, **options):
     return Run(process, calls)
 
 
+def during(*args, when, act, timeout=60, stderr=subprocess.PIPE, **options):
+    """Runs belay in its own process group, as a terminal's foreground job, and calls `act` with its
+    process once `when` holds for the calls so far."""
+    with prepared(**options) as (environment, log):
+        process = subprocess.Popen(
+            [BELAY, *args],
+            env=environment,
+            cwd=repository(log),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 60
+            while not when(calls_in(log)):
+                if time.monotonic() > deadline:
+                    raise AssertionError("belay never came to that point")
+                time.sleep(0.05)
+            act(process)
+            process.stdout, process.stderr = process.communicate(timeout=timeout)
+        finally:
+            if process.returncode is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+        calls = calls_in(log)
+    return Run(process, calls)
+
+
+def on_terminal(*args, answers=(), size=(40, 120), timeout=60, **options):
+    """Runs belay on a terminal of its own. `answers` are (text, keys): the keys are typed once the text
+    is on the screen, one pair after the other. `out` is all that was drawn, `raw` with its escape
+    sequences."""
+    with prepared(**options) as (environment, log):
+        environment = {**environment, "TERM": "xterm-256color"}
+        folder = repository(log)
+        child, terminal = pty.fork()
+        if child == 0:
+            os.chdir(folder)
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0))
+            os.execve(BELAY, [BELAY, *args], environment)
+        raw, seen, answers = b"", 0, list(answers)
+        deadline = time.monotonic() + timeout
+        while True:
+            ready, _, _ = select.select([terminal], [], [], 0.2)
+            if ready:
+                try:
+                    chunk = os.read(terminal, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                raw += chunk
+            if answers and answers[0][0].encode() in raw[seen:]:
+                # A prompt draws its text before it reads keys.
+                time.sleep(0.3)
+                seen = len(raw)
+                os.write(terminal, answers.pop(0)[1].encode())
+            if time.monotonic() > deadline:
+                os.kill(child, signal.SIGKILL)
+                break
+        _, status = os.waitpid(child, 0)
+        os.close(terminal)
+        calls = calls_in(log)
+    text = raw.decode(errors="replace").replace("\r\n", "\n")
+    run = Run(subprocess.CompletedProcess([], 0), calls)
+    run.code, run.raw, run.err = os.waitstatus_to_exitcode(status), text, ""
+    run.out = re.sub(
+        r"\x1b(\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\))", "", text
+    )
+    return run
+
+
+def ctrl_c(process):
+    """The terminal's Ctrl-C reaches every process of the foreground group."""
+    os.killpg(process.pid, signal.SIGINT)
+
+
 def table(text):
-    return [line.split() for line in text.splitlines()]
+    """The words of each row, down to the notes below the table."""
+    return [line.split() for line in text.partition("\n\n")[0].splitlines()]
 
 
-def summary(run):
-    """The deploy's summary table by host: host, build, trial, restart, runs, boots."""
-    rows = table(run.out)
-    header = rows.index(["host", "build", "trial", "restart", "runs", "boots"])
-    return {row[0]: row for row in rows[header + 1 :]}
+def plan_rows(run):
+    [line] = run.out.splitlines()
+    return {row["host"]: row for row in json.loads(line)["hosts"]}
 
 
+Ended = namedtuple("Ended", "word build runs boots said")
+
+
+def ended(run):
+    """How the deploy says each host ended, from its lines: `HOST: WORD; …; build B; runs R, boots D`."""
+    line = re.compile(r"([^ :]+): ([^;]+)((?:; .*)?); runs (\S+), boots (\S+)")
+    hosts = {}
+    for found in filter(None, map(line.fullmatch, run.out.splitlines())):
+        host, word, said, runs, boots = found.groups()
+        *said, build = said.removeprefix("; ").split("; ") if said else [""]
+        if not build.startswith("build "):
+            said, build = [*said, build], "build -"
+        said = "; ".join(filter(None, said))
+        hosts[host] = Ended(word, build.removeprefix("build "), runs, boots, said)
+    return hosts
+
+
+# The phases in which the engine's `status` exits 0: nothing goes on by itself.
+SETTLED = ("awaiting-confirm", "confirmed", "rolled-back")
 TRIAL_ID = "20261221T120000Z"
 
 
@@ -288,7 +403,7 @@ def engine(host, statuses=("awaiting-confirm",), restart=None, boot=None, **extr
     def status(phase):
         if isinstance(phase, dict):
             return phase
-        code = 0 if phase in ("confirmed", "rolled-back") else 75
+        code = 0 if phase in SETTLED else 75
         return answer(code, trial=trial(host, phase))
 
     kept = {"running": new(host), "boot_default": new(host)}

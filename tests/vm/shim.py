@@ -92,8 +92,14 @@ with subtest("a boot of another system replaces an earlier staged one"):
     }
     machine.succeed(f"echo {shlex.quote(json.dumps(planted))} >{STAGED}")
     set_profile(good)
+    # Another engine that is about to start a trial or to keep a system holds the lock.
+    machine.succeed(
+        "systemd-run --quiet --collect --setenv=PATH=/run/current-system/sw/bin "
+        "flock /run/belay/lock sleep 5"
+    )
+    machine.wait_until_fails("flock --nonblock /run/belay/lock true")
     status, output = stc(good, "boot")
-    assert status == 0, (status, output)
+    assert status == 0 and "waiting for another belay-host" in output, (status, output)
     machine.fail(f"test -e {STAGED}")
     assert current() == base and profile() == good, (current(), profile())
     set_profile(base)
@@ -152,7 +158,21 @@ with subtest("a healthy test is kept but never made the boot default"):
     trial = last_trial()
     assert trial["goal"] == "test" and trial["phase"] == "confirmed", trial
     no_pending()
+
+with subtest("a system that was only tested gets no generation from a rollback to it"):
+    status, output = stc(steady, "test")
+    assert status == 0 and current() == steady, (status, output)
+    set_profile(unhealthy)
+    # Its parent has a generation, which would do for it.
+    machine.succeed(f"nix-env -p {PROFILE} --delete-generations old")
+    status, output = stc(unhealthy, "switch")
+    assert status == 4 and current() == steady, (status, output, current())
+    assert profile() == unhealthy, "the rollback kept a system that was only tested"
+    assert not last_trial()["rollback"]["clean"], last_trial()
+    wait_until_settled()
     set_profile(base)
+    status, output = stc(base, "switch")
+    assert status == 0 and current() == base, (status, output)
 
 with subtest("a specialisation is tried through the parent the profile points at"):
     status, output = stc(f"{base}/specialisation/good", "switch")

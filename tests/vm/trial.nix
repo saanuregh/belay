@@ -34,11 +34,18 @@ let
         mkdir -p /run/belay-test
         if [ -e /run/belay-test/fail-hook ]; then
           echo "snapshot failed"
+          # Leaves no room for what the worker writes next.
+          if [ -e /run/belay-test/fill ]; then cat /dev/zero >/run/belay/fill || true; fi
           exit 1
         fi
         echo ran >>/run/belay-test/before-trial
       '';
-      hooks.afterConfirm.note.script = "mkdir -p /run/belay-test; echo confirmed >>/run/belay-test/after-confirm";
+      # Holds the confirm while the test has planted the file.
+      hooks.afterConfirm.note.script = ''
+        mkdir -p /run/belay-test
+        while [ -e /run/belay-test/hold-confirm ]; do sleep 1; done
+        echo confirmed >>/run/belay-test/after-confirm
+      '';
       hooks.afterRollback.note.script = "mkdir -p /run/belay-test; echo rolled-back >>/run/belay-test/after-rollback";
     };
 
@@ -105,6 +112,11 @@ let
           };
         };
       };
+      # Its snapshot alone takes longer than its activation may.
+      slow-hook.configuration.belay = {
+        activationTimeout = lib.mkForce 30;
+        hooks.beforeTrial.slow.script = "sleep 35";
+      };
       # Same kernel, other parameters: applies only after a reboot.
       kernel-params.configuration.boot.kernelParams = [ "belay-test" ];
       held-back.configuration.systemd.services.held-back.environment.VERSION = "new";
@@ -136,23 +148,24 @@ let
       # Two checks that do not decide: a service that crashes once the switch is done, and a site on a
       # private socket that answers 503 until the test plants a file.
       optional.configuration = {
-        belay.checks = {
-          crash = {
-            unit = "crash-stand-in.service";
-            required = false;
-          };
-          site = {
-            url = "http://site/";
-            unixSocket = "/run/site/site.sock";
-            required = false;
-          };
-          # Runs while the test has planted the file, for longer than a round of `check` waits.
-          hang = {
+        # Runs while the test has planted the file, for longer than a round of `check` waits.
+        belay.checks =
+          lib.genAttrs [ "hang" "hang-too" ] (_: {
             script = "while [ -e /run/belay-test/check-hangs ]; do sleep 1; done";
             timeout = 1000;
             required = false;
+          })
+          // {
+            crash = {
+              unit = "crash-stand-in.service";
+              required = false;
+            };
+            site = {
+              url = "http://site/";
+              unixSocket = "/run/site/site.sock";
+              required = false;
+            };
           };
-        };
         belay.bootCheck.timeout = 20;
         systemd.services.crash-stand-in = {
           wantedBy = [ "multi-user.target" ];

@@ -6,19 +6,29 @@
 //! is a trusted Nix user, or the host's live `trusted-public-keys` contain the operator's signing
 //! key (`build.signingPublicKeyFile`). The probe needs no sudo.
 
+mod contact;
+mod login;
+
 use std::collections::BTreeMap;
 use std::process::Command;
 
-use belay_protocol::{Phase, Protection, Report, exit};
+use belay_protocol::{Protection, Report, exit};
 use serde::Deserialize;
 
+use crate::child::{self, Stderr};
+use crate::engine;
 use crate::error::{Error, Result};
 use crate::interrupt;
 use crate::inventory::{BuildOn, Host};
+use crate::parallel;
+use crate::report::next::Typed;
 use crate::report::word;
 use crate::settings::Settings;
-use crate::ssh::{self, Connection, Stderr, Target};
+use crate::ssh::{self, Target};
 use crate::sudo::Login;
+use crate::ui::progress::Step;
+
+pub use contact::{Contact, Contacts, contact_all, contacting, try_contact};
 
 /// The engine every belay host carries in its running system.
 pub const ENGINE: &str = "/run/current-system/bin/belay-host";
@@ -80,6 +90,8 @@ impl From<Side> for BuildOn {
 pub struct BuildPlan {
     pub side: Side,
     pub reason: String,
+    /// Whether belay chose the side (`buildOn = auto`).
+    pub chosen: bool,
     /// Whether the host checks signatures on a copy; false when the login may skip them (root or
     /// a trusted user), so an unsigned local build is accepted.
     pub check_sigs: bool,
@@ -138,7 +150,7 @@ pub fn operator(settings: &Settings) -> Result<Operator> {
         "config",
         "show",
     ]);
-    let output = ssh::capture(command, "nix config show", None, Stderr::Inherit)?;
+    let output = child::capture(command, "nix config show", None, Stderr::Forward(None))?;
     if !output.success() {
         return Err(Error::failed(format!(
             "`nix config show` failed ({}); its messages are above",
@@ -162,118 +174,73 @@ pub fn operator(settings: &Settings) -> Result<Operator> {
     })
 }
 
-/// Reaches every host at its first address (or the one `addresses` names), refusing the run
-/// (exit 3) when any host cannot be reached or has a trial pending. `build_on` overrides the
-/// hosts' `buildOn`.
+/// What the reach phase found.
+#[derive(Debug)]
+pub struct Reach {
+    pub reached: Vec<Reached>,
+    /// The hosts that cannot be deployed now, and why.
+    pub refused: Vec<(String, Error)>,
+    /// How many of the reached hosts may be talked to at once.
+    pub at_once: usize,
+}
+
+impl Reach {
+    /// Refuses the run (exit 3) when any host was refused.
+    pub fn complete(mut self) -> Result<(Vec<Reached>, usize)> {
+        match self.refused.len() {
+            0 => Ok((self.reached, self.at_once)),
+            1 => Err(self.refused.remove(0).1),
+            count => Err(Error::refused(format!(
+                "{count} hosts were refused before any change:\n{}",
+                self.refused
+                    .iter()
+                    .map(|(_, error)| format!("  - {error}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ))),
+        }
+    }
+}
+
+/// Reaches every host at its first address that answers (or the one `addresses` names). A host that
+/// cannot be reached or has a trial pending is refused. `build_on` overrides the hosts' `buildOn`.
 pub fn reach_all(
     hosts: &[Host],
     operator: &Operator,
     build_on: Option<BuildOn>,
     addresses: &BTreeMap<String, String>,
-) -> Result<Vec<Reached>> {
-    let mut reached = Vec::new();
-    let mut refused = Vec::new();
-    for host in hosts {
-        interrupt::check()?;
-        let address = addresses.get(&host.name).map(String::as_str);
+) -> Result<Reach> {
+    let Contacts { found, at_once } = contact_all(hosts, addresses);
+    let contacted: Vec<_> = hosts.iter().zip(found).collect();
+    // A login that may ask something needs the terminal to itself.
+    let _step = (at_once > 1).then(|| Step::start("reading the hosts' Nix trust"));
+    let results = parallel::map(contacted, at_once, |(host, found)| {
         let wanted = build_on.unwrap_or(host.deploy.build_on);
-        match reach(host, address, wanted, operator) {
-            Ok(host) => reached.push(host),
-            Err(error) => {
-                interrupt::check()?;
-                refused.push(error);
-            }
-        }
-    }
-    match refused.len() {
-        0 => Ok(reached),
-        1 => Err(refused.remove(0)),
-        count => Err(Error::refused(format!(
-            "{count} hosts were refused before any change:\n{}",
-            refused
-                .iter()
-                .map(|error| format!("  - {error}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ))),
-    }
-}
-
-/// Logs in to one host over a fresh connection and runs the probe: the login's uid, its Nix
-/// trust, and the current engine's status. Changes nothing. With `address` only there; otherwise
-/// at the host's addresses in order, going on to the next only when SSH cannot connect.
-pub fn contact(host: &Host, address: Option<&str>) -> Result<(Target, Probe)> {
-    try_contact(host, address, Connection::Fresh)?.ok_or_else(|| unreachable(host, address))
-}
-
-/// [`contact`] over the given `connection`, or `None` when SSH cannot connect at any address.
-pub fn try_contact(
-    host: &Host,
-    address: Option<&str>,
-    connection: Connection,
-) -> Result<Option<(Target, Probe)>> {
-    for address in addresses(host, address) {
-        interrupt::check()?;
-        if let Some(contacted) = contact_at(host, address, connection)? {
-            return Ok(Some(contacted));
-        }
-    }
-    Ok(None)
-}
-
-/// The refusal of a host that SSH cannot connect to.
-pub fn unreachable(host: &Host, address: Option<&str>) -> Error {
-    Error::refused(format!(
-        "cannot reach {} at {} over SSH; ssh's messages are above",
-        host.name,
-        addresses(host, address).join(" or ")
-    ))
-}
-
-fn addresses<'a>(host: &'a Host, address: Option<&'a str>) -> Vec<&'a str> {
-    match address {
-        Some(address) => vec![address],
-        None => host.deploy.addresses.iter().map(String::as_str).collect(),
-    }
-}
-
-/// The probe at one address, or `None` when SSH cannot connect there.
-fn contact_at(
-    host: &Host,
-    address: &str,
-    connection: Connection,
-) -> Result<Option<(Target, Probe)>> {
-    let name = &host.name;
-    let target = Target {
-        address: address.to_string(),
-        user: host.deploy.user.clone(),
+        found.and_then(|contacted| reach(host, contacted, wanted, operator))
+    });
+    interrupt::check()?;
+    let mut reach = Reach {
+        reached: Vec::new(),
+        refused: Vec::new(),
+        at_once,
     };
-    let script = ["sh", "-c", PROBE, "sh", ENGINE].map(str::to_string);
-    let output = ssh::run(&target, connection, &script, None, Stderr::Inherit)?;
-    if output.unreachable() {
-        return Ok(None);
+    for (host, result) in hosts.iter().zip(results) {
+        match result {
+            Ok(reached) => reach.reached.push(reached),
+            Err(error) => reach.refused.push((host.name.clone(), error)),
+        }
     }
-    if !output.success() {
-        return Err(Error::refused(format!(
-            "cannot reach {name} at {address} over SSH ({}); ssh's messages are above",
-            output.status()
-        )));
-    }
-    let probe = parse_probe(&output.stdout).map_err(|error| {
-        Error::refused(format!("cannot read what {name} answered")).with_source(error)
-    })?;
-    Ok(Some((target, probe)))
+    Ok(reach)
 }
 
-/// Reaches one host, at `address` when given (see [`contact`]).
-pub fn reach(
+/// Decides what a deploy does with a host that answered.
+fn reach(
     host: &Host,
-    address: Option<&str>,
+    (target, probe): (Target, Probe),
     wanted: BuildOn,
     operator: &Operator,
 ) -> Result<Reached> {
     let name = &host.name;
-    let (target, probe) = contact(host, address)?;
     let (code, engine) = match probe.engine {
         Some((code, report)) => (code, Some(report)),
         None => (None, None),
@@ -322,7 +289,7 @@ fn probe_trust(
             "NIX_SSHOPTS",
             ssh::nix_sshopts(std::env::var("NIX_SSHOPTS").ok().as_deref()),
         );
-    let output = ssh::capture(command, "nix store info", None, Stderr::Capture)?;
+    let output = child::capture(command, "nix store info", None, Stderr::Capture)?;
     if !output.success() {
         return Err(Error::refused(format!(
             "cannot open the Nix store at {url} ({}): {}",
@@ -396,7 +363,7 @@ pub fn parse_probe(text: &str) -> Result<Probe> {
                             .with_source(source)
                         })?,
                     };
-                    Some((code.parse().ok(), report))
+                    Some((code.parse().ok(), engine::harmless(report)))
                 }
             };
             return Ok(Probe {
@@ -410,22 +377,22 @@ pub fn parse_probe(text: &str) -> Result<Probe> {
 
 /// A refusal when the engine reports a trial that has not settled.
 pub fn pending_trial(host: &str, code: Option<i32>, report: &Report) -> Option<Error> {
+    let typed = Typed::now();
     let settle = format!(
-        "wait for it to settle, or settle it with `belay confirm {host}` or \
-         `belay rollback {host}`"
+        "wait for it to settle, or settle it with `{}` or `{}`",
+        typed.confirm(host),
+        typed.rollback(&[host])
     );
-    match &report.trial {
-        Some(trial) if !matches!(trial.phase, Phase::Confirmed | Phase::RolledBack) => {
-            Some(Error::refused(format!(
-                "{host} has a trial in progress (id {}, phase {}); {settle}",
-                trial.id,
-                word(&trial.phase)
-            )))
-        }
-        _ if code == Some(exit::PENDING) => Some(Error::refused(format!(
+    match engine::open_trial(report) {
+        Some(trial) => Some(Error::refused(format!(
+            "{host} has a trial in progress (id {}, phase {}); {settle}",
+            trial.id,
+            word(&trial.phase)
+        ))),
+        None if code == Some(exit::PENDING) => Some(Error::refused(format!(
             "{host}'s engine reports work in progress; {settle}"
         ))),
-        _ => None,
+        None => None,
     }
 }
 
@@ -485,6 +452,7 @@ pub fn decide(
     let plan = |side, reason: String| BuildPlan {
         side,
         reason,
+        chosen: wanted == BuildOn::Auto,
         check_sigs,
     };
     match (wanted, trust) {

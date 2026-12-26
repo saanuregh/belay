@@ -8,9 +8,10 @@ use std::process::Command;
 
 use serde::Deserialize;
 
+use crate::child;
 use crate::error::{Error, Result};
-use crate::inventory::Source;
-use crate::ssh::{self, Stderr};
+use crate::inventory::{Source, fetch_may_ask};
+use crate::ui::progress::{self, Step};
 
 /// The environment variable that names the flake to use without `--flake`.
 pub const FLAKE_ENV: &str = "BELAY_FLAKE";
@@ -29,7 +30,7 @@ pub fn default_source(
                 "no flake.nix in this folder or above; pass `--flake REF`, or set {FLAKE_ENV} to \
                  your flake's absolute path or URL to use belay from any folder"
             ))
-            .with_url("https://github.com/saanuregh/belay#readme")),
+            .with_see("https://github.com/saanuregh/belay#readme")),
         };
     };
     let reference = value
@@ -97,7 +98,9 @@ fn nix_flake(words: &[&str], reference: &str) -> Result<String> {
         .args(words)
         .arg(reference);
     let label = format!("nix flake {}", words[0]);
-    let output = ssh::capture(command, &label, None, Stderr::Inherit)?;
+    let step = (!fetch_may_ask(reference)).then(|| Step::start("reading the flake"));
+    let output = child::capture(command, &label, None, progress::nix_stderr())?;
+    drop(step);
     if !output.success() {
         return Err(Error::failed(format!(
             "`{label}` of {reference} failed ({}); its messages are above",

@@ -56,12 +56,18 @@ fn hook_units_without_a_plain_command_are_errors() {
 }
 
 #[test]
-fn timers_start_the_one_rollback_service_and_unload_after_firing() {
-    let text = timer("T", TimerKind::Confirm, 180);
+fn timers_hold_a_fixed_deadline_and_start_the_one_rollback_service() {
+    let text = timer("T", TimerKind::Confirm, Duration::from_millis(5_900), 180);
+    // Rounded up, so it never fires early.
+    assert!(text.contains("\nOnBootSec=186\n"), "{text}");
     assert!(text.contains("\nOnActiveSec=180\n"), "{text}");
     assert!(text.contains("\nAccuracySec=1s\n"), "{text}");
     assert!(text.contains("\nRemainAfterElapse=no\n"), "{text}");
     assert!(text.contains("\nUnit=belay-rollback-T.service\n"), "{text}");
+    assert!(
+        text.contains("\nIgnoreOnIsolate=yes\n\n[Timer]\n"),
+        "{text}"
+    );
 }
 
 fn rollback() -> Rollback {
@@ -71,7 +77,10 @@ fn rollback() -> Rollback {
         old_switch: "/nix/store/old/bin/switch-to-configuration".into(),
         tools: "/nix/store/old/sw/bin".into(),
         restore_profile: false,
-        old_staged: false,
+        old_target: "/nix/store/old".into(),
+        old_kept: true,
+        menu_limit: None,
+        leave_loader: false,
         reboot_on_failure: true,
         install_bootloader: None,
         hooks: vec![],
@@ -83,6 +92,7 @@ fn rollback() -> Rollback {
 fn the_rollback_service_runs_the_old_systems_shell_on_the_script() {
     let text = rollback_service(&rollback());
     for line in [
+        "IgnoreOnIsolate=yes",
         "Type=oneshot",
         "RemainAfterExit=yes",
         "Environment=NIXOS_NO_CHECK=1",
@@ -129,10 +139,10 @@ fn every_rollback_script_is_valid_sh() {
     plan.hooks = vec![hook("belay-hook-afterRollback-n.service", HOOK_UNIT, "T").unwrap()];
     for restore_profile in [false, true] {
         for reboot_on_failure in [false, true] {
-            for old_staged in [false, true] {
+            for leave_loader in [false, true] {
                 plan.restore_profile = restore_profile;
                 plan.reboot_on_failure = reboot_on_failure;
-                plan.old_staged = old_staged;
+                plan.leave_loader = leave_loader;
                 let output = std::process::Command::new("sh")
                     .args(["-n", "-c", &rollback_script(&plan)])
                     .output()
@@ -165,7 +175,7 @@ fn the_rollback_script_reads_the_staged_record_belay_host_writes() {
             "-c",
             &format!(
                 "{}\nstaged_field default \"$1\"; staged_field loader \"$1\"; \
-                 clear_oneshot extlinux && echo cleared",
+                 staged_field absent \"$1\"; clear_oneshot extlinux && echo cleared",
                 part("clear-oneshot")
             ),
             "sh",
@@ -188,6 +198,82 @@ fn the_rollback_script_reads_the_staged_record_belay_host_writes() {
 }
 
 #[test]
+fn the_rollback_script_checks_that_grub_has_no_one_time_entry_left() {
+    let env = std::env::temp_dir().join(format!("belay-grubenv-{}", std::process::id()));
+    // A `grub-editenv` whose `unset` does nothing, so the file says what is left.
+    let script = format!(
+        "grub-editenv() {{ [ \"$2\" != list ] || cat \"$1\"; }}\n{}\nclear_oneshot grub",
+        part("clear-oneshot").replace("/boot/grub/grubenv", &env.display().to_string()),
+    );
+    let cleared = |left: &str| {
+        std::fs::write(&env, left).unwrap();
+        let status = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .status();
+        status.expect("run sh").success()
+    };
+    assert!(cleared(""));
+    assert!(cleared("saved_entry=0\nnext_entry=\nmy_next_entry=2\n"));
+    assert!(!cleared("next_entry=NixOS\nsaved_entry=0\n"));
+    assert!(!cleared("saved_entry=0\nnext_entry=1>2\n"));
+    std::fs::remove_file(&env).unwrap();
+}
+
+#[test]
+fn a_restored_profile_puts_the_old_system_where_its_boot_menu_lists_it() {
+    let scratch = std::env::temp_dir().join(format!("belay-profile-{}", std::process::id()));
+    let profiles = scratch.join("profiles");
+    let link = |name: &str| {
+        let target = std::fs::read_link(profiles.join(name)).ok()?;
+        Some(target.file_name()?.to_string_lossy().into_owned())
+    };
+    // Two generations are newer than the old system's.
+    for (limit, holds_old, ran) in [
+        (None, "system-9-link", "old"),
+        (Some(3), "system-9-link", "old"),
+        (Some(2), "system-12-link", "old"),
+        (Some(1), "system-12-link", "old"),
+        // A specialisation of it ran, which no generation holds itself.
+        (None, "system-9-link", "old-night"),
+    ] {
+        std::fs::create_dir_all(&profiles).unwrap();
+        for (generation, system) in [(8, "old"), (9, "old"), (10, "other"), (11, "new")] {
+            let store = scratch.join(system);
+            std::fs::create_dir_all(&store).unwrap();
+            std::fs::write(store.join("nixos-version"), "").unwrap();
+            let link = profiles.join(format!("system-{generation}-link"));
+            std::os::unix::fs::symlink(store, link).unwrap();
+        }
+        std::os::unix::fs::symlink("system-11-link", profiles.join("system")).unwrap();
+        let limit = limit.unwrap_or(0).to_string();
+        let script = format!(
+            "set -u\nid=T\nold={}\n{}{}restore_profile",
+            scratch.join(ran).display(),
+            part("held-system"),
+            fill(
+                &part("restore-profile"),
+                &[
+                    ("OLD_TARGET", &quote(&scratch.join("old").to_string_lossy())),
+                    ("MENU_LIMIT", &limit),
+                ],
+            )
+            .replace("/nix/var/nix/profiles", &profiles.display().to_string()),
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .expect("run sh");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(link("system").as_deref(), Some(holds_old), "limit {limit}");
+        assert_eq!(link(holds_old).as_deref(), Some("old"), "limit {limit}");
+        assert_eq!(std::fs::read_dir(&profiles).unwrap().count(), {
+            if holds_old == "system-9-link" { 5 } else { 6 }
+        });
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+}
+
+#[test]
 fn the_rollback_script_restores_the_profile_only_when_a_tool_had_moved_it() {
     let mut plan = rollback();
     plan.restore_profile = true;
@@ -200,20 +286,20 @@ fn the_rollback_script_restores_the_profile_only_when_a_tool_had_moved_it() {
 }
 
 #[test]
-fn a_staged_old_system_gets_its_profile_back_but_not_its_boot() {
+fn an_untried_old_system_gets_its_profile_back_but_not_its_boot() {
     let mut plan = rollback();
     plan.restore_profile = true;
     let boots = rollback_script(&plan);
-    assert!(boots.contains("\nold_staged=no\n"), "{boots}");
-    plan.old_staged = true;
-    let staged = rollback_script(&plan);
-    assert!(staged.contains("\nold_staged=yes\n"), "{staged}");
+    assert!(boots.contains("\nleave_loader=no\n"), "{boots}");
+    plan.leave_loader = true;
+    let leaves = rollback_script(&plan);
+    assert!(leaves.contains("\nleave_loader=yes\n"), "{leaves}");
     // The choice is made in the script from the value, so both carry the same branch.
     assert!(
-        staged.contains("if [ \"$old_staged\" = yes ]; then"),
-        "{staged}"
+        leaves.contains("if [ \"$leave_loader\" = yes ]; then"),
+        "{leaves}"
     );
-    assert!(staged.contains("restore_profile; then"), "{staged}");
+    assert!(leaves.contains("restore_profile; then"), "{leaves}");
 }
 
 #[test]
@@ -289,4 +375,164 @@ fn a_clock_step_does_not_end_the_lock_retry_early() {
         "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Runs a rendered rollback script in a scratch directory in place of `/run/belay/T`, with
+/// stand-ins for the programs that would touch the host. `prepare` breaks the directory first.
+/// Returns how `claim` and `run` ended, and the files `run` left.
+fn run_rollback(
+    name: &str,
+    prepare: fn(&std::path::Path),
+) -> ([(Option<i32>, String); 2], Vec<String>) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = std::env::temp_dir().join(format!("belay-{name}-{}", std::process::id()));
+    let (bin, dir) = (scratch.join("bin"), scratch.join("trial"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    // `cat` too, because `/dev/full` never ends when read.
+    for (program, text) in [
+        ("systemctl", "exit 0"),
+        ("cat", "exit 0"),
+        (
+            "switch",
+            // Holds its lock once, when the test has planted the file.
+            "echo activating || exit 101\n\
+             if [ -e \"${0%/*}/held\" ]; then rm \"${0%/*}/held\"\n\
+             echo 'Could not acquire lock'; exit 11; fi\n\
+             : >\"$0-done\"",
+        ),
+    ] {
+        let path = bin.join(program);
+        std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    prepare(&dir);
+    let mut plan = rollback();
+    plan.reboot_on_failure = false;
+    plan.old_switch = bin.join("switch").display().to_string();
+    let script = rollback_script(&plan)
+        .replace("/run/belay/T", &dir.display().to_string())
+        .replace(
+            "PATH='/nix/store/old/sw/bin'",
+            &format!("PATH={}:$PATH", bin.display()),
+        );
+    let ran = ["claim", "run"].map(|step| {
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script, "rollback.sh", step])
+            .output()
+            .expect("run sh");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.code(), stderr)
+    });
+    let activated = bin.join("switch-done").exists();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    std::fs::remove_dir_all(&scratch).unwrap();
+    assert!(activated, "the old system was not activated: {ran:?}");
+    (ran, left)
+}
+
+#[test]
+fn the_rollback_runs_when_its_directory_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ([claim, run], _) = run_rollback("read-only", |dir| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    });
+    assert_eq!(claim.0, Some(0), "{claim:?}");
+    assert!(claim.1.contains("rolling back anyway"), "{claim:?}");
+    assert_eq!(run.0, Some(0), "{run:?}");
+}
+
+#[test]
+fn the_rollback_waits_for_the_lock_when_it_cannot_write_its_log() {
+    let ([_, run], _) = run_rollback("locked", |dir| {
+        std::os::unix::fs::symlink("/dev/full", dir.join("rollback.log")).unwrap();
+        std::fs::write(dir.with_file_name("bin").join("held"), "").unwrap();
+    });
+    assert_eq!(run.0, Some(0), "{run:?}");
+}
+
+#[test]
+fn the_rollback_runs_the_switch_again_when_its_output_does_not_fit() {
+    let ([claim, run], left) = run_rollback("full", |dir| {
+        std::os::unix::fs::symlink("/dev/full", dir.join("rollback.log")).unwrap();
+    });
+    assert_eq!((claim.0, run.0), (Some(0), Some(0)), "{claim:?} {run:?}");
+    let kept = ["decision", "rollback", "rollback-started", "rollback.log"];
+    assert_eq!(left, kept);
+}
+
+#[test]
+fn a_rollback_record_that_does_not_fit_is_not_put_in_place() {
+    let ([_, run], left) = run_rollback("no-record", |dir| {
+        std::os::unix::fs::symlink("/dev/full", dir.join("rollback.tmp")).unwrap();
+        std::fs::write(dir.join("check-output.json"), "{}").unwrap();
+    });
+    assert_eq!(run.0, Some(0), "{run:?}");
+    assert!(run.1.contains("cannot record"), "{run:?}");
+    // Nor is `rollback-started` left, by which `stop-post` would take it for a killed one.
+    assert_eq!(left, ["decision"]);
+}
+
+#[test]
+fn a_failed_rollback_reboots_only_when_the_loader_starts_the_old_system() {
+    let scratch = std::env::temp_dir().join(format!("belay-decide-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    // The shell that ran `boot`, or the one that `stop-post` starts after the first was killed.
+    let decide = |setup: &str| {
+        let script = format!(
+            "old=/old\ndir={0}\nlock=never\nloader=known\nleave_loader=no\nreboot=no\n{1}\n\
+             held_system() {{ echo /old; }}\ndecide() {{\n{2}\n}}\n{setup}\ndecide 1\necho \"$reboot\"\n",
+            scratch.display(),
+            part("clear-oneshot"),
+            part("reboot-decision").replace("/var/lib/belay", &scratch.display().to_string())
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .expect("run sh");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        stdout.lines().last().unwrap_or_default().to_string()
+    };
+    assert_eq!(decide(""), "yes");
+    assert_eq!(decide("loader=unknown"), "no");
+    assert_eq!(decide("leave_loader=yes"), "no");
+    // The staged record says what the loader started before the rollback ran `boot`.
+    let staged = r#"{"system":"/new","default":"/old","protection":"kexec","loader":"grub"}"#;
+    std::fs::write(scratch.join("staged.json"), staged).unwrap();
+    assert_eq!(decide(""), "yes");
+    assert_eq!(decide("loader=unknown"), "no");
+    std::fs::remove_dir_all(&scratch).unwrap();
+}
+
+#[test]
+fn a_failed_boot_of_the_old_system_is_known_after_the_rollback_was_killed() {
+    let scratch = std::env::temp_dir().join(format!("belay-boot-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let after = |boot: &str| {
+        let restore = fill(&part("restore-and-boot"), &[("INSTALL", "")]);
+        let dispatch = part("dispatch");
+        let stop_post = &dispatch[..dispatch.find("case ").unwrap()];
+        let script = format!(
+            "old=/old\ndir={}\nswitch={boot}\nlock=acquired\nleave_loader=no\nboot=ok\nloader=known\n\
+             restore_profile() {{ :; }}\nrecord() {{ echo \"$boot $loader\"; }}\n{stop_post}\n\
+             touch \"$dir/rollback-started\"\nbooting() {{\n{restore}\n}}\nbooting\n\
+             boot=ok\nloader=known\nstop_post\n",
+            scratch.display(),
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .expect("run sh");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    assert_eq!(after("true"), "ok known\n");
+    assert_eq!(after("false"), "failed unknown\n");
+    std::fs::remove_dir_all(&scratch).unwrap();
 }

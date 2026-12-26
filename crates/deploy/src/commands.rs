@@ -1,27 +1,28 @@
 //! `belay confirm`, `rollback` and `restart`: one engine command per host, for hosts outside a
 //! deploy, such as a trial whose deployer went away or a restart left owed.
 
-use std::time::Instant;
+mod restart;
+
+use std::cell::Cell;
 
 use belay_protocol::{Phase, Report, exit};
 
 use crate::cli::Global;
-use crate::drive::{Trial, runs_and_boots};
+use crate::drive::{Trial, rollback_at, words};
 use crate::engine;
 use crate::error::{Error, Result};
 use crate::interrupt;
 use crate::inventory::{self, Host, Selection, Selector};
-use crate::reach;
-use crate::report::{Outcome, word};
-use crate::restart::{self, Restarted};
-use crate::session::Session;
-use crate::settle;
-use crate::setup::{OnDemand, Setup};
+use crate::reach::{self, Contacts, Probe};
+use crate::report::Outcome;
+use crate::report::next::Typed;
+use crate::root;
+use crate::setup::OnDemand;
 use crate::ssh::{Connection, Target};
-use crate::sudo::{self, Login};
-use crate::terminal;
-use crate::ui::progress::{HostJob, SessionGuard};
+use crate::ui::progress::HostJob;
 use crate::ui::{self, Palette};
+
+pub use restart::restart;
 
 /// The selected hosts in wave order.
 fn selected(global: &Global, selection: &Selection) -> Result<Vec<Host>> {
@@ -39,54 +40,45 @@ fn one(global: &Global, name: &str) -> Result<Host> {
     Ok(selected(global, &selection)?.remove(0))
 }
 
-/// A host reached over a fresh connection, with its engine's report and root on it.
-struct Reached<'a> {
-    session: Session,
+/// A host that answered and has an engine.
+struct Contacted {
+    /// Where and what answered.
+    found: (Target, Probe),
     report: Report,
-    setup: &'a Setup,
+    /// Whether its login asked something, and so may ask again.
+    asks: bool,
 }
 
 /// Reaches `host`, at `address` when given, and requires its engine.
-fn contact(host: &Host, address: Option<&str>) -> Result<(Target, u32, Report)> {
-    let (target, probe) = reach::contact(host, address)?;
-    let Some((_, report)) = probe.engine else {
-        return Err(Error::refused(format!(
-            "{} is not on belay yet: its running system has no engine",
-            host.name
-        )));
-    };
-    Ok((target, probe.uid, report))
+fn contact(host: &Host, address: Option<&str>) -> Result<Contacted> {
+    let addresses = address
+        .map(|address| (host.name.clone(), address.to_string()))
+        .into_iter()
+        .collect();
+    let Contacts { mut found, at_once } =
+        reach::contact_all(std::slice::from_ref(host), &addresses);
+    interrupt::check()?;
+    let found = found.remove(0)?;
+    let report = engine_of(host, &found.1)?;
+    Ok(Contacted {
+        found,
+        report,
+        asks: at_once == 1,
+    })
 }
 
-/// Settles root on a contacted host. The settings are loaded only for a login that needs sudo, or
-/// when the command `runs_programs` of the operator's.
-fn with_root<'a>(
-    global: &Global,
-    on_demand: &'a OnDemand,
-    runs_programs: bool,
-    host: &Host,
-    (target, uid, report): (Target, u32, Report),
-) -> Result<Reached<'a>> {
-    let session = Session::default();
-    let login = Login {
-        name: &host.name,
-        target: &target,
-        root: uid == 0,
-    };
-    let setup = on_demand.get(runs_programs || !login.root)?;
-    let credentials = sudo::collect(
-        &[login],
-        setup.settings.sudo.password_command.as_deref(),
-        &setup.programs,
-        !global.non_interactive,
-    )?;
-    session.reached(&host.name, target);
-    session.set_credentials(credentials);
-    Ok(Reached {
-        session,
-        report,
-        setup,
-    })
+/// The engine's report of a host that answered.
+pub fn engine_of(host: &Host, probe: &Probe) -> Result<Report> {
+    probe
+        .engine
+        .as_ref()
+        .map(|(_, report)| report.clone())
+        .ok_or_else(|| {
+            Error::refused(format!(
+                "{} is not on belay yet: its running system has no engine",
+                host.name
+            ))
+        })
 }
 
 /// The engine that owns the host's newest trial, or the running system's.
@@ -102,41 +94,41 @@ fn owner(report: &Report) -> &str {
 /// decides.
 pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32> {
     let host = one(global, name)?;
-    let contacted = contact(&host, address)?;
-    let trial = contacted
-        .2
-        .trial
-        .as_ref()
-        .filter(|trial| !matches!(trial.phase, Phase::Confirmed | Phase::RolledBack));
-    let Some(trial) = trial else {
+    let Contacted {
+        found: contacted,
+        report,
+        asks,
+    } = contact(&host, address)?;
+    let Some(trial) = engine::open_trial(&report) else {
         return Err(Error::refused(format!("{name} has no trial to confirm")));
     };
     if trial.phase != Phase::AwaitingConfirm {
         return Err(Error::refused(format!(
-            "trial {} on {name} is {}, not awaiting its confirm; try again once it is",
+            "trial {} on {name} is not ready to confirm yet: {}",
             trial.id,
-            word(&trial.phase)
+            words::phase(trial)
         )));
     }
     let (id, new) = (trial.id.clone(), trial.new.clone());
+    let deadline = rollback_at(trial.seconds_left);
     // The outside-in checks and the confirm's fresh login use the address that answered.
     let address = contacted.0.address.clone();
     let on_demand = OnDemand::new(&global.source);
     let runs_checks = !host.deploy.checks.is_empty();
-    let reached = with_root(global, &on_demand, runs_checks, &host, contacted)?;
-    let mut progress_session = SessionGuard::start(global.color, global.json);
-    let job = HostJob::standalone(name, "running outside-in proofs…");
+    let (session, setup) =
+        root::session(global, &on_demand, runs_checks, &[(name, &contacted)], 1)?;
+    let job = HostJob::alone(name, "confirming", !asks);
     let driver = Trial {
-        session: &reached.session,
-        programs: &reached.setup.programs,
+        session: &session,
+        programs: &setup.programs,
         host: &host,
         address: &address,
         new: &new,
         progress: &job,
+        confirm_sent: Cell::new(false),
     };
-    let driven = driver.try_confirm(&id);
+    let driven = driver.confirm_once(&id, deadline);
     job.hide();
-    progress_session.finish();
     let driven = driven.map_err(|why| Error::refused(format!("{name}: not confirmed: {why}")))?;
     if global.json {
         ui::println_out(
@@ -145,37 +137,24 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
                 "host": name,
                 "outcome": driven.outcome,
                 "trial": driven.trial,
-                "message": driven.message,
+                "message": (!driven.details.is_empty()).then(|| driven.details.join("; ")),
                 "report": driven.report,
             })
             .to_string(),
         );
     } else {
         let palette = Palette::stdout(global.color);
-        let where_ = driven
-            .report
-            .as_ref()
-            .map(runs_and_boots)
-            .unwrap_or_default();
-        let message = driven
-            .message
-            .as_deref()
-            .map_or_else(String::new, |message| format!("; {message}"));
-        if palette.styled {
-            let (mark, status) = match driven.outcome {
-                Outcome::Done => (palette.check_mark(), palette.ok(driven.trial)),
-                Outcome::RolledBack | Outcome::NeedsHuman => {
-                    (palette.cross_mark(), palette.err(driven.trial))
-                }
-                _ => (palette.warn_mark(), palette.warn(driven.trial)),
-            };
-            ui::println_out(&format!(
-                "{mark} {}: {status}: {where_}{message}",
-                palette.bold(name)
-            ));
-        } else {
-            ui::println_out(&format!("{name}: {}: {where_}{message}", driven.trial));
+        let (mark, what) = match driven.outcome {
+            Outcome::Done => (palette.check_mark(), "kept"),
+            Outcome::RolledBack => (palette.cross_mark(), "rolled back"),
+            _ => (palette.cross_mark(), "needs a human"),
+        };
+        let mut parts = vec![what.to_string()];
+        if driven.outcome == Outcome::Done {
+            parts.extend(driven.report.as_ref().map(words::state));
         }
+        parts.extend(driven.details);
+        ui::println_out(&ui::host_line(palette, &mark, name, &parts.join("; ")));
     }
     Ok(match driven.outcome {
         Outcome::Done => exit::OK,
@@ -190,12 +169,17 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
 pub fn rollback(global: &Global, name: &str) -> Result<i32> {
     let host = one(global, name)?;
     let on_demand = OnDemand::new(&global.source);
-    let reached = with_root(global, &on_demand, false, &host, contact(&host, None)?)?;
+    let Contacted {
+        found: contacted,
+        report,
+        ..
+    } = contact(&host, None)?;
+    let (session, _) = root::session(global, &on_demand, false, &[(name, &contacted)], 1)?;
     let answer = engine::call(
-        &reached.session,
+        &session,
         name,
         Connection::Fresh,
-        owner(&reached.report),
+        owner(&report),
         &["rollback"],
         true,
     )?;
@@ -203,8 +187,9 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
         return Err(Error::new(
             exit::NEEDS_HUMAN,
             format!(
-                "{name}: the rollback gave no report ({}); see `belay status {name}`",
-                answer.why()
+                "{name}: the rollback gave no report ({}); look: {}",
+                answer.why(),
+                Typed::now().status(&[name])
             ),
         ));
     };
@@ -226,16 +211,10 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
                     })
                     .to_string(),
                 );
-            } else if palette.styled {
-                ui::println_out(&format!(
-                    "{} {}: {}: {}",
-                    palette.check_mark(),
-                    palette.bold(name),
-                    palette.ok("rolled back"),
-                    runs_and_boots(report)
-                ));
             } else {
-                ui::println_out(&format!("{name}: rolled back: {}", runs_and_boots(report)));
+                let text = format!("rolled back; {}", words::state(report));
+                let mark = palette.check_mark();
+                ui::println_out(&ui::host_line(palette, &mark, name, &text));
             }
             Ok(exit::OK)
         }
@@ -254,204 +233,18 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
                     })
                     .to_string(),
                 );
-            } else if palette.styled {
-                ui::println_out(&format!(
-                    "{} {}: {}: {}; see `belay status {name}`",
-                    palette.cross_mark(),
-                    palette.bold(name),
-                    palette.err("the rollback did not finish cleanly"),
-                    runs_and_boots(report)
-                ));
             } else {
-                ui::println_out(&format!(
-                    "{name}: the rollback did not finish cleanly: {}; see `belay status {name}`",
-                    runs_and_boots(report)
-                ));
+                let rollback = report.trial.as_ref();
+                let text = format!(
+                    "needs a human; {}; {}; look: {}",
+                    words::unclean(rollback.and_then(|trial| trial.rollback.as_ref())),
+                    words::state(report),
+                    Typed::now().status(&[name])
+                );
+                let mark = palette.cross_mark();
+                ui::println_out(&ui::host_line(palette, &mark, name, &text));
             }
             Ok(exit::NEEDS_HUMAN)
         }
     }
-}
-
-/// `belay restart`: restarts each selected host that owes a restart, one at a time, and waits
-/// for its new boot, its boot check and the checks that do not decide. An unprotected restart is
-/// announced, not refused: the operator asked for it.
-pub fn restart(global: &Global, selection: &Selection, pick: bool) -> Result<i32> {
-    if pick && (global.non_interactive || !terminal::present()) {
-        return Err(Error::refused(
-            "`--pick` needs an interactive terminal; pass host selectors instead",
-        ));
-    }
-    let palette = Palette::stdout(global.color);
-    let mut codes = Vec::new();
-    let on_demand = OnDemand::new(&global.source);
-    let hosts = if pick {
-        let all = inventory::all_deployable(&global.source)?;
-        terminal::pick_hosts(
-            &all,
-            "Select hosts to restart",
-            Palette::stderr(global.color),
-        )?
-    } else {
-        selected(global, selection)?
-    };
-    for host in hosts {
-        interrupt::check()?;
-        let name = &host.name;
-        let reached = with_root(global, &on_demand, false, &host, contact(&host, None)?)?;
-        let Some(owed) = engine::restart_owed(&reached.report) else {
-            if global.json {
-                ui::println_out(
-                    &serde_json::json!({
-                        "type": "restart",
-                        "host": name,
-                        "status": "not-needed",
-                        "report": reached.report,
-                    })
-                    .to_string(),
-                );
-            } else if palette.styled {
-                ui::println_out(&format!(
-                    "{} {}: {}",
-                    palette.check_mark(),
-                    palette.bold(name),
-                    palette.dim("no restart needed")
-                ));
-            } else {
-                ui::println_out(&format!("{name}: no restart needed"));
-            }
-            continue;
-        };
-        eprintln!("belay: {name}: restart needed: {}", restart::why(owed));
-        if let Some(why) = restart::unprotected(reached.report.boot.as_ref()) {
-            eprintln!("belay: {name}: warning: {why}");
-        }
-        let mut progress_session = SessionGuard::start(global.color, global.json);
-        let job = HostJob::standalone(name, "restarting…");
-        let code = match restart::restart(
-            &reached.session,
-            &host,
-            engine::CURRENT,
-            &reached.report,
-            &job,
-        ) {
-            Restarted::Done(report) => {
-                let warning = settle::wait(&reached.session, &host, Instant::now(), &job);
-                job.hide();
-                progress_session.finish();
-                if global.json {
-                    ui::println_out(
-                        &serde_json::json!({
-                            "type": "restart",
-                            "host": name,
-                            "status": "done",
-                            "warning": warning,
-                            "report": report,
-                        })
-                        .to_string(),
-                    );
-                } else {
-                    let note = warning
-                        .as_deref()
-                        .map_or_else(String::new, |warning| format!("; {warning}"));
-                    if palette.styled {
-                        ui::println_out(&format!(
-                            "{} {}: {}: {}{note}",
-                            palette.check_mark(),
-                            palette.bold(name),
-                            palette.ok("restart done"),
-                            runs_and_boots(&report)
-                        ));
-                    } else {
-                        ui::println_out(&format!(
-                            "{name}: restart done: {}{note}",
-                            runs_and_boots(&report)
-                        ));
-                    }
-                }
-                exit::OK
-            }
-            Restarted::Refused(why) => {
-                job.hide();
-                progress_session.finish();
-                if global.json {
-                    ui::println_out(
-                        &serde_json::json!({
-                            "type": "restart",
-                            "host": name,
-                            "status": "refused",
-                            "message": why,
-                        })
-                        .to_string(),
-                    );
-                } else if palette.styled {
-                    ui::println_out(&format!(
-                        "{} {}: {}; the restart is still needed",
-                        palette.warn_mark(),
-                        palette.bold(name),
-                        palette.warn(&why)
-                    ));
-                } else {
-                    ui::println_out(&format!("{name}: {why}; the restart is still needed"));
-                }
-                exit::REFUSED
-            }
-            Restarted::NeedsHuman(report, why) => {
-                job.hide();
-                progress_session.finish();
-                if global.json {
-                    ui::println_out(
-                        &serde_json::json!({
-                            "type": "restart",
-                            "host": name,
-                            "status": "needs-human",
-                            "message": why,
-                            "report": report,
-                        })
-                        .to_string(),
-                    );
-                } else if palette.styled {
-                    ui::println_out(&format!(
-                        "{} {}: {}; see `belay status {name}`",
-                        palette.cross_mark(),
-                        palette.bold(name),
-                        palette.err(&why)
-                    ));
-                } else {
-                    ui::println_out(&format!("{name}: {why}; see `belay status {name}`"));
-                }
-                exit::NEEDS_HUMAN
-            }
-            Restarted::Interrupted(why) => {
-                job.hide();
-                progress_session.finish();
-                if global.json {
-                    ui::println_out(
-                        &serde_json::json!({
-                            "type": "restart",
-                            "host": name,
-                            "status": "interrupted",
-                            "message": why,
-                        })
-                        .to_string(),
-                    );
-                } else if palette.styled {
-                    ui::println_out(&format!(
-                        "{} {}: {}; see `belay status {name}`",
-                        palette.warn_mark(),
-                        palette.bold(name),
-                        palette.warn(&why)
-                    ));
-                } else {
-                    ui::println_out(&format!("{name}: {why}; see `belay status {name}`"));
-                }
-                exit::INTERRUPTED
-            }
-        };
-        codes.push(code);
-    }
-    Ok([exit::INTERRUPTED, exit::NEEDS_HUMAN, exit::REFUSED]
-        .into_iter()
-        .find(|code| codes.contains(code))
-        .unwrap_or(exit::OK))
 }

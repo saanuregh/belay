@@ -3,16 +3,19 @@
 or like the fake host in $BELAY_FAKES (fleet.py), which runs commands for real.
 
 STUB_HOSTS is a JSON file keyed by address: `uid`, `keys` (the live trusted-public-keys, or
-null when `nix config show` fails), `engine` (null without belay-host, else `{"exit", "report"}`),
-`sudo` (`"nopasswd"` or the password `sudo --stdin` accepts), and `unreachable`. Remote builds
-print the output path STUB_TOPLEVELS names for the derivation.
+null when `nix config show` fails), `engine` (null without belay-host, else `{"exit", "report"}`, and
+`delay` as below),
+`sudo` (`"nopasswd"` or the password `sudo --stdin` accepts), `sudo_error` (what sudo says instead of
+accepting any password), `unreachable`, `asks` (it only lets in a login that may ask), and `holds` (the seconds
+until somebody approves its first login, of which the fake waits four at most). Remote builds
+print the output path STUB_TOPLEVELS names for the derivation, after `build_delay` seconds.
 
 A fake engine answers `…/bin/belay-host <command>` from the host's `trial` object: `start`,
 `confirm`, `rollback`, `restart` and `check` are `{"exit", "report"}` answers (or a list, one per call;
 `delay` seconds to wait before answering), and
 `status` maps the last of those commands but `check` to run (`"start"`, …) to a list of answers, one per call,
 the last repeated. Before any of them ran, `status` answers like the probe (`engine`). Calls are
-counted in STUB_STATE. `echo` prints its words; `fail N` exits N.
+counted in STUB_STATE. `echo` prints its words; `fail N` exits N; `hang N` ends after N seconds.
 """
 
 import json
@@ -62,6 +65,22 @@ host = fleet.hosts().get(address)
 if host is None or host.get("unreachable"):
     print(f"ssh: connect to host {address}: Connection refused", file=sys.stderr)
     sys.exit(255)
+if host.get("asks") and "BatchMode=yes" in options:
+    print(f"{address}: Permission denied (publickey).", file=sys.stderr)
+    sys.exit(255)
+
+approved = os.path.join(os.environ.get("STUB_STATE", ""), address + ".approved")
+if host.get("holds") and not os.path.exists(approved):
+    sys.stderr.write("# To authenticate, visit: https://login.example.net/a/1")
+    sys.stderr.flush()
+    time.sleep(min(host["holds"], 4))
+    limits = dict(option.split("=", 1) for option in options)
+    if host["holds"] > int(limits["ServerAliveInterval"]) * int(
+        limits["ServerAliveCountMax"]
+    ):
+        print(f"Connection to {address} port 22 timed out", file=sys.stderr)
+        sys.exit(255)
+    open(approved, "w").close()
 
 folder = host.get("folder")
 if command[:2] == ["sh", "-c"] and command[2].startswith("printf 'uid="):
@@ -69,8 +88,11 @@ if command[:2] == ["sh", "-c"] and command[2].startswith("printf 'uid="):
     if host.get("keys") is not None:
         print("trusted-public-keys=" + " ".join(host["keys"]))
     else:
-        print("trusted-public-keys-error=error: experimental Nix feature 'nix-command' is disabled")
+        print(
+            "trusted-public-keys-error=error: experimental Nix feature 'nix-command' is disabled"
+        )
     engine = host.get("engine")
+    time.sleep((engine or {}).get("delay", 0))
     if folder:
         code, report = fleet.Engine(host).status()
         engine = {"exit": code, "report": report}
@@ -88,6 +110,9 @@ if command[:1] == ["sudo"]:
         sys.exit(0 if sudo == "nopasswd" else 1)
     if command[:7] != ["sudo", "-k", "--prompt=", "--stdin", "--", "env", "--"]:
         sys.exit(f"fake ssh: unexpected sudo command {command}")
+    if host.get("sudo_error"):
+        print(host["sudo_error"], file=sys.stderr)
+        sys.exit(1)
     first = stdin.split("\n", 1)[0]
     if sudo != "nopasswd" and first != sudo:
         print("sudo: 1 incorrect password attempt", file=sys.stderr)
@@ -100,6 +125,9 @@ if command == ["true"]:
     sys.exit(0)
 if command[:1] == ["echo"] and not folder:
     print(" ".join(command[1:]))
+    sys.exit(0)
+if command[:1] == ["hang"] and not folder:
+    time.sleep(int(command[1]))
     sys.exit(0)
 if command[:1] == ["fail"] and not folder:
     print("failing on purpose", file=sys.stderr)
@@ -153,6 +181,7 @@ if command[:1] and command[0].endswith("/bin/belay-host"):
     answer(answers[min(count, len(answers) - 1)])
 
 if command[:1] == ["nix"] and "build" in command:
+    time.sleep(host.get("build_delay", 0))
     print("\n".join(fleet.build(command)))
     sys.exit(0)
 if folder:

@@ -81,19 +81,39 @@ with subtest("a tool's switch to the running staged system changes nothing"):
 
 with subtest("a trial rolled back to a staged system keeps its stage"):
     rolled = candidates["rolled"]
-    machine.succeed(f"nix-env -p {PROFILE} --set {rolled}")
-    code, report = call(rolled, "start", "--confirm", "remote")
-    assert code == 0 and report["trial"]["old"] == good, (code, report)
-    code, report = call(rolled, "status", "--wait")
-    assert code == 0 and report["trial"]["phase"] == "awaiting-confirm", (code, report)
-    code, report = call(rolled, "rollback")
-    assert code == 1 and report["trial"]["rollback"]["clean"], (code, report)
-    assert running() == good and profile() == good, (running(), profile())
-    assert boot_default() == base, (
-        "the rollback made the staged, untried kernel the default"
-    )
-    assert armed_entry(), "the rollback cleared the one-time entry"
-    assert staged()["system"] == good and staged()["armed"], staged()
+
+    def roll_back_to_untried(old):
+        """A tool's switch that is rolled back to `old`, which never booted."""
+        before = staged()
+        machine.succeed(f"nix-env -p {PROFILE} --set {rolled}")
+        code, report = call(rolled, "start", "--confirm", "remote")
+        assert code == 0 and report["trial"]["old"] == old, (code, report)
+        code, report = call(rolled, "status", "--wait")
+        assert code == 0 and report["trial"]["phase"] == "awaiting-confirm", report
+        code, report = call(rolled, "rollback")
+        assert code == 1 and report["trial"]["rollback"]["clean"], (code, report)
+        assert running() == old and profile() == old, (running(), profile())
+        assert boot_default() == base, "the rollback made an untried kernel the default"
+        assert armed_entry(), "the rollback cleared the one-time entry"
+        assert staged() == before and before["armed"], staged()
+
+    roll_back_to_untried(good)
+
+with subtest("a trial rolled back to a system staged no more leaves the loader alone"):
+    other = candidates["shimmed"]
+    machine.succeed(f"nix-env -p {PROFILE} --set {other}")
+    machine.succeed(f"{other}/bin/switch-to-configuration boot")
+    assert staged()["system"] == other and running() == good, staged()
+    roll_back_to_untried(good)
+
+with subtest("a default whose generation is gone stays the default"):
+    # What `nix-collect-garbage -d` does: the profile keeps only its current generation.
+    machine.succeed(f"nix-env -p {PROFILE} --delete-generations old")
+    trial(other)
+    assert boot_default() == base, "an untried kernel is the default"
+    assert armed_entry() and staged()["armed"], staged()
+    trial(good)
+    assert staged()["system"] == good and boot_default() == base, staged()
 
 with subtest(
     "restart boots the staged system once and its passing boot check commits it"
@@ -110,21 +130,25 @@ with subtest(
     assert report["boot_default"] == good and not report["restart"]["needed"], report
     assert report["boot"].get("staged") is None, report
 
-with subtest("a failing boot check reboots once into the old default"):
+with subtest("a failing boot check reboots once into the last confirmed system"):
+    # Confirmed since the boot, and nothing a restart would change: the default without having booted.
+    confirmed = candidates["good-config"]
+    trial(confirmed)
+    assert booted() == good and boot_default() == confirmed
     bad = candidates["bad"]
     trial(bad)
-    assert boot_default() == good
+    assert boot_default() == confirmed, "staging moved the default to an older system"
     start_restart()
     await_reboot()
     assert booted() == bad
     # The check fails until bootCheck.timeout, then the engine reboots once.
     await_reboot()
-    assert booted() == good, "the fallback did not boot the old default"
+    assert booted() == confirmed, "the fallback did not boot the old default"
     report = wait_for_boot_check()
     assert staged() is None, staged()
     assert armed_entry() is None
-    assert boot_default() == good
-    assert report["boot_default"] == good, report
+    assert boot_default() == confirmed
+    assert report["boot_default"] == confirmed, report
     assert any(bad in warning for warning in report["boot"]["warnings"]), report
     settled = boot_id()
     time.sleep(10)
