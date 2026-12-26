@@ -391,7 +391,7 @@ pub fn summary_json(outcomes: &[HostOutcome], exit: i32) -> String {
 }
 
 /// The run's exit code. The most urgent outcome wins:
-/// 130 when interrupted, else 4 when any host needs a human, else 1 when any host rolled back or
+/// 4 when any host needs a human, else 130 when interrupted, else 1 when any host rolled back or
 /// failed to build, else 3 when any host was refused before a change, else 0 (an owed restart
 /// and hosts skipped after an earlier failure count as 0 on their own).
 pub fn exit_code(outcomes: &[HostOutcome], interrupted: bool) -> i32 {
@@ -400,10 +400,10 @@ pub fn exit_code(outcomes: &[HostOutcome], interrupted: bool) -> i32 {
             .iter()
             .any(|outcome| kinds.contains(&outcome.outcome))
     };
-    if interrupted || any(&[Outcome::Interrupted]) {
-        exit::INTERRUPTED
-    } else if any(&[Outcome::NeedsHuman]) {
+    if any(&[Outcome::NeedsHuman]) {
         exit::NEEDS_HUMAN
+    } else if interrupted || any(&[Outcome::Interrupted]) {
+        exit::INTERRUPTED
     } else if any(&[Outcome::RolledBack, Outcome::BuildFailed]) {
         exit::FAILED
     } else if any(&[Outcome::Refused]) {

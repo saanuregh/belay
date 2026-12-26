@@ -85,6 +85,15 @@ impl Trial<'_> {
 
     /// Starts the trial and follows it until it is decided.
     pub fn drive(&self, goal: DeployGoal) -> Driven {
+        // A hook may outlive the signal, and so may a first `start` that asks for a reboot.
+        if interrupt::interrupted() {
+            return Driven::new(
+                Outcome::Skipped,
+                "skipped",
+                None,
+                "the run was interrupted".to_string(),
+            );
+        }
         let mut args = vec!["start", "--confirm", "remote"];
         if goal == DeployGoal::Boot {
             args.extend(["--goal", "boot"]);
@@ -308,6 +317,7 @@ impl Trial<'_> {
             progress::log_stderr(&format!("belay: {}: not confirming: {why}", self.name()));
             return Err(why);
         }
+        interrupt::check().map_err(|error| error.to_string())?;
         let Some(confirm) = self.call(Connection::Fresh, &["confirm", "--id", id], true) else {
             return Err("could not run the engine's `confirm`".to_string());
         };
@@ -434,27 +444,47 @@ impl Trial<'_> {
             self.name()
         ));
         let answer = self.call(Connection::Fresh, &["rollback"], true);
-        let message = match answer.as_ref().and_then(|answer| answer.report.as_ref()) {
-            Some(report) => format!(
-                "interrupted; told the host to roll back: {}; {}",
-                runs_and_boots(report),
-                self.see_status()
+        let why = answer
+            .as_ref()
+            .map_or_else(|| "no answer".to_string(), Answer::why);
+        let Some(report) = answer.and_then(|answer| answer.report) else {
+            return Driven::new(
+                Outcome::Interrupted,
+                "interrupted",
+                None,
+                format!(
+                    "interrupted; could not tell the host to roll back ({why}); its timer rolls \
+                     the trial back; {}",
+                    self.see_status()
+                ),
+            );
+        };
+        let trial = report.trial.as_ref();
+        let clean = trial.and_then(|trial| Some(trial.rollback.as_ref()?.clean));
+        let (outcome, column, what) = match (clean, trial.map(|trial| trial.phase)) {
+            (Some(true), _) => (Outcome::Interrupted, "interrupted", "the host rolled back"),
+            (Some(false), _) => (
+                Outcome::NeedsHuman,
+                "needs-human",
+                "the rollback did not finish cleanly",
             ),
-            None => format!(
-                "interrupted; could not tell the host to roll back ({}); its timer rolls the \
-                 trial back; {}",
-                answer
-                    .as_ref()
-                    .map_or_else(|| "no answer".to_string(), Answer::why),
-                self.see_status()
+            (None, Some(Phase::Confirmed)) => (
+                Outcome::Interrupted,
+                "interrupted",
+                "too late to roll back, the new system was already kept",
+            ),
+            (None, _) => (
+                Outcome::Interrupted,
+                "interrupted",
+                "told the host to roll back",
             ),
         };
-        Driven::new(
-            Outcome::Interrupted,
-            "interrupted",
-            answer.and_then(|answer| answer.report),
-            message,
-        )
+        let message = format!(
+            "interrupted; {what}: {}; {}",
+            runs_and_boots(&report),
+            self.see_status()
+        );
+        Driven::new(outcome, column, Some(report), message)
     }
 }
 
