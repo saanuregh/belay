@@ -129,18 +129,19 @@ default), it reports that the new system failed and exits 4.
 
 A tool that uses the shim has already pointed the system profile at the new system. The rollback points
 it back and installs the boot loader of the old system. When systemd-boot's `configurationLimit` would
-leave the old system out of the menu, the rollback makes it the newest generation, as staging does. When
+leave the old system out of the menu, or a garbage collection deleted its generation, the rollback makes it
+the newest generation, as staging does. When
 the old system is a specialisation, the profile goes back to its parent, the system that has it.
 
-The boot loader of the old system is not installed when its kernel or initrd has never booted here,
-because that would make them the default. The trial did not change the boot loader, which goes on to start
-the system it started before. Only when a tool made the new system the default before it switched to it, or
-when the default cannot be read, is the old system installed even then.
+The boot loader of the old system is not installed when its kernel or initrd has never booted here and
+another system is the default, because that would make them the default. The trial did not change the boot
+loader, which goes on to start the system it started before. The old system is installed even then when a
+tool made the new system the default before it switched to it, or when the default cannot be read and the
+old system is not staged.
 
 ## A failing rollback
 
 If the rollback itself cannot activate the old system and `belay.rollbackFailure = "reboot"` (the
 default), the host reboots once into the old system, when that is the boot default. When a system is
 staged, the rollback first clears the one-time entry and checks that the default is the old system. If it
-cannot prove that, or when the old system's boot loader was not installed as it should be, it does not
-reboot and says why.
+cannot prove that, or when installing the old system's boot loader failed, it does not reboot and says why.

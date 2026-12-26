@@ -60,6 +60,25 @@ pub struct Resolved {
     pub warnings: Vec<String>,
 }
 
+/// Whether the rollback to `old`, which is not the booted system, restores the profile but does not run
+/// the `boot` of `old`, which would make its untested kernel the default. The trial itself never touches
+/// the loader, so that is needed only after a tool made `new` the default before it switched. When the
+/// loader starts `old` already, `boot` changes nothing. `default` is what the loader starts, when that can
+/// be read, and `staged` whether `old` waits for the boot that tries it.
+pub fn rollback_leaves_loader(
+    default: Option<&str>,
+    old: &str,
+    new: &str,
+    staged: bool,
+    untested: impl FnOnce() -> bool,
+) -> bool {
+    match default {
+        Some(default) if default == new => false,
+        Some(default) if default != old => staged || untested(),
+        _ => staged,
+    }
+}
+
 /// The warning on the first deploy that adds belay, where a later restart can be protected.
 pub const NOT_PROTECTED_YET: &str = "this restart is not protected yet: the booted system has no belay engine; the next one will be";
 
