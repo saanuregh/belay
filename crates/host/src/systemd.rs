@@ -123,9 +123,9 @@ pub fn failed_units() -> Result<Vec<String>, Error> {
         .collect())
 }
 
-/// Starts a unit and waits for its job, for up to `limit`; the unit runs on after that. How it
-/// ended is for its properties to say.
-pub fn start_and_wait(unit: &str, limit: Option<Duration>) -> Result<(), Error> {
+/// Starts a unit and waits for its job, for up to `limit`; the unit runs on after that. Returns
+/// whether the job ended in time; how it ended is for the unit's properties to say.
+pub fn start_and_wait(unit: &str, limit: Option<Duration>) -> Result<bool, Error> {
     let failed = |source: std::io::Error| Error::Command {
         command: format!("systemctl start {unit}"),
         message: format!("cannot run: {source}"),
@@ -142,11 +142,11 @@ pub fn start_and_wait(unit: &str, limit: Option<Duration>) -> Result<(), Error> 
         if limit.is_some_and(|limit| since.elapsed() >= limit) {
             client.kill().map_err(failed)?;
             client.wait().map_err(failed)?;
-            break;
+            return Ok(false);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// What makes a trial pending, from any engine version: an active `belay-rollback-*.timer`, or a

@@ -130,17 +130,24 @@ pub fn boot_check(toplevel: &Path) -> Result<i32, Error> {
 }
 
 /// Samples the required checks every round until all have kept passing for `stableSeconds`, or until
-/// `bootCheck.timeout`. Units that failed meanwhile are only logged.
+/// `bootCheck.timeout`, which also ends the wait for a check that hangs. Units that failed meanwhile
+/// are only logged.
 fn judge(config: &BelayConfig) -> (bool, Vec<CheckSample>) {
     let deadline = Instant::now() + Duration::from_secs(config.boot_check_timeout);
     let required = config.required_checks();
     let mut window = None;
     loop {
         let round = Instant::now();
-        let (samples, _) = worker::sample(&required, None, None);
+        let checks = required
+            .chunks(1)
+            .flat_map(|check| {
+                let left = deadline.saturating_duration_since(Instant::now());
+                worker::sample(check, None, Some(left)).0
+            })
+            .collect();
         let observations = Observations {
             activation: Activation::Exited(0),
-            checks: samples,
+            checks,
             new_failed_units: Vec::new(),
             now_mono: systemd::monotonic_now(),
         };
