@@ -81,19 +81,39 @@ with subtest("a tool's switch to the running staged system changes nothing"):
 
 with subtest("a trial rolled back to a staged system keeps its stage"):
     rolled = candidates["rolled"]
-    machine.succeed(f"nix-env -p {PROFILE} --set {rolled}")
-    code, report = call(rolled, "start", "--confirm", "remote")
-    assert code == 0 and report["trial"]["old"] == good, (code, report)
-    code, report = call(rolled, "status", "--wait")
-    assert code == 0 and report["trial"]["phase"] == "awaiting-confirm", (code, report)
-    code, report = call(rolled, "rollback")
-    assert code == 1 and report["trial"]["rollback"]["clean"], (code, report)
-    assert running() == good and profile() == good, (running(), profile())
-    assert boot_default() == base, (
-        "the rollback made the staged, untried kernel the default"
-    )
-    assert armed_entry(), "the rollback cleared the one-time entry"
-    assert staged()["system"] == good and staged()["armed"], staged()
+
+    def roll_back_to_untried(old):
+        """A tool's switch that is rolled back to `old`, which never booted."""
+        before = staged()
+        machine.succeed(f"nix-env -p {PROFILE} --set {rolled}")
+        code, report = call(rolled, "start", "--confirm", "remote")
+        assert code == 0 and report["trial"]["old"] == old, (code, report)
+        code, report = call(rolled, "status", "--wait")
+        assert code == 0 and report["trial"]["phase"] == "awaiting-confirm", report
+        code, report = call(rolled, "rollback")
+        assert code == 1 and report["trial"]["rollback"]["clean"], (code, report)
+        assert running() == old and profile() == old, (running(), profile())
+        assert boot_default() == base, "the rollback made an untried kernel the default"
+        assert armed_entry(), "the rollback cleared the one-time entry"
+        assert staged() == before and before["armed"], staged()
+
+    roll_back_to_untried(good)
+
+with subtest("a trial rolled back to a system staged no more leaves the loader alone"):
+    other = candidates["shimmed"]
+    machine.succeed(f"nix-env -p {PROFILE} --set {other}")
+    machine.succeed(f"{other}/bin/switch-to-configuration boot")
+    assert staged()["system"] == other and running() == good, staged()
+    roll_back_to_untried(good)
+
+with subtest("a default whose generation is gone stays the default"):
+    # What `nix-collect-garbage -d` does: the profile keeps only its current generation.
+    machine.succeed(f"nix-env -p {PROFILE} --delete-generations old")
+    trial(other)
+    assert boot_default() == base, "an untried kernel is the default"
+    assert armed_entry() and staged()["armed"], staged()
+    trial(good)
+    assert staged()["system"] == good and boot_default() == base, staged()
 
 with subtest(
     "restart boots the staged system once and its passing boot check commits it"

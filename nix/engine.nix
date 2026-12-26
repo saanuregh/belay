@@ -112,10 +112,18 @@ let
   bootPartition.SYSTEMD_ESP_PATH = config.boot.loader.efi.efiSysMountPoint;
   usesCounting =
     cfg.boot.protection == "counting" || (cfg.boot.protection == "auto" && countingEnabled);
-  usesSystemdBootOneshot =
+  # Methods that need the old system and a new one in systemd-boot's menu.
+  needsRoomInMenu =
     systemdBoot.enable
-    && canTouchEfi
-    && (cfg.boot.protection == "oneshot" || (cfg.boot.protection == "auto" && !countingEnabled));
+    && (
+      usesCounting
+      ||
+        canTouchEfi
+        && lib.elem cfg.boot.protection [
+          "auto"
+          "oneshot"
+        ]
+    );
   watchdogSet = (config.systemd.settings.Manager.RuntimeWatchdogSec or null) != null;
   panicSet = lib.any (p: lib.hasPrefix "panic=" p) config.boot.kernelParams;
 
@@ -438,10 +446,14 @@ in
         belay.boot.protection = "kexec" without systemd.settings.Manager.RuntimeWatchdogSec or a
         panic= kernel parameter: a new kernel that hangs keeps the host down until someone resets it.
       ''
-      ++ lib.optional (usesSystemdBootOneshot && systemdBoot.configurationLimit == 1) ''
+      ++ lib.optional (needsRoomInMenu && systemdBoot.configurationLimit == 1) ''
         boot.loader.systemd-boot.configurationLimit = 1 leaves room for one system in the boot menu,
-        but belay needs two there, the old one and a new one to try once: no new kernel can be tried,
-        and `belay restart` refuses. Set it to 2 or more.
+        but belay needs two there, the old one and a new one to try: ${
+          if canTouchEfi && cfg.boot.protection != "counting" then
+            "no new kernel can be tried, and `belay restart` refuses"
+          else
+            "a new kernel replaces the old one unprotected"
+        }. Set it to 2 or more.
       '';
 
     # The command's package has the engine beside it.

@@ -1,5 +1,6 @@
 //! The system profile: what its generations hold, and which system a tool points it at.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -17,15 +18,16 @@ pub fn held_system(entry: &Path) -> Option<String> {
         .map(|system| system.to_string_lossy().into_owned())
 }
 
-/// The links of the system profile's generations, oldest first.
-pub fn generations() -> Result<Vec<PathBuf>, Error> {
-    let profiles = Path::new(PROFILE).parent().unwrap_or(Path::new("/"));
+/// The links of a profile's generations, oldest first.
+fn generations(profile: &Path) -> Result<Vec<PathBuf>, Error> {
+    let profiles = profile.parent().unwrap_or(Path::new("/"));
+    let name = profile.file_name().unwrap_or_default().to_string_lossy();
     let mut links = Vec::new();
     for entry in fs::read_dir(profiles).map_err(Error::io("list", profiles))? {
         let entry = entry.map_err(Error::io("list", profiles))?;
-        let number = entry.file_name().to_str().and_then(|name| {
-            let number = name.strip_prefix("system-")?.strip_suffix("-link")?;
-            number.parse::<u64>().ok()
+        let number = entry.file_name().to_str().and_then(|entry| {
+            let number = entry.strip_prefix(&*name)?.strip_prefix('-')?;
+            number.strip_suffix("-link")?.parse::<u64>().ok()
         });
         links.extend(number.map(|number| (number, entry.path())));
     }
@@ -38,19 +40,39 @@ pub fn profile_system() -> Option<String> {
     held_system(Path::new(PROFILE))
 }
 
+/// The system profile and the profiles in `system-profiles`.
+fn profiles() -> impl Iterator<Item = PathBuf> {
+    let others = fs::read_dir(SYSTEM_PROFILES)
+        .into_iter()
+        .flatten()
+        .flatten();
+    std::iter::once(PathBuf::from(PROFILE)).chain(
+        others
+            .map(|entry| entry.path())
+            .filter(|path| !path.to_string_lossy().ends_with("-link")),
+    )
+}
+
 /// Whether the system profile, or a profile in `system-profiles`, holds `target`.
 pub fn profile_points_at(target: &str) -> bool {
-    if profile_system().as_deref() == Some(target) {
-        return true;
+    profiles().any(|profile| held_system(&profile).as_deref() == Some(target))
+}
+
+/// The systems in the newest `limit` generations of each profile: NixOS lists as many of every one in
+/// the boot menu.
+pub fn newest_systems(limit: usize) -> Result<BTreeSet<String>, Error> {
+    let mut systems = BTreeSet::new();
+    for profile in profiles() {
+        let links = generations(&profile)?;
+        systems.extend(
+            links
+                .iter()
+                .rev()
+                .take(limit)
+                .filter_map(|link| held_system(link)),
+        );
     }
-    let Ok(entries) = fs::read_dir(SYSTEM_PROFILES) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        !name.ends_with("-link") && held_system(&entry.path()).as_deref() == Some(target)
-    })
+    Ok(systems)
 }
 
 /// The system whose specialisation `toplevel` is, and its name: nixos-rebuild and other tools
@@ -68,7 +90,7 @@ pub fn parent_of(toplevel: &Path) -> Option<(PathBuf, String)> {
 /// because tools point the profile at the parent of a specialisation. The newest such parent, and
 /// `rejected` only when no other has it. Also `system` when no generation holds either.
 pub fn generation_target(system: &str, rejected: &str) -> Result<String, Error> {
-    let held: Vec<String> = generations()?
+    let held: Vec<String> = generations(Path::new(PROFILE))?
         .iter()
         .rev()
         .filter_map(|link| held_system(link))

@@ -137,6 +137,28 @@ with subtest("a worker that started though systemd-run failed is rolled back"):
     no_pending()
     machine.succeed('test -z "$(find /run/belay -mindepth 1 -type d)"')
 
+with subtest("a start that died before its rollback was armed ends every wait"):
+    # A systemctl that kills the engine when it starts the activation timer.
+    systemctl = machine.succeed("readlink -f $(command -v systemctl)").strip()
+    machine.succeed(
+        "rm /root/lost/systemd-run",
+        "printf '#!/bin/sh\\ncase $* in start*activation.timer) kill -9 $PPID; exit 1;; esac\\n"
+        f'exec {systemctl} "$@"\\n\' >/root/lost/systemctl',
+        "chmod +x /root/lost/systemctl",
+    )
+    status, output = machine.execute("/root/lost/belay-host start --confirm remote")
+    assert status == 137, (status, output)
+    # While the lock is held, the trial may still be armed.
+    status, output = machine.execute(f"flock /run/belay/lock {belay(base, 'status')}")
+    assert status == 75, (status, output)
+    status, report = call_in_time(base, "status", "--wait")
+    assert status == 4 and report["trial"]["phase"] == "rolled-back", (status, report)
+    # The old system still runs, and a rollback can make sure of it.
+    status, report = call_in_time(base, "rollback")
+    assert status == 1 and report["trial"]["rollback"]["clean"], (status, report)
+    assert current() == base, current()
+    no_pending()
+
 with subtest("a rollback to a specialisation points the profile back at its parent"):
     machine.succeed(f"{slow_hook}/bin/switch-to-configuration test")
     machine.succeed(f"nix-env -p /nix/var/nix/profiles/system --set {unhealthy}")

@@ -6,7 +6,6 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use belay_host::Error;
-use belay_host::boot::{self, STAGED_FILE, Staged};
 use belay_host::checks::{CheckKind, CheckState};
 use belay_host::config::BelayConfig;
 use belay_host::decide::stable_for;
@@ -28,8 +27,7 @@ pub fn host(result: ResultKind) -> Result<Report, Error> {
     let booted = realpath("/run/booted-system").unwrap_or_default();
     let boot_default = boot_default();
     // A staged system is what a restart is owed to, though the default stays old meanwhile.
-    let staged: Option<Staged> = boot::read_record(STAGED_FILE).ok().flatten();
-    let target = staged
+    let target = loader::staged()
         .map(|staged| staged.system)
         .or_else(|| boot_default.clone())
         .unwrap_or_else(|| running.clone());

@@ -83,7 +83,7 @@ pub fn boot_check(toplevel: &Path) -> Result<i32, Error> {
             .filter(|s| s.armed && s.protection != Protection::Counting)
     {
         staged.armed = false;
-        boot::write_record(STAGED_FILE, staged)?;
+        loader::write_staged(staged)?;
     }
     if kind == LoaderKind::SystemdBoot && note_given_up(staged.as_ref(), &booted, &boot_id)? {
         staged = None;
@@ -176,7 +176,7 @@ fn commit(staged: &Staged, kind: LoaderKind) -> Result<(), Error> {
             plan.boot.proof = proof;
         }
     }
-    boot::remove_record(STAGED_FILE)?;
+    loader::remove_staged()?;
     boot::remove_record(FAILED_FILE)?;
     if let Some(plan) = plan.as_mut() {
         plan.boot.staged = None;
@@ -224,7 +224,7 @@ fn note_given_up(staged: Option<&Staged>, booted: &str, boot_id: &str) -> Result
 fn record_failure(failed: &FailedBoot) -> Result<(), Error> {
     boot::write_record(FAILED_FILE, failed)?;
     boot::remove_record(PLAN_FILE)?;
-    boot::remove_record(STAGED_FILE)
+    loader::remove_staged()
 }
 
 /// A staged system failed its boot check: once, and only when the proof holds, reboot into the

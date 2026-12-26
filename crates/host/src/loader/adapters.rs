@@ -302,6 +302,9 @@ pub fn rearm(kind: LoaderKind, system: &str, default: &str) -> Result<String, Er
 /// A proof line that the loader starts `expected` by default, or why not.
 pub fn prove_default(kind: LoaderKind, expected: &str) -> Result<String, String> {
     match default_system(kind) {
+        Ok(Some(default)) if default == expected && !Path::new(expected).exists() => Err(format!(
+            "the boot loader starts {expected} by default, which is no longer in the Nix store"
+        )),
         Ok(Some(default)) if default == expected => {
             Ok(format!("the boot loader starts {expected} by default"))
         }

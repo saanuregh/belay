@@ -45,6 +45,8 @@ pub struct LoaderFacts {
     pub initrd_secrets: bool,
     /// A runtime watchdog or a `panic=` kernel parameter brings a hung kernel back.
     pub watchdog_or_panic: bool,
+    /// How many of the newest generations systemd-boot's menu lists, when not all.
+    pub menu_limit: Option<usize>,
     /// The booted system has the engine, so a boot trial has a boot check to come back to.
     pub booted_engine: bool,
 }
@@ -78,7 +80,9 @@ pub fn resolve_protection(wanted: Protection, facts: &LoaderFacts) -> Resolved {
 /// What the host can use once its booted system has the engine. `auto` tries `counting`, `oneshot`
 /// (systemd-boot or Limine), then `grub-reboot`, and never `kexec`.
 fn usable_protection(wanted: Protection, facts: &LoaderFacts) -> Resolved {
-    let counting = facts.loader == LoaderKind::SystemdBoot && facts.counting_enabled;
+    // With room for one system in the menu there is none to go back to.
+    let counts = facts.loader == LoaderKind::SystemdBoot && facts.counting_enabled;
+    let counting = counts && facts.menu_limit != Some(1);
     let oneshot = matches!(facts.loader, LoaderKind::SystemdBoot | LoaderKind::Limine)
         && facts.efi_vars_writable;
     let grub_reboot =
@@ -112,6 +116,10 @@ fn usable_protection(wanted: Protection, facts: &LoaderFacts) -> Resolved {
             warnings.push("kexec cannot load initrd secrets; no boot protection".into());
             Protection::None
         }
+        Protection::Counting if counts => {
+            warnings.push(format!("no boot protection: {MENU_OF_ONE}"));
+            Protection::None
+        }
         wanted @ (Protection::Counting
         | Protection::Oneshot
         | Protection::GrubReboot
@@ -134,8 +142,12 @@ fn usable_protection(wanted: Protection, facts: &LoaderFacts) -> Resolved {
     }
 }
 
+/// Why boot counting protects nothing with a `configurationLimit` of 1.
+const MENU_OF_ONE: &str = "boot.loader.systemd-boot.configurationLimit = 1 leaves no room in the boot menu for a system to go back to; set it to 2 or more";
+
 fn why_auto_found_none(facts: &LoaderFacts) -> &'static str {
     match facts.loader {
+        LoaderKind::SystemdBoot if facts.counting_enabled => MENU_OF_ONE,
         LoaderKind::SystemdBoot => {
             "systemd-boot has neither boot counting nor writable EFI variables"
         }
@@ -222,8 +234,9 @@ pub struct Staged {
     /// back to, or the new one under `counting`. Empty when belay could not make it a tested system,
     /// so that nothing trusts it: not a restart, and not a rollback that wants to reboot.
     pub default: String,
-    /// The system that booted when it was staged. Under `counting`, a failed boot trial goes back to
-    /// it when the loader's files do not say what starts next.
+    /// The system that booted when it was staged. Under `counting`, the tested system that the menu
+    /// keeps, which a failed boot trial goes back to when the loader's files do not say what starts
+    /// next.
     pub previous: String,
     pub protection: Protection,
     /// The loader the one-time entry was armed in; the rollback script clears it there.
@@ -239,6 +252,15 @@ impl Staged {
     /// staged anew.
     pub fn holds(&self, system: &str) -> bool {
         self.system == system && !self.default.is_empty()
+    }
+
+    /// The system that a failed boot trial goes back to; empty when there is no tested one.
+    pub fn goes_back_to(&self) -> &str {
+        if self.default == self.system {
+            &self.previous
+        } else {
+            &self.default
+        }
     }
 }
 

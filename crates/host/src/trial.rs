@@ -5,6 +5,7 @@
 mod arm;
 pub mod profile;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::ops::ControlFlow;
@@ -146,8 +147,7 @@ impl TrialDir {
         let owed = outcome::owed_record(&state, &files);
         let lost = match owed {
             Some(Owed::Confirm) => {
-                let unit = units::confirm_service(&self.id);
-                outcome::unit_ended(&systemd::show(&unit, &outcome::UNIT_PROPERTIES)?)
+                outcome::unit_ended(&unit_properties(&units::confirm_service(&self.id)))
             }
             Some(Owed::Rollback) => self.nothing_can_act(&state, &files),
             None => false,
@@ -167,16 +167,19 @@ impl TrialDir {
     /// and the rollback itself. Asked in this order, because each starts only the later ones.
     fn nothing_can_act(&self, state: &TrialState, files: &TrialFiles) -> bool {
         let id = &self.id;
-        // Without a trace of any of them the trial is still being armed.
-        let mut started = files.decision.is_some() || state.phase != Phase::Activating;
+        // Without a trace of any of them the trial is still being armed, by a `start` that holds the
+        // engine lock. A free lock says that it ended, and is looked at first: what it started before
+        // that has a trace below.
+        let mut started = files.decision.is_some()
+            || state.phase != Phase::Activating
+            || matches!(lock_held(&engine_lock_path()), Ok(false));
         for unit in [
             units::trial_service(id),
             units::rollback_activation_timer(id),
             units::rollback_confirm_timer(id),
             units::rollback_service(id),
         ] {
-            // The trial's own switch may restart systemd or D-Bus: without an answer the unit may run.
-            let properties = systemd::show(&unit, &outcome::UNIT_PROPERTIES).unwrap_or_default();
+            let properties = unit_properties(&unit);
             if !outcome::unit_ended(&properties) {
                 return false;
             }
@@ -220,6 +223,12 @@ impl TrialDir {
             std::thread::sleep(Duration::from_millis(500));
         }
     }
+}
+
+/// What `systemctl show` says of a trial's unit. The trial's own switch may restart systemd or D-Bus:
+/// without an answer the properties are empty, which reads as a unit that may run.
+fn unit_properties(unit: &str) -> BTreeMap<String, String> {
+    systemd::show(unit, &outcome::UNIT_PROPERTIES).unwrap_or_default()
 }
 
 pub fn read_optional(path: &Path) -> Result<Option<String>, Error> {
@@ -321,11 +330,15 @@ fn refused(
     Ok((report, code))
 }
 
+fn engine_lock_path() -> PathBuf {
+    Path::new(RUN_DIR).join("lock")
+}
+
 /// Waits until no other `start` or `check`, nor a `boot` through the shim, runs, and holds them off
 /// until it is dropped.
 pub fn engine_lock() -> Result<fs::File, Error> {
     create_run_dir()?;
-    lock_file(&Path::new(RUN_DIR).join("lock"))
+    lock_file(&engine_lock_path())
 }
 
 /// Locks a file that only its owner may open, because any user who can open it can hold the lock.
@@ -426,7 +439,7 @@ fn look<'a>(toplevel: &Path, options: &'a StartOptions) -> Result<Look<'a>, Fail
     if let Some(busy) = busy()? {
         return Ok(ControlFlow::Break(busy));
     }
-    if switch_lock_held()? {
+    if lock_held(Path::new(SWITCH_LOCK))? {
         return refused(
             ResultKind::Refused,
             RefusalReason::Locked,
@@ -495,8 +508,8 @@ fn create_run_dir() -> Result<(), Error> {
         .map_err(Error::io("set permissions of", run))
 }
 
-fn switch_lock_held() -> Result<bool, Error> {
-    let path = Path::new(SWITCH_LOCK);
+/// Whether another process, or another descriptor of this one, holds a lock file; it is not kept.
+fn lock_held(path: &Path) -> Result<bool, Error> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
@@ -531,7 +544,9 @@ mod tests {
         // An earlier engine's lock.
         fs::write(&path, "").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!lock_held(&path).unwrap());
         let held = lock_file(&path).unwrap();
+        assert!(lock_held(&path).unwrap());
         assert_eq!(mode(), 0o600);
         std::thread::scope(|scope| {
             let waiting = scope.spawn(|| lock_file(&path).map(drop));

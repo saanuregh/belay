@@ -79,7 +79,7 @@ fn rollback() -> Rollback {
         restore_profile: false,
         old_target: "/nix/store/old".into(),
         menu_limit: None,
-        old_staged: false,
+        leave_loader: false,
         reboot_on_failure: true,
         install_bootloader: None,
         hooks: vec![],
@@ -138,10 +138,10 @@ fn every_rollback_script_is_valid_sh() {
     plan.hooks = vec![hook("belay-hook-afterRollback-n.service", HOOK_UNIT, "T").unwrap()];
     for restore_profile in [false, true] {
         for reboot_on_failure in [false, true] {
-            for old_staged in [false, true] {
+            for leave_loader in [false, true] {
                 plan.restore_profile = restore_profile;
                 plan.reboot_on_failure = reboot_on_failure;
-                plan.old_staged = old_staged;
+                plan.leave_loader = leave_loader;
                 let output = std::process::Command::new("sh")
                     .args(["-n", "-c", &rollback_script(&plan)])
                     .output()
@@ -285,20 +285,20 @@ fn the_rollback_script_restores_the_profile_only_when_a_tool_had_moved_it() {
 }
 
 #[test]
-fn a_staged_old_system_gets_its_profile_back_but_not_its_boot() {
+fn an_untried_old_system_gets_its_profile_back_but_not_its_boot() {
     let mut plan = rollback();
     plan.restore_profile = true;
     let boots = rollback_script(&plan);
-    assert!(boots.contains("\nold_staged=no\n"), "{boots}");
-    plan.old_staged = true;
-    let staged = rollback_script(&plan);
-    assert!(staged.contains("\nold_staged=yes\n"), "{staged}");
+    assert!(boots.contains("\nleave_loader=no\n"), "{boots}");
+    plan.leave_loader = true;
+    let leaves = rollback_script(&plan);
+    assert!(leaves.contains("\nleave_loader=yes\n"), "{leaves}");
     // The choice is made in the script from the value, so both carry the same branch.
     assert!(
-        staged.contains("if [ \"$old_staged\" = yes ]; then"),
-        "{staged}"
+        leaves.contains("if [ \"$leave_loader\" = yes ]; then"),
+        "{leaves}"
     );
-    assert!(staged.contains("restore_profile; then"), "{staged}");
+    assert!(leaves.contains("restore_profile; then"), "{leaves}");
 }
 
 #[test]
@@ -477,4 +477,23 @@ fn a_rollback_record_that_does_not_fit_is_not_put_in_place() {
     assert!(run.1.contains("cannot record"), "{run:?}");
     // Nor is `rollback-started` left, by which `stop-post` would take it for a killed one.
     assert_eq!(left, ["decision"]);
+}
+
+#[test]
+fn a_failed_rollback_reboots_only_when_the_loader_starts_the_old_system() {
+    let decide = |boot: &str, leave_loader: &str| {
+        let script = format!(
+            "old=/old\ndir=/nonexistent\nlock=never\nboot={boot}\nleave_loader={leave_loader}\nreboot=no\n\
+             held_system() {{ echo /old; }}\ndecide() {{\n{}\n}}\ndecide 1\necho \"reboot=$reboot\"\n",
+            part("reboot-decision").replace("/var/lib/belay", "/nonexistent")
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .expect("run sh");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    assert_eq!(decide("ok", "no"), "reboot=yes\n");
+    assert_eq!(decide("failed", "no"), "reboot=no\n");
+    assert_eq!(decide("ok", "yes"), "reboot=no\n");
 }
