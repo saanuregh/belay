@@ -95,6 +95,9 @@ let
     modules:
     !(builtins.tryEval (builtins.deepSeq (eval modules).system.build.toplevel.drvPath true)).success;
 
+  failedAssertions =
+    modules: map (a: a.message) (lib.filter (a: !a.assertion) (eval modules).assertions);
+
   enabledWith = extra: [
     {
       belay = {
@@ -247,6 +250,33 @@ let
     "refuses an activation timeout under 30 s" = refuses (enabledWith {
       activationTimeout = 10;
     });
+    "refuses a stable time that no trial can reach" =
+      refuses (enabledWith {
+        timeout = 60;
+        stableSeconds = 60;
+      })
+      && refuses (enabledWith {
+        stableSeconds = 40;
+        bootCheck.timeout = 40;
+      })
+      && !(refuses (enabledWith {
+        timeout = 60;
+        stableSeconds = 59;
+      }));
+    "refuses check and hook names that fit no unit name, and says which" =
+      let
+        messages = failedAssertions (enabledWith {
+          checks."my check".script = "true";
+          checks."a:b_c.d@e".script = "true";
+          # Names no unit of its own.
+          checks."any name".unit = "x.service";
+          hooks.afterRollback."tell/me".script = "true";
+        });
+      in
+      lib.length messages == 2
+      && lib.hasInfix "belay.checks.\"my check\"" (lib.head messages)
+      && lib.hasInfix "belay.hooks.afterRollback.\"tell/me\"" (lib.last messages)
+      && lib.all (lib.hasInfix "[A-Za-z0-9:_.@\\-]+") messages;
     "refuses remote shim confirm with autoUpgrade" = refuses [
       {
         belay = {

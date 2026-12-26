@@ -97,6 +97,13 @@ let
   checkUnit = name: "${checkService name}.service";
   hookUnit = point: name: "${hookService point name}.service";
   generatedChecks = lib.filterAttrs (_: c: c.unit == null) cfg.checks;
+  # What a unit is named after. A check of a unit that exists may have any name.
+  namesInUnits = {
+    "belay.checks" = lib.attrNames generatedChecks;
+  }
+  // lib.mapAttrs' (
+    point: hooks: lib.nameValuePair "belay.hooks.${point}" (lib.attrNames hooks)
+  ) cfg.hooks;
 
   oneshot = description: s: {
     inherit description;
@@ -410,10 +417,27 @@ in
         assertion = c.unixSocket == null || c.url != null;
         message = "belay.checks.${name}.unixSocket needs `url`.";
       }) cfg.checks
+      ++ lib.concatLists (
+        lib.mapAttrsToList (
+          option:
+          map (name: {
+            assertion = builtins.match "[A-Za-z0-9:_.@\\-]+" name != null;
+            message = "${option}.\"${name}\" has a name that cannot be part of a systemd unit's name; it must match [A-Za-z0-9:_.@\\-]+.";
+          })
+        ) namesInUnits
+      )
       ++ [
         {
           assertion = cfg.timeout >= 60;
           message = "belay.timeout must be at least 60 seconds.";
+        }
+        {
+          assertion = cfg.stableSeconds < cfg.timeout;
+          message = "belay.stableSeconds (${toString cfg.stableSeconds}) must be less than belay.timeout (${toString cfg.timeout}); otherwise the host rolls back every trial before it counts as healthy.";
+        }
+        {
+          assertion = cfg.stableSeconds < cfg.bootCheck.timeout;
+          message = "belay.stableSeconds (${toString cfg.stableSeconds}) must be less than belay.bootCheck.timeout (${toString cfg.bootCheck.timeout}); otherwise every boot check fails and no new kernel is ever kept.";
         }
         {
           assertion = cfg.activationTimeout >= 30;
