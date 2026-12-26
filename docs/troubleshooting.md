@@ -1,0 +1,53 @@
+# Troubleshooting
+
+Start with `belay status -v HOST`: it shows what the host runs and boots next, how the last switch ended and
+why, and the next command to run. On the host itself, `belay-host status` says the same.
+
+## A host needs you (exit 4)
+
+| belay says | What it means | What to do |
+|---|---|---|
+| it lost contact | the trial goes on without belay, and the host's timer undoes it if nobody confirms | wait for the timer, then `belay status HOST` |
+| the rollback did not finish cleanly | the old system runs, but some of its units or its boot entry failed | read the journal (below), repair the units, then deploy again |
+| the host did not come back from its restart | it still boots, hangs, or lost its network | use its console; a power cycle boots the old default unless the new kernel passed its boot check |
+| the new system runs but is not the boot default | the boot loader did not take it | `belay status -v HOST` says why; until it is fixed, a reboot starts the old system |
+
+## Reading what happened on a host
+
+```sh
+belay exec HOST --sudo -- journalctl -b -u 'belay-*'              # the trials, rollbacks and checks of this boot
+belay exec HOST --sudo -- journalctl -b -u belay-check-NAME       # one script or URL check
+belay exec HOST --sudo -- belay-host check                        # run every check now
+```
+
+## A deploy that is refused
+
+- **A trial is in progress.** Wait for it, or settle it with `belay confirm HOST` or `belay rollback HOST`.
+- **An inhibitor.** NixOS refuses to replace something it cannot replace at run time, such as D-Bus. Use
+  `belay deploy --goal boot HOST` and restart.
+- **The login may not use sudo.** belay runs `sudo -k --stdin -- env -- …`, so the login needs a rule for `env`,
+  or for all commands.
+- **The host does not accept builds from here.** belay then builds on the host. To build here, use a root login,
+  add the login to the host's `nix.settings.trusted-users`, or set `build.signingPublicKeyFile`.
+
+## A good system is rolled back
+
+- A check that needs longer than `belay.timeout` (180 s) never passes in time: raise the timeout, or make it
+  `required = false`.
+- A unit that failed for another reason counts too. `belay.failedUnits = "warn"` keeps the system and says so.
+- `users.users.LOGIN.linger = true` helps when the login's own user manager stops during the switch
+  ([why](integrations.md#the-shim)).
+
+## belay hangs or asks nothing
+
+With several hosts, SSH may not ask questions, so load your key into an agent. A host that has to ask is
+tried again alone. A host whose address does not answer costs ten seconds per address.
+
+## Removing belay
+
+1. Let every trial end, and restart the hosts that need it: `belay status` shows no switch in progress, no
+   staged system and no needed restart.
+2. Turn off `belay.shim.enable`, if you use it, and deploy that with belay.
+3. Remove `belay.enable` and the other `belay.*` options, and switch with your other tool, such as
+   `nixos-rebuild switch --target-host`. belay refuses to try a system without its engine.
+4. Delete `/var/lib/belay` on the hosts. `/run/belay` is gone after a reboot.
