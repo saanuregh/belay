@@ -2,8 +2,9 @@
 
 Safety-first deploys for NixOS hosts you can't afford to lose.
 
-> Pre-release: everything below is built and tested in NixOS VM tests, but has not run on real
-> fleets yet. Expect changes before 1.0.
+> Pre-release: expect changes before 1.0. The trial, its rollback and boot protection on systemd-boot,
+> GRUB and Limine are tested in NixOS VMs, and the author's own hosts run belay. The deploy command is
+> tested against fake hosts, and once against VMs. Not tested on a real boot: extlinux and device trees.
 
 belay tries a new system before keeping it:
 
@@ -13,7 +14,9 @@ belay tries a new system before keeping it:
   restarting, and outside-in checks from your machine must pass over a **fresh** SSH login, so a
   lockout is caught before it is kept.
 - A new kernel or initrd is booted once before it becomes the boot default. A failed boot falls
-  back to the old default.
+  back to the old default. This needs systemd-boot, Limine (both with writable EFI variables, or
+  systemd-boot's boot counting) or GRUB; elsewhere a new kernel is kept as plain NixOS keeps it, and belay
+  [says so](docs/boot-protection.md#methods).
 - Deploys log in as a normal user. Sudo passwords reach `sudo --stdin` only, never argv, the
   environment or a file.
 
@@ -25,6 +28,19 @@ belay tries a new system before keeping it:
 | Local switch | `belay switch` | the machine you sit at, with an automatic undo |
 | Deploy command | `belay` (`belay.deploy.*` options, a `belaySettings` flake output) | pushing from your machine or CI |
 | Shim | `belay.shim.enable` | nixos-rebuild, nh, colmena, clan, comin, wire, `system.autoUpgrade` unchanged; deploy-rs with [one profile change](docs/integrations.md#deploy-rs) |
+
+## What it needs
+
+- **On the hosts:** NixOS 26.11 or unstable. An older release has no Rust that builds belay; there, set
+  `belay.package` and `belay.command.package` to this flake's `belay-host` and `belay` packages.
+- **A login over SSH:** root, or a user who may run `sudo env` (see `deploy.user` [below](#declaring-health-and-rollout)).
+  Its key must work without a question when you deploy several hosts, or belay asks for one host at a time.
+- **Builds from your machine:** a host takes them when the login is root or in its `nix.settings.trusted-users`,
+  or when it trusts your [signing key](#operator-settings). Otherwise belay builds on the host.
+- **Every selected host reachable:** `deploy` refuses the whole run, before any change, when one is not.
+  `belay plan` shows which.
+
+The first deploy of a host has no boot protection yet, so start with one you can reach by console.
 
 ## Smallest setup
 
@@ -287,6 +303,17 @@ change. When it cannot tell, it says `unknown` and exits 1, as it does when a de
 (it cannot be reached, or a trial runs on it), which it names below the table. `belay check` goes on past such
 a host too.
 
+`belay deploy` also takes:
+
+| Option | |
+|---|---|
+| `--parallel N` | drives up to N hosts of a wave at once (default 1) |
+| `--keep-going` | goes on to later waves after one failed |
+| `--build-on local\|target\|auto` | builds here or on the hosts, whatever `deploy.buildOn` says |
+| `--address HOST=ADDR` | reaches HOST at ADDR this time |
+| `--restart ask\|auto\|never` | overrides `deploy.restart.when` |
+| `--goal boot` | keeps the new system for the next boot, without activating it |
+
 `SEL` is a host name, a glob (`*`, `?`), or `@tag`. `--json` prints one JSON line per host, then a
 summary. Exit codes: 0 as wanted (a needed restart is reported, not a failure), 1 failed and
 cleanly back, 2 usage, 3 refused before any change, 4 needs a human (also after a Ctrl-C), 130 interrupted.
@@ -311,6 +338,10 @@ also accepts `--help` and `--version`.
 - [Hooks](docs/hooks.md): operator hooks, host hooks, `belay exec`, and testing hooks.
 - [Integrations](docs/integrations.md): the engine under other deploy tools.
 - [Migrating](docs/migrating.md): from colmena, deploy-rs or nixos-rebuild.
+- [Troubleshooting](docs/troubleshooting.md): what to do when a deploy or a host needs you, and how to remove
+  belay.
+- Every option: `nix build github:saanuregh/belay#options-reference`, then read `result`.
+- [Contributing](CONTRIBUTING.md) and [reporting a vulnerability](SECURITY.md).
 
 ## License
 
