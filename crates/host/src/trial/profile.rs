@@ -66,17 +66,18 @@ pub fn parent_of(toplevel: &Path) -> Option<(PathBuf, String)> {
 
 /// What a generation of the system profile holds for `system`: `system` itself, or else its parent,
 /// because tools point the profile at the parent of a specialisation. The newest such parent, and
-/// `rejected` only when no other has it. `None` when no generation does.
-pub fn generation_target(system: &str, rejected: &str) -> Result<Option<String>, Error> {
+/// `rejected` only when no other has it. Also `system` when no generation holds either.
+pub fn generation_target(system: &str, rejected: &str) -> Result<String, Error> {
     let held: Vec<String> = generations()?
         .iter()
         .rev()
         .filter_map(|link| held_system(link))
         .collect();
-    Ok(holder_of(system, &held, rejected))
+    Ok(holder_of(system, &held, rejected).unwrap_or_else(|| system.to_string()))
 }
 
-/// [`generation_target`] among the systems that the generations hold, newest first.
+/// [`generation_target`] among the systems that the generations hold, newest first; `None` when none
+/// of them qualifies.
 fn holder_of(system: &str, held: &[String], rejected: &str) -> Option<String> {
     if held.iter().any(|held| held == system) {
         return Some(system.to_string());

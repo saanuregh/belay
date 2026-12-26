@@ -33,10 +33,18 @@ pub enum Source {
 }
 
 impl Source {
-    /// Whether fetching it may ask for a passphrase or a host key, which a live row would draw over.
+    /// [`fetch_may_ask`] for this source.
     pub fn may_ask(&self) -> bool {
-        matches!(self, Source::Flake(reference) | Source::Commit(reference) if reference.contains("ssh"))
+        match self {
+            Source::Flake(reference) | Source::Commit(reference) => fetch_may_ask(reference),
+            Source::File { .. } => false,
+        }
     }
+}
+
+/// Whether fetching the flake may ask for a passphrase or a host key, which a live row would draw over.
+pub fn fetch_may_ask(reference: &str) -> bool {
+    reference.contains("ssh")
 }
 
 impl fmt::Display for Source {

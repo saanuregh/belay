@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::child;
 use crate::error::{Error, Result};
-use crate::inventory::Source;
+use crate::inventory::{Source, fetch_may_ask};
 use crate::ui::progress::{self, Step};
 
 /// The environment variable that names the flake to use without `--flake`.
@@ -98,8 +98,7 @@ fn nix_flake(words: &[&str], reference: &str) -> Result<String> {
         .args(words)
         .arg(reference);
     let label = format!("nix flake {}", words[0]);
-    // Git may ask for a passphrase over SSH.
-    let step = (!reference.contains("ssh")).then(|| Step::start("reading the flake"));
+    let step = (!fetch_may_ask(reference)).then(|| Step::start("reading the flake"));
     let output = child::capture(command, &label, None, progress::nix_stderr())?;
     drop(step);
     if !output.success() {

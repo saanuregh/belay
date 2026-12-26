@@ -112,12 +112,11 @@ fn arm_into(dir: &TrialDir, arm: &Arm) -> Result<(), Error> {
         old_switch: real_switch(&arm.old).to_string_lossy().into_owned(),
         tools: old_tools(&arm.old),
         restore_profile: state.profile_had_new,
-        old_target: state
-            .profile_had_new
-            .then(|| generation_target(&arm.old, &arm.target))
-            .transpose()?
-            .flatten()
-            .unwrap_or_else(|| arm.old.clone()),
+        old_target: if state.profile_had_new {
+            generation_target(&arm.old, &arm.target)?
+        } else {
+            arm.old.clone()
+        },
         menu_limit: state
             .profile_had_new
             .then(|| loader::menu_limit(&arm.old, arm.config.boot_loader.kind))

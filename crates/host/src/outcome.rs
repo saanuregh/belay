@@ -41,9 +41,11 @@ pub const UNIT_PROPERTIES: [&str; 4] = ["LoadState", "ActiveState", "SubState", 
 /// Whether a unit neither runs nor waits to start. One that stays active after its program ended
 /// (`RemainAfterExit=`) has ended too.
 pub fn unit_ended(properties: &BTreeMap<String, String>) -> bool {
-    let get = |name: &str| properties.get(name).map_or("", String::as_str);
     let ended = matches!(
-        (get("ActiveState"), get("SubState")),
+        (
+            property(properties, "ActiveState"),
+            property(properties, "SubState")
+        ),
         ("inactive" | "failed", _) | ("active", "exited")
     );
     ended && !has_job(properties)
@@ -51,19 +53,20 @@ pub fn unit_ended(properties: &BTreeMap<String, String>) -> bool {
 
 /// Whether systemd still knows that an ended unit was started.
 pub fn unit_ran(properties: &BTreeMap<String, String>) -> bool {
-    matches!(
-        properties.get("ActiveState").map(String::as_str),
-        Some("active" | "failed")
-    )
+    matches!(property(properties, "ActiveState"), "active" | "failed")
 }
 
 /// Whether systemd knows no such unit, so a transient one that stays after its end never started.
 pub fn unit_unknown(properties: &BTreeMap<String, String>) -> bool {
-    properties.get("LoadState").map(String::as_str) == Some("not-found") && !has_job(properties)
+    property(properties, "LoadState") == "not-found" && !has_job(properties)
 }
 
 fn has_job(properties: &BTreeMap<String, String>) -> bool {
-    !matches!(properties.get("Job").map_or("", String::as_str), "" | "0")
+    !matches!(property(properties, "Job"), "" | "0")
+}
+
+fn property<'a>(properties: &'a BTreeMap<String, String>, name: &str) -> &'a str {
+    properties.get(name).map_or("", String::as_str)
 }
 
 /// What the rollback unit wrote when it finished (`/run/belay/<id>/rollback`), as `key=value`

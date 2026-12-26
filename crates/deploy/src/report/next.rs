@@ -25,12 +25,12 @@ impl Typed {
         let mut words = arguments.iter().take_while(|word| *word != "--");
         while let Some(word) = words.next() {
             let (name, value) = match word.split_once('=') {
-                Some((name, value)) => (name, Some(value.to_string())),
+                Some((name, value)) => (name, Some(value)),
                 None => (word.as_str(), None),
             };
             // A value that looks like an option only counts in one word with its own.
-            let joined = value.as_ref().is_some_and(|value| value.starts_with('-'));
-            let mut take = || value.clone().or_else(|| words.next().cloned());
+            let joined = value.is_some_and(|value| value.starts_with('-'));
+            let mut take = || value.map(str::to_string).or_else(|| words.next().cloned());
             match name {
                 "--flake" | "--file" | "--attr" if joined => typed.source.push(word.clone()),
                 "--flake" | "--file" | "--attr" => {
@@ -51,16 +51,15 @@ impl Typed {
 
     /// `belay VERB HOST… OPTION… [-- PROGRAM…]`.
     fn belay(&self, verb: &str, hosts: &[&str], options: &[&str], program: &[&str]) -> String {
-        let words =
-            |words: &[&str]| -> Vec<String> { words.iter().map(|word| word.to_string()).collect() };
-        let mut line = words(&["belay", verb]);
-        line.extend(words(hosts));
-        line.extend(words(options));
-        line.extend(self.source.iter().cloned());
+        let mut line = vec!["belay", verb];
+        line.extend(hosts);
+        line.extend(options);
+        line.extend(self.source.iter().map(String::as_str));
         if !program.is_empty() {
-            line.push("--".to_string());
-            line.extend(words(program));
+            line.push("--");
+            line.extend(program);
         }
+        let line: Vec<String> = line.into_iter().map(String::from).collect();
         quote(&line)
     }
 

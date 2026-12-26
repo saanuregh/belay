@@ -51,13 +51,7 @@ pub fn confirm_unit(id: &str) -> Result<i32, Error> {
             return Ok(exit::FAILED);
         }
     }
-    // Won: a timer that fires now finds the link and skips its rollback.
-    if let Err(error) = systemd::stop(&[
-        &units::rollback_activation_timer(id),
-        &units::rollback_confirm_timer(id),
-    ]) {
-        eprintln!("belay-host: {error}");
-    }
+    dir.stop_timers();
     let mut record = ConfirmRecord {
         exit: exit::OK,
         message: None,

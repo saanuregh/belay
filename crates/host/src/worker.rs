@@ -219,7 +219,6 @@ fn refuse(
     reason: RefusalReason,
     output: String,
 ) -> Result<i32, Error> {
-    let id = &state.id;
     if let Some(held) = dir.claim(DecisionLink::RollingBack)? {
         eprintln!(
             "belay-host: the trial was already decided ({}); not recording the refusal",
@@ -227,13 +226,7 @@ fn refuse(
         );
         return Ok(0);
     }
-    // A timer that fires now finds the link and skips its rollback.
-    if let Err(error) = systemd::stop(&[
-        &units::rollback_activation_timer(id),
-        &units::rollback_confirm_timer(id),
-    ]) {
-        eprintln!("belay-host: {error}");
-    }
+    dir.stop_timers();
     eprintln!("belay-host: refused: {output}");
     state.message = Some("nothing was activated".into());
     let mut keep_failed = false;

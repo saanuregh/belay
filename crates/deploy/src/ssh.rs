@@ -230,7 +230,6 @@ pub fn run(
         });
     }
     let limits = Limits {
-        until: None,
         stops_with_belay: false,
         ..Limits::default()
     };
