@@ -16,6 +16,8 @@ dir=@DIR@
 old=@OLD@
 switch=@SWITCH@
 leave_loader=@LEAVE_LOADER@
+# `unknown` once the old system's `boot` did not run to its end: what the loader starts then is unproved.
+loader=known
 lock=unknown
 boot=ok
 #@section claim
@@ -71,7 +73,7 @@ generation_number() {
   case $number in '' | *[!0-9]*) return 1 ;; esac
 }
 
-# Points the system profile back at the newest generation that holds the old system.
+# Points the system profile back at the newest generation that holds the old system, or at a new one.
 restore_profile() {
   # The old system, or the parent whose specialisation it is: a generation holds the parent.
   old_target=@OLD_TARGET@
@@ -89,19 +91,18 @@ restore_profile() {
       best_number=$number
     fi
   done
-  if [ -z "$best" ]; then
-    echo "no generation of the system profile holds $old_target; the profile stays" >&2
-    return 1
-  fi
   newer=0
   for link in /nix/var/nix/profiles/system-*-link; do
     generation_number "$link" && [ "$number" -gt "$best_number" ] && newer=$((newer + 1))
   done
-  if [ "$menu_limit" -gt 0 ] && [ "$newer" -ge "$menu_limit" ]; then
-    # The menu would not list the old system, and would start the newest generation, the rejected
-    # one. So the old system becomes the newest, by a link such as nix-env makes.
+  if [ -z "$best" ] || { [ "$menu_limit" -gt 0 ] && [ "$newer" -ge "$menu_limit" ]; }; then
+    # The menu would not list the old system, whose generation may have been garbage collected, and
+    # would start the newest generation, the rejected one. So the old system becomes the newest, by a
+    # link such as nix-env makes.
+    holder=$old_target
+    [ -z "$best" ] || holder=$(readlink "$best")
     link=/nix/var/nix/profiles/system-$((newest_number + 1))-link
-    if ! ln -sT "$(readlink "$best")" "$link"; then
+    if ! [ -e "$holder" ] || ! ln -sT "$holder" "$link"; then
       echo "cannot make $old_target the newest generation, which the boot menu needs; the profile stays" >&2
       return 1
     fi
@@ -177,6 +178,8 @@ record() {
         staged=$(cat /var/lib/belay/staged.json)
         if [ "$(staged_field default "$staged")" != "$old" ]; then
           echo "the rollback failed, and a staged system would boot instead of $old; not rebooting" >&2
+        elif [ "$loader" = unknown ]; then
+          echo "the rollback failed, and so did the old system's boot; not rebooting" >&2
         elif [ "$(staged_field protection "$staged")" != kexec ] && ! clear_oneshot "$(staged_field loader "$staged")"; then
           echo "the rollback failed, and the one-time boot entry could not be cleared; not rebooting" >&2
         else
@@ -185,7 +188,7 @@ record() {
         fi
       elif [ "$(held_system /nix/var/nix/profiles/system)" != "$old" ]; then
         echo "the rollback failed, and the system profile does not hold $old; not rebooting" >&2
-      elif [ "$boot" = failed ] || [ "$leave_loader" = yes ]; then
+      elif [ "$loader" = unknown ] || [ "$leave_loader" = yes ]; then
         echo "the rollback failed, and the boot loader may start another system than $old; not rebooting" >&2
       else
         reboot=yes
@@ -279,13 +282,15 @@ run() {
       if [ "$leave_loader" = yes ]; then
         echo "$old is not known to boot here; the boot loader keeps its default"
       else
-        # A rollback killed from here on does not know what the boot loader starts.
+        # Stays when `boot` fails, for the `stop-post` of a rollback that is killed.
         touch "$dir/boot-started"
-        @INSTALL@"$switch" boot || {
+        if @INSTALL@"$switch" boot; then
+          rm -f "$dir/boot-started"
+        else
           boot=failed
+          loader=unknown
           echo "the old system's boot failed; the boot default may still be the new system" >&2
-        }
-        rm -f "$dir/boot-started"
+        fi
       fi
     else
       boot=failed
@@ -302,7 +307,10 @@ run() {
 stop_post() {
   [ -e "$dir/rollback-started" ] || exit 0
   [ -e "$dir/rollback" ] && exit 0
-  [ -e "$dir/boot-started" ] && boot=failed
+  if [ -e "$dir/boot-started" ]; then
+    boot=failed
+    loader=unknown
+  fi
   record "${EXIT_STATUS:-killed}"
 }
 

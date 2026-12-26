@@ -383,9 +383,7 @@ fn tested(system: &str, booted: &str) -> Result<bool, Error> {
     Ok(!boot::boot_inputs_changed(&reasons))
 }
 
-/// Whether the rollback to `old` restores the profile but does not run the `boot` of `old`, which
-/// would make its untested kernel the default. The trial itself never touches the loader, so that is
-/// needed only after a tool made `new` the default before it switched. `kind` is the loader of `new`.
+/// [`boot::rollback_leaves_loader`] on this host. `kind` is the loader of `new`.
 pub fn rollback_leaves_loader(old: &str, new: &str, kind: LoaderKind) -> bool {
     let booted = booted();
     if old == booted {
@@ -398,11 +396,8 @@ pub fn rollback_leaves_loader(old: &str, new: &str, kind: LoaderKind) -> bool {
             false
         })
     };
-    match default_system(kind) {
-        Ok(Some(default)) if default == new => false,
-        Ok(Some(_)) => staged || untested(),
-        _ => staged,
-    }
+    let default = default_system(kind).ok().flatten();
+    boot::rollback_leaves_loader(default.as_deref(), old, new, staged, untested)
 }
 
 /// The system that stays the boot default while `new` is staged, and that a failed boot trial goes

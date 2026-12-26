@@ -481,11 +481,49 @@ fn a_rollback_record_that_does_not_fit_is_not_put_in_place() {
 
 #[test]
 fn a_failed_rollback_reboots_only_when_the_loader_starts_the_old_system() {
-    let decide = |boot: &str, leave_loader: &str| {
+    let scratch = std::env::temp_dir().join(format!("belay-decide-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    // The shell that ran `boot`, or the one that `stop-post` starts after the first was killed.
+    let decide = |setup: &str| {
         let script = format!(
-            "old=/old\ndir=/nonexistent\nlock=never\nboot={boot}\nleave_loader={leave_loader}\nreboot=no\n\
-             held_system() {{ echo /old; }}\ndecide() {{\n{}\n}}\ndecide 1\necho \"reboot=$reboot\"\n",
-            part("reboot-decision").replace("/var/lib/belay", "/nonexistent")
+            "old=/old\ndir={0}\nlock=never\nloader=known\nleave_loader=no\nreboot=no\n{1}\n\
+             held_system() {{ echo /old; }}\ndecide() {{\n{2}\n}}\n{setup}\ndecide 1\necho \"$reboot\"\n",
+            scratch.display(),
+            part("clear-oneshot"),
+            part("reboot-decision").replace("/var/lib/belay", &scratch.display().to_string())
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .expect("run sh");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        stdout.lines().last().unwrap_or_default().to_string()
+    };
+    assert_eq!(decide(""), "yes");
+    assert_eq!(decide("loader=unknown"), "no");
+    assert_eq!(decide("leave_loader=yes"), "no");
+    // The staged record says what the loader started before the rollback ran `boot`.
+    let staged = r#"{"system":"/new","default":"/old","protection":"kexec","loader":"grub"}"#;
+    std::fs::write(scratch.join("staged.json"), staged).unwrap();
+    assert_eq!(decide(""), "yes");
+    assert_eq!(decide("loader=unknown"), "no");
+    std::fs::remove_dir_all(&scratch).unwrap();
+}
+
+#[test]
+fn a_failed_boot_of_the_old_system_is_known_after_the_rollback_was_killed() {
+    let scratch = std::env::temp_dir().join(format!("belay-boot-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let after = |boot: &str| {
+        let restore = fill(&part("restore-and-boot"), &[("INSTALL", "")]);
+        let dispatch = part("dispatch");
+        let stop_post = &dispatch[..dispatch.find("case ").unwrap()];
+        let script = format!(
+            "old=/old\ndir={}\nswitch={boot}\nlock=acquired\nleave_loader=no\nboot=ok\nloader=known\n\
+             restore_profile() {{ :; }}\nrecord() {{ echo \"$boot $loader\"; }}\n{stop_post}\n\
+             touch \"$dir/rollback-started\"\nbooting() {{\n{restore}\n}}\nbooting\n\
+             boot=ok\nloader=known\nstop_post\n",
+            scratch.display(),
         );
         let output = std::process::Command::new("sh")
             .args(["-c", &script])
@@ -493,7 +531,7 @@ fn a_failed_rollback_reboots_only_when_the_loader_starts_the_old_system() {
             .expect("run sh");
         String::from_utf8_lossy(&output.stdout).into_owned()
     };
-    assert_eq!(decide("ok", "no"), "reboot=yes\n");
-    assert_eq!(decide("failed", "no"), "reboot=no\n");
-    assert_eq!(decide("ok", "yes"), "reboot=no\n");
+    assert_eq!(after("true"), "ok known\n");
+    assert_eq!(after("false"), "failed unknown\n");
+    std::fs::remove_dir_all(&scratch).unwrap();
 }

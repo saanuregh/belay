@@ -309,3 +309,20 @@ fn a_boot_check_that_has_not_run_yet_is_pending() {
     assert!(!unit("loaded", "failed", "123"));
     assert!(!unit("not-found", "inactive", "0"));
 }
+
+#[test]
+fn a_rollback_leaves_the_loader_alone_only_when_it_starts_another_tested_system() {
+    let leaves = |default, staged, untested| {
+        rollback_leaves_loader(default, "/old", "/new", staged, || untested)
+    };
+    assert!(leaves(Some("/other"), false, true));
+    assert!(leaves(Some("/other"), true, false));
+    assert!(!leaves(Some("/other"), false, false));
+    // A tool ran `boot` before it switched.
+    assert!(!leaves(Some("/new"), true, true));
+    // The old system is the default already, or nobody knows: only a stage is kept.
+    for default in [Some("/old"), None] {
+        assert!(!leaves(default, false, true));
+        assert!(leaves(default, true, true));
+    }
+}
