@@ -15,7 +15,6 @@ use crate::report::word;
 use crate::session::Session;
 use crate::ssh::{self, Connection};
 use crate::terminal;
-use crate::ui::Palette;
 use crate::ui::errln;
 use crate::ui::progress::{self, HostJob};
 
@@ -91,6 +90,17 @@ pub fn unprotected(boot: Option<&BootReport>) -> Option<String> {
     }
 }
 
+/// How a restart is protected, for the operator who decides when to do it.
+pub fn protection_words(boot: Option<&BootReport>) -> String {
+    match unprotected(boot) {
+        Some(why) => format!("NOT protected: {why}"),
+        None if boot.is_some_and(|boot| boot.protection == Protection::None) => {
+            "not protected, as `belay.boot.protection` asks".to_string()
+        }
+        None => "a failed boot goes back to the old system".to_string(),
+    }
+}
+
 /// Why the restart is needed, e.g. `kernel, unit held.service changed`.
 pub fn why(restart: &RestartReport) -> String {
     // The engine gives this reason only on its own.
@@ -120,7 +130,7 @@ fn reasons(restart: &RestartReport) -> String {
 }
 
 /// Asks on the terminal whether to restart `host` now. No terminal, or Ctrl-C, means no.
-pub fn ask(host: &Host, report: &Report, palette: Palette) -> bool {
+pub fn ask(host: &Host, report: &Report) -> bool {
     if !terminal::present() {
         return false;
     }
@@ -128,25 +138,14 @@ pub fn ask(host: &Host, report: &Report, palette: Palette) -> bool {
     if let Some(message) = &host.deploy.restart.message {
         lines.push(message.clone());
     }
-    if let Some(restart) = engine::restart_owed(report) {
-        lines.push(format!("{}: restart needed: {}", host.name, why(restart)));
-    }
-    match unprotected(report.boot.as_ref()) {
-        Some(why) => lines.push(format!("warning: {why}")),
-        None => {
-            let protection = report
-                .boot
-                .as_ref()
-                .map_or_else(String::new, |boot| word(&boot.protection));
-            lines.push(format!("boot protection: {protection}"));
-        }
-    }
-    let description = lines.join("\n");
-    terminal::confirm(
-        &format!("Restart {} now?", host.name),
-        Some(&description),
-        palette,
-    )
+    let why = engine::restart_owed(report).map_or_else(String::new, why);
+    lines.push(format!(
+        "{} needs a restart: {why}; {}.",
+        host.name,
+        protection_words(report.boot.as_ref())
+    ));
+    lines.push(format!("Restart {} now?", host.name));
+    terminal::yes(&lines.join("\n"))
 }
 
 /// Restarts the host with `<system>/bin/belay-host restart`, then waits for a new boot ID and

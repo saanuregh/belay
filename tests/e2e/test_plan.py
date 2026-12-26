@@ -35,7 +35,7 @@ class Plan(unittest.TestCase):
             ],
         )
         self.assertEqual(
-            [row[-1] for row in rows[1:]], ["oneshot", "unknown", "unknown", "none"]
+            [row[-1] for row in rows[1:]], ["(oneshot)", "yet", "yet", "none"]
         )
         self.assertNotIn("laptop", run.out)
 

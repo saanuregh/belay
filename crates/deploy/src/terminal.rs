@@ -3,22 +3,20 @@
 use std::fs::OpenOptions;
 use std::io::{IsTerminal, Read, Write};
 
-use demand::{Confirm, DemandOption, MultiSelect};
+use demand::{DemandOption, MultiSelect};
 
 use crate::error::{Error, Result};
 use crate::interrupt;
 use crate::inventory::Host;
-use crate::ui::errln;
-use crate::ui::{self, Palette};
+use crate::ui;
 
 /// Whether someone can read and answer here.
 pub fn present() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
-/// Plain `[y/N]` question on `/dev/tty`. Used where exact prompt text is part of the interactive
-/// contract (e.g. `belay switch --ask` and `belay rollback`). No terminal, Ctrl-C, or any answer
-/// other than yes means no.
+/// Asks a `[y/N]` question on `/dev/tty`: the one way belay asks for a yes. No terminal, Ctrl-C, or any
+/// answer other than yes means no.
 pub fn yes(question: &str) -> bool {
     let _pause = crate::ui::progress::PauseGuard::acquire();
     let Ok(mut tty) = OpenOptions::new().read(true).write(true).open("/dev/tty") else {
@@ -48,48 +46,14 @@ pub fn finish_demand() {
     interrupt::restore_ctrl_c();
 }
 
-/// Styled yes/no confirmation backed by `demand::Confirm` when running on a styled terminal,
-/// falling back to plain [`yes`] when unstyled. Always defaults to No for safety.
-pub fn confirm(question: &str, description: Option<&str>, palette: Palette) -> bool {
-    if !present() {
-        return false;
-    }
-    if !palette.styled {
-        if let Some(desc) = description
-            && !desc.is_empty()
-        {
-            errln!("{desc}");
-        }
-        return yes(question);
-    }
-    let _pause = crate::ui::progress::PauseGuard::acquire();
-    let theme = ui::prompt_theme(palette);
-    let mut prompt = Confirm::new(question)
-        .affirmative("Yes")
-        .negative("No")
-        .selected(false)
-        .theme(&theme);
-    if let Some(desc) = description
-        && !desc.is_empty()
-    {
-        prompt = prompt.description(desc);
-    }
-    let result = prompt.run();
-    finish_demand();
-    match result {
-        Ok(answer) => !interrupt::interrupted() && answer,
-        Err(_) => false,
-    }
-}
-
 /// Fuzzy multi-select picker backed by `demand::MultiSelect` for choosing target hosts from an
 /// evaluated inventory (`belay deploy --pick`, `belay restart --pick`).
-pub fn pick_hosts(hosts: &[Host], title: &str, palette: Palette) -> Result<Vec<Host>> {
+pub fn pick_hosts(hosts: &[Host], title: &str) -> Result<Vec<Host>> {
     if hosts.is_empty() {
         return Err(Error::usage("no deployable hosts to choose from"));
     }
     let _pause = crate::ui::progress::PauseGuard::acquire();
-    let theme = ui::prompt_theme(palette);
+    let theme = ui::prompt_theme();
     let options: Vec<DemandOption<&str>> = hosts
         .iter()
         .map(|host| {
@@ -117,7 +81,7 @@ pub fn pick_hosts(hosts: &[Host], title: &str, palette: Palette) -> Result<Vec<H
         .run();
     finish_demand();
     let chosen = result.map_err(|err| match err.kind() {
-        std::io::ErrorKind::Interrupted => Error::refused("selection cancelled; nothing changed"),
+        std::io::ErrorKind::Interrupted => Error::declined("nothing chosen; nothing changed"),
         _ => Error::refused("could not read host selection from terminal").with_source(err),
     })?;
     interrupt::check()?;
@@ -127,7 +91,7 @@ pub fn pick_hosts(hosts: &[Host], title: &str, palette: Palette) -> Result<Vec<H
         .cloned()
         .collect();
     if selected.is_empty() {
-        return Err(Error::refused("no hosts selected; nothing changed"));
+        return Err(Error::declined("nothing chosen; nothing changed"));
     }
     Ok(selected)
 }

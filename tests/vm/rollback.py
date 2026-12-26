@@ -23,7 +23,7 @@ with subtest(
     status, output = terminal(["rollback", "--to", "1"])
     assert status == 3 and "still runs" in output, (status, output)
     status, output = terminal(["rollback"], PASSWORD)
-    assert status == 0 and f"undone: {two} runs again" in output, (status, output)
+    assert status == 0 and "rolled back: generation" in output, (status, output)
     assert "[y/N]" not in output, output
     wait_until_settled()
     expect_state(two, two)
@@ -45,12 +45,12 @@ with subtest("rollback asks, goes back to the previous system, and returns"):
     assert status == 0, (status, output)
     expect_state(slow, slow)
 
-with subtest("rollback after an undone switch says that it was undone already"):
+with subtest("rollback after a failed switch says that it was rolled back already"):
     status, output = switch(broken, PASSWORD)
     assert status == 1, (status, output)
     wait_until_settled()
     status, output = terminal(["rollback"], {"wait": GO_BACK, "send": "\n"})
-    assert status == 3 and "already undone" in output, (status, output)
+    assert status == 3 and "already rolled back" in output, (status, output)
     expect_state(slow, slow)
 
 with subtest(

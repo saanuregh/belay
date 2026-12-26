@@ -6,10 +6,12 @@
 //! is a trusted Nix user, or the host's live `trusted-public-keys` contain the operator's signing
 //! key (`build.signingPublicKeyFile`). The probe needs no sudo.
 
+mod contact;
+
 use std::collections::BTreeMap;
 use std::process::Command;
 
-use belay_protocol::{Phase, Protection, Report, exit};
+use belay_protocol::{Protection, Report, exit};
 use serde::Deserialize;
 
 use crate::child::{self, Stderr};
@@ -20,8 +22,11 @@ use crate::inventory::{BuildOn, Host};
 use crate::parallel;
 use crate::report::word;
 use crate::settings::Settings;
-use crate::ssh::{self, Connection, Target};
+use crate::ssh::{self, Target};
 use crate::sudo::Login;
+use crate::ui::progress::Step;
+
+pub use contact::{Contact, Contacts, contact, contact_all, contacting, try_contact};
 
 /// The engine every belay host carries in its running system.
 pub const ENGINE: &str = "/run/current-system/bin/belay-host";
@@ -83,6 +88,8 @@ impl From<Side> for BuildOn {
 pub struct BuildPlan {
     pub side: Side,
     pub reason: String,
+    /// Whether belay chose the side (`buildOn = auto`).
+    pub chosen: bool,
     /// Whether the host checks signatures on a copy; false when the login may skip them (root or
     /// a trusted user), so an unsigned local build is accepted.
     pub check_sigs: bool,
@@ -141,7 +148,7 @@ pub fn operator(settings: &Settings) -> Result<Operator> {
         "config",
         "show",
     ]);
-    let output = child::capture(command, "nix config show", None, Stderr::Inherit)?;
+    let output = child::capture(command, "nix config show", None, Stderr::Forward(None))?;
     if !output.success() {
         return Err(Error::failed(format!(
             "`nix config show` failed ({}); its messages are above",
@@ -203,6 +210,7 @@ pub fn reach_all(
 ) -> Result<Reach> {
     let Contacts { found, at_once } = contact_all(hosts, addresses);
     let contacted: Vec<_> = hosts.iter().zip(found).collect();
+    let _step = Step::start("reading the hosts' Nix trust");
     let results = parallel::map(contacted, at_once, |(host, found)| {
         let wanted = build_on.unwrap_or(host.deploy.build_on);
         found.and_then(|contacted| reach(host, contacted, wanted, operator))
@@ -220,122 +228,6 @@ pub fn reach_all(
         }
     }
     Ok(reach)
-}
-
-/// Several hosts' answers, in the hosts' order.
-#[derive(Debug)]
-pub struct Contacts {
-    pub found: Vec<Result<(Target, Probe)>>,
-    /// How many of them may be talked to at once: only one when a login asked for something, because
-    /// the next call may ask again and two questions would share the terminal.
-    pub at_once: usize,
-}
-
-/// [`contact`]s every host, several at once. Those that SSH could not log in to without asking are
-/// tried again one by one, so that it can ask for a passphrase or a new host key.
-pub fn contact_all(hosts: &[Host], addresses: &BTreeMap<String, String>) -> Contacts {
-    let address = |host: &Host| addresses.get(&host.name).map(String::as_str);
-    if let [host] = hosts {
-        return Contacts {
-            found: vec![contact(host, address(host))],
-            at_once: 1,
-        };
-    }
-    let unattended = parallel::map(hosts.iter().collect(), parallel::HOSTS, |host| {
-        try_contact(host, address(host), Connection::Unattended)
-    });
-    let mut at_once = parallel::HOSTS;
-    let found = hosts
-        .iter()
-        .zip(unattended)
-        .map(|(host, contacted)| match contacted? {
-            Contact::Answered(target, probe) => Ok((target, *probe)),
-            Contact::Silent { may_ask: true } => {
-                at_once = 1;
-                contact(host, address(host))
-            }
-            Contact::Silent { may_ask: false } => Err(unreachable(host, address(host))),
-        })
-        .collect();
-    Contacts { found, at_once }
-}
-
-/// Logs in to one host over a fresh connection and runs the probe: the login's uid, its Nix
-/// trust, and the current engine's status. Changes nothing. With `address` only there; otherwise
-/// at the host's addresses in order, going on to the next only when SSH cannot connect.
-pub fn contact(host: &Host, address: Option<&str>) -> Result<(Target, Probe)> {
-    match try_contact(host, address, Connection::Fresh)? {
-        Contact::Answered(target, probe) => Ok((target, *probe)),
-        Contact::Silent { .. } => Err(unreachable(host, address)),
-    }
-}
-
-/// Whether a host answered over SSH.
-#[derive(Debug)]
-pub enum Contact {
-    Answered(Target, Box<Probe>),
-    /// SSH logged in at none of its addresses. It `may_ask`, for a passphrase or about a host key,
-    /// when at one of them the connection itself was not the reason.
-    Silent {
-        may_ask: bool,
-    },
-}
-
-/// [`contact`] over the given `connection`.
-pub fn try_contact(host: &Host, address: Option<&str>, connection: Connection) -> Result<Contact> {
-    let mut asks = false;
-    for address in addresses(host, address) {
-        interrupt::check()?;
-        match contact_at(host, address, connection)? {
-            Contact::Silent { may_ask } => asks |= may_ask,
-            answered => return Ok(answered),
-        }
-    }
-    Ok(Contact::Silent { may_ask: asks })
-}
-
-/// The refusal of a host that SSH cannot connect to.
-pub fn unreachable(host: &Host, address: Option<&str>) -> Error {
-    Error::refused(format!(
-        "cannot reach {} at {} over SSH; ssh's messages are above",
-        host.name,
-        addresses(host, address).join(" or ")
-    ))
-}
-
-fn addresses<'a>(host: &'a Host, address: Option<&'a str>) -> Vec<&'a str> {
-    match address {
-        Some(address) => vec![address],
-        None => host.deploy.addresses.iter().map(String::as_str).collect(),
-    }
-}
-
-/// The probe at one address.
-fn contact_at(host: &Host, address: &str, connection: Connection) -> Result<Contact> {
-    let name = &host.name;
-    let target = Target {
-        address: address.to_string(),
-        user: host.deploy.user.clone(),
-    };
-    let script = ["sh", "-c", PROBE, "sh", ENGINE].map(str::to_string);
-    // Unattended calls run several at once.
-    let label = (connection == Connection::Unattended).then_some(name.as_str());
-    let output = ssh::run(&target, connection, &script, None, Stderr::Forward(label))?;
-    if ssh::unreachable(&output) {
-        return Ok(Contact::Silent {
-            may_ask: !ssh::no_connection(&output.stderr),
-        });
-    }
-    if !output.success() {
-        return Err(Error::refused(format!(
-            "cannot reach {name} at {address} over SSH ({}); ssh's messages are above",
-            output.status()
-        )));
-    }
-    let probe = parse_probe(&output.stdout).map_err(|error| {
-        Error::refused(format!("cannot read what {name} answered")).with_source(error)
-    })?;
-    Ok(Contact::Answered(target, Box::new(probe)))
 }
 
 /// Decides what a deploy does with a host that answered.
@@ -486,18 +378,16 @@ pub fn pending_trial(host: &str, code: Option<i32>, report: &Report) -> Option<E
         "wait for it to settle, or settle it with `belay confirm {host}` or \
          `belay rollback {host}`"
     );
-    match &report.trial {
-        Some(trial) if !matches!(trial.phase, Phase::Confirmed | Phase::RolledBack) => {
-            Some(Error::refused(format!(
-                "{host} has a trial in progress (id {}, phase {}); {settle}",
-                trial.id,
-                word(&trial.phase)
-            )))
-        }
-        _ if code == Some(exit::PENDING) => Some(Error::refused(format!(
+    match engine::open_trial(report) {
+        Some(trial) => Some(Error::refused(format!(
+            "{host} has a trial in progress (id {}, phase {}); {settle}",
+            trial.id,
+            word(&trial.phase)
+        ))),
+        None if code == Some(exit::PENDING) => Some(Error::refused(format!(
             "{host}'s engine reports work in progress; {settle}"
         ))),
-        _ => None,
+        None => None,
     }
 }
 
@@ -557,6 +447,7 @@ pub fn decide(
     let plan = |side, reason: String| BuildPlan {
         side,
         reason,
+        chosen: wanted == BuildOn::Auto,
         check_sigs,
     };
     match (wanted, trust) {

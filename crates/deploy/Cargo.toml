@@ -17,7 +17,6 @@ dix.workspace = true
 itertools.workspace = true
 jiff.workspace = true
 libc.workspace = true
-miette.workspace = true
 nix.workspace = true
 rom.workspace = true
 # Bundle SQLite into `belay` so `dix`'s store DB reader needs no system libsqlite3.

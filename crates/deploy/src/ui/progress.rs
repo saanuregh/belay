@@ -1,69 +1,95 @@
-//! Hierarchical multi-job live progress on TTY stderr backed by `clx`, with OSC 9;4 terminal
-//! progress bar integration and reference-counted pause guards for prompts and hook output.
+//! Live rows on stderr, backed by `clx`: one for a step that takes a while ([`Step`]), and a block with
+//! every host of a run ([`RunBlock`]).
 //!
-//! Completely inert (zero threads, zero escape sequences) when stderr is not a terminal, when
-//! `--json` or `--color=never` is active, when `TERM=dumb`, or when `CLX_NO_PROGRESS=1`.
+//! Inert (no threads, no escape sequences) when stderr is no terminal, with `--json` or `--color=never`,
+//! when `TERM=dumb`, or with `CLX_NO_PROGRESS=1`.
 
+use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use clx::progress::{
     self, ProgressJob, ProgressJobBuilder, ProgressJobDoneBehavior, ProgressOutput, ProgressStatus,
 };
+use itertools::Itertools;
 
-use crate::ui::ColorMode;
+use crate::child::Stderr;
+use crate::report::ending::Ending;
+use crate::ui::{self, ColorMode, Palette, format_seconds};
 
+/// Whether this run may draw live rows at all.
+static ALLOWED: AtomicBool = AtomicBool::new(false);
+static SILENT: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static PAUSE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PAUSE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Whether `clx` live progress is currently active for this process.
-pub fn is_active() -> bool {
-    ACTIVE.load(Ordering::Relaxed)
+/// A shorter wait shows nothing, and what is shown stays at least as long: a flash reads as a glitch.
+const NOTICEABLE: Duration = Duration::from_millis(300);
+
+/// Decides once per run whether live rows are drawn.
+pub fn allow(color: ColorMode, json: bool) {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0");
+    let dumb = std::env::var_os("TERM").is_some_and(|v| v == "dumb");
+    let allowed = std::io::stderr().is_terminal()
+        && !json
+        && color != ColorMode::Never
+        && !dumb
+        && !set("CLX_NO_PROGRESS");
+    ALLOWED.store(allowed, Ordering::Release);
 }
 
-/// Starts a progress session when stderr is an interactive styled terminal. Dropping the returned
-/// guard flushes, stops, and clears `clx` (including any OSC 9;4 terminal progress bar).
-pub struct SessionGuard {
-    armed: bool,
+pub fn allowed() -> bool {
+    ALLOWED.load(Ordering::Acquire) && !SILENT.load(Ordering::Acquire)
 }
 
-impl SessionGuard {
-    pub fn start(color: ColorMode, json: bool) -> SessionGuard {
-        let is_tty = std::io::stderr().is_terminal();
-        let dumb = std::env::var_os("TERM").is_some_and(|v| v == "dumb");
-        let disabled =
-            std::env::var_os("CLX_NO_PROGRESS").is_some_and(|v| !v.is_empty() && v != "0");
-        let armed = is_tty && !json && color != ColorMode::Never && !dumb && !disabled;
-        if armed {
-            progress::clear_jobs();
-            progress::set_output(ProgressOutput::UI);
-            clx::osc::configure(true);
-            ACTIVE.store(true, Ordering::Release);
-        }
-        SessionGuard { armed }
-    }
+/// While a screen draws itself, nothing else may write to the terminal: no live rows, and no lines.
+pub fn silence(on: bool) {
+    SILENT.store(on, Ordering::Release);
+}
 
-    pub fn finish(&mut self) {
-        if self.armed {
-            ACTIVE.store(false, Ordering::Release);
-            progress::flush();
-            progress::stop();
-            progress::clear_jobs();
-            self.armed = false;
-        }
+/// Where a local `nix` writes while a [`Step`] shows: through belay, or to the terminal itself, where it
+/// draws its own progress.
+pub fn nix_stderr() -> Stderr<'static> {
+    if allowed() {
+        Stderr::Forward(None)
+    } else {
+        Stderr::Inherit
     }
 }
 
-impl Drop for SessionGuard {
-    fn drop(&mut self) {
-        self.finish();
+fn is_active() -> bool {
+    ACTIVE.load(Ordering::Acquire)
+}
+
+/// Starts drawing; false when something draws already or nothing may.
+fn open() -> bool {
+    if !allowed() || ACTIVE.swap(true, Ordering::AcqRel) {
+        return false;
     }
+    progress::clear_jobs();
+    progress::set_output(ProgressOutput::UI);
+    true
+}
+
+/// Stops drawing. With `keep` the last frame stays on the screen.
+fn close(keep: bool) {
+    ACTIVE.store(false, Ordering::Release);
+    if keep {
+        progress::flush();
+        progress::stop();
+    } else {
+        progress::stop_clear();
+    }
+    progress::clear_jobs();
 }
 
 /// Reference-counted suspension guard so interactive prompts, hooks, and stderr log lines never
-/// interleave with live `clx` progress frames.
+/// interleave with live frames.
 pub struct PauseGuard {
     held: bool,
 }
@@ -73,7 +99,7 @@ impl PauseGuard {
         if !is_active() {
             return PauseGuard { held: false };
         }
-        let _lock = PAUSE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = lock(&PAUSE_LOCK);
         if PAUSE_COUNT.fetch_add(1, Ordering::AcqRel) == 0 {
             progress::pause();
         }
@@ -86,153 +112,284 @@ impl Drop for PauseGuard {
         if !self.held {
             return;
         }
-        let _lock = PAUSE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = lock(&PAUSE_LOCK);
         if PAUSE_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 && is_active() {
             progress::resume();
         }
     }
 }
 
-/// Prints a permanent line to stderr safely without colliding with active `clx` progress frames.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Prints a permanent line to stderr safely without colliding with live frames.
 pub fn log_stderr(line: &str) {
+    if SILENT.load(Ordering::Acquire) {
+        return;
+    }
     let _pause = PauseGuard::acquire();
     let _ = calm_io::stderrln!("{line}");
 }
 
-/// Parent progress job representing one deploy wave; child `HostJob`s render indented underneath
-/// and advance the wave's completion count and OSC 9;4 taskbar progress bar.
-pub struct WaveJob {
-    job: Option<Arc<ProgressJob>>,
-    total: usize,
-    done: AtomicUsize,
+/// A row for a step that may take a while, with the time it has taken. It shows once the step is
+/// noticeable, and goes when it is dropped.
+pub struct Step {
+    text: Arc<Mutex<String>>,
+    drawer: Option<(Sender<()>, JoinHandle<()>)>,
 }
 
-impl WaveJob {
-    pub fn start(wave: i64, total_hosts: usize) -> WaveJob {
-        let job = is_active().then(|| {
-            let noun = if total_hosts == 1 { "host" } else { "hosts" };
-            ProgressJobBuilder::new()
-                .body("{{ spinner() }} {{ title | cyan | bold }}  {{ message | dim }}")
-                .prop("title", &format!("Wave {wave}"))
-                .prop("message", &format!("0/{total_hosts} {noun}"))
-                .progress_total(total_hosts.max(1))
-                .progress_current(0)
-                .on_done(ProgressJobDoneBehavior::Keep)
-                .start()
+impl Step {
+    pub fn start(text: impl Into<String>) -> Step {
+        let text = Arc::new(Mutex::new(text.into()));
+        let drawer = allowed().then(|| {
+            let (done, ended) = channel::<()>();
+            let text = Arc::clone(&text);
+            let started = Instant::now();
+            let thread = std::thread::spawn(move || {
+                let over = |wait| ended.recv_timeout(wait) != Err(RecvTimeoutError::Timeout);
+                if over(NOTICEABLE) || !open() {
+                    return;
+                }
+                let shown = Instant::now();
+                let row = || {
+                    let seconds = format_seconds(started.elapsed().as_secs());
+                    format!("{} · {seconds}", lock(&text))
+                };
+                let job = ProgressJobBuilder::new()
+                    .body("{{ spinner() }} {{ text | flex }}")
+                    .prop("text", &row())
+                    .start();
+                while !over(Duration::from_millis(500)) {
+                    job.prop("text", &row());
+                }
+                std::thread::sleep(NOTICEABLE.saturating_sub(shown.elapsed()));
+                close(false);
+            });
+            (done, thread)
         });
-        WaveJob {
-            job,
-            total: total_hosts,
-            done: AtomicUsize::new(0),
+        Step { text, drawer }
+    }
+
+    pub fn say(&self, text: impl Into<String>) {
+        *lock(&self.text) = text.into();
+    }
+}
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        if let Some((done, thread)) = self.drawer.take() {
+            drop(done);
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A [`Step`] on several hosts at once: how many are through, and which are not.
+pub struct HostsStep {
+    step: Step,
+    what: &'static str,
+    /// What to call the hosts that are not through.
+    left: &'static str,
+    total: usize,
+    waiting: Mutex<BTreeSet<String>>,
+}
+
+impl HostsStep {
+    pub fn start(
+        what: &'static str,
+        left: &'static str,
+        hosts: impl Iterator<Item = String>,
+    ) -> HostsStep {
+        let waiting: BTreeSet<String> = hosts.collect();
+        HostsStep {
+            step: Step::start(hosts_text(what, left, waiting.len(), &waiting)),
+            what,
+            left,
+            total: waiting.len(),
+            waiting: Mutex::new(waiting),
         }
     }
 
-    pub fn add_host(&self, host: &str, initial_message: &str) -> HostJob {
-        let child = self.job.as_ref().map(|parent| {
-            parent.add(
+    pub fn done(&self, host: &str) {
+        let mut waiting = lock(&self.waiting);
+        waiting.remove(host);
+        self.step
+            .say(hosts_text(self.what, self.left, self.total, &waiting));
+    }
+}
+
+fn hosts_text(what: &str, left: &str, total: usize, waiting: &BTreeSet<String>) -> String {
+    let done = total - waiting.len();
+    let count = format!("{what} · {done} of {total}");
+    if done == 0 || waiting.is_empty() {
+        return count;
+    }
+    format!("{count} · {left}: {}", waiting.iter().join(", "))
+}
+
+/// The live rows of a run: how it stands, then every host from the start, so that no row appears later.
+pub struct RunBlock {
+    head: Option<Arc<Head>>,
+}
+
+struct Head {
+    job: Arc<ProgressJob>,
+    started: Instant,
+    total: usize,
+    ended: Mutex<Vec<Ending>>,
+}
+
+impl Head {
+    fn refresh(&self) {
+        self.job.prop("text", &self.text());
+    }
+
+    fn text(&self) -> String {
+        let ended = lock(&self.ended);
+        let counts = ended
+            .iter()
+            .sorted()
+            .dedup_with_count()
+            .map(|(count, ending)| format!(" · {count} {}", ending.word()))
+            .join("");
+        format!(
+            "{}{counts} · {} · Ctrl-C rolls back what is on trial",
+            ui::counted(self.total, "host"),
+            format_seconds(self.started.elapsed().as_secs())
+        )
+    }
+}
+
+impl RunBlock {
+    pub fn start(total: usize, started: Instant) -> RunBlock {
+        let head = open().then(|| {
+            Arc::new(Head {
+                job: ProgressJobBuilder::new()
+                    .body("{{ spinner() }} {{ text | flex }}")
+                    .prop("text", "")
+                    .progress_total(total.max(1))
+                    .progress_current(0)
+                    .on_done(ProgressJobDoneBehavior::Keep)
+                    .start(),
+                started,
+                total,
+                ended: Mutex::default(),
+            })
+        });
+        if let Some(head) = &head {
+            head.refresh();
+        }
+        RunBlock { head }
+    }
+
+    /// Adds a host's row; names are padded to `width`.
+    pub fn add(&self, host: &str, width: usize) -> HostJob {
+        let job = self.head.as_ref().map(|head| {
+            head.job.add(
                 ProgressJobBuilder::new()
-                    .body("{{ spinner() }} {{ host | bold }}  {{ message }}")
-                    .prop("host", host)
-                    .prop("message", initial_message)
+                    .body("{{ spinner() }} {{ host | bold }}  {{ message | flex }}")
+                    .prop("host", &format!("{host:width$}"))
+                    .prop("message", "waiting")
+                    .status(ProgressStatus::RunningCustom("·".to_string()))
                     .on_done(ProgressJobDoneBehavior::Keep)
                     .build(),
             )
         });
         HostJob {
-            job: child,
-            standalone: false,
+            job,
+            head: self.head.clone(),
         }
     }
 
-    pub fn host_settled(&self) {
-        let finished = self.done.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Some(job) = &self.job {
-            let noun = if self.total == 1 { "host" } else { "hosts" };
-            job.progress_current(finished.min(self.total));
-            job.prop("message", &format!("{finished}/{} {noun}", self.total));
-        }
-    }
-
-    pub fn finish(&self, failed: bool) {
-        if let Some(job) = &self.job {
-            job.progress_current(self.total.max(1));
-            job.set_status(if failed {
-                ProgressStatus::Failed
-            } else {
-                ProgressStatus::Done
-            });
-        }
+    /// Ends the block. With `keep` its last frame stays, because nothing else on the terminal tells how
+    /// the run ended.
+    pub fn finish(self, keep: bool) {
+        let Some(head) = &self.head else { return };
+        let worst = lock(&head.ended).iter().max().copied();
+        let mark = worst.unwrap_or(Ending::Switched).mark(Palette::styled());
+        head.refresh();
+        head.job.set_status(ProgressStatus::DoneCustom(mark));
+        close(keep);
     }
 }
 
-/// Live progress row for one host — either a child of a `WaveJob` or a standalone job for
-/// `belay restart` / `belay confirm` / `belay settle`.
+/// The live row of one host, in a [`RunBlock`] or alone.
 #[derive(Clone, Default)]
 pub struct HostJob {
     job: Option<Arc<ProgressJob>>,
-    standalone: bool,
+    /// The block's head; none for a row alone.
+    head: Option<Arc<Head>>,
 }
 
 impl HostJob {
-    pub fn noop() -> HostJob {
-        HostJob {
-            job: None,
-            standalone: false,
-        }
-    }
-
-    pub fn standalone(host: &str, message: &str) -> HostJob {
-        let job = is_active().then(|| {
+    /// A row on its own, gone once [`HostJob::hide`] is called.
+    pub fn alone(host: &str, message: &str) -> HostJob {
+        let job = open().then(|| {
             ProgressJobBuilder::new()
-                .body("{{ spinner() }} {{ host | bold }}  {{ message }}")
+                .body("{{ spinner() }} {{ host | bold }}  {{ message | flex }}")
                 .prop("host", host)
                 .prop("message", message)
-                .on_done(ProgressJobDoneBehavior::Hide)
                 .start()
         });
-        HostJob {
-            job,
-            standalone: true,
-        }
+        HostJob { job, head: None }
     }
 
     pub fn is_live(&self) -> bool {
         self.job.is_some()
     }
 
+    /// Says what happens on the host now; its lines become one.
     pub fn message(&self, text: &str) {
         if let Some(job) = &self.job {
-            job.prop("message", text);
+            job.set_status(ProgressStatus::Running);
+            job.prop(
+                "message",
+                &text.trim_end_matches([' ', '·']).replace('\n', " "),
+            );
+        }
+        if let Some(head) = &self.head {
+            head.refresh();
         }
     }
 
-    pub fn done(&self, text: &str) {
+    /// Says how the host ended, with the cause.
+    pub fn end(&self, ending: Ending, cause: Option<&str>) {
         if let Some(job) = &self.job {
-            job.prop("message", text);
-            job.set_status(ProgressStatus::Done);
+            let cause = cause.map_or_else(String::new, |cause| {
+                format!(" · {}", cause.replace('\n', " "))
+            });
+            job.prop("message", &format!("{}{cause}", ending.word()));
+            job.set_status(ProgressStatus::DoneCustom(ending.mark(Palette::styled())));
+        }
+        if let Some(head) = &self.head {
+            let mut ended = lock(&head.ended);
+            ended.push(ending);
+            head.job.progress_current(ended.len());
+            drop(ended);
+            head.refresh();
         }
     }
 
-    pub fn warn(&self, text: &str) {
-        if let Some(job) = &self.job {
-            job.prop("message", text);
-            job.set_status(ProgressStatus::Warn);
+    pub fn hide(self) {
+        if self.job.is_some() && self.head.is_none() {
+            close(false);
         }
     }
+}
 
-    pub fn fail(&self, text: &str) {
-        if let Some(job) = &self.job {
-            job.prop("message", text);
-            job.set_status(ProgressStatus::Failed);
-        }
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    pub fn hide(&self) {
-        if let Some(job) = &self.job {
-            job.set_status(ProgressStatus::Hide);
-            if self.standalone {
-                job.remove();
-            }
-        }
+    #[test]
+    fn a_step_on_several_hosts_names_who_is_not_through() {
+        let row = |waiting: &[&str]| {
+            let waiting = waiting.iter().map(|name| name.to_string()).collect();
+            hosts_text("contacting hosts", "no answer yet", 3, &waiting)
+        };
+        assert_eq!(row(&["a", "b", "c"]), "contacting hosts · 0 of 3");
+        assert_eq!(row(&["c"]), "contacting hosts · 2 of 3 · no answer yet: c");
+        assert_eq!(row(&[]), "contacting hosts · 3 of 3");
     }
 }

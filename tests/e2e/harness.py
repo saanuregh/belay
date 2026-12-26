@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 import termios
 import time
+from collections import namedtuple
 from pathlib import Path
 
 BELAY = os.environ["BELAY"]
@@ -342,7 +343,8 @@ def ctrl_c(process):
 
 
 def table(text):
-    return [line.split() for line in text.splitlines()]
+    """The words of each row, down to the notes below the table."""
+    return [line.split() for line in text.partition("\n\n")[0].splitlines()]
 
 
 def plan_rows(run):
@@ -350,11 +352,21 @@ def plan_rows(run):
     return {row["host"]: row for row in json.loads(line)["hosts"]}
 
 
-def summary(run):
-    """The deploy's summary table by host: host, build, trial, restart, runs, boots."""
-    rows = table(run.out)
-    header = rows.index(["host", "build", "trial", "restart", "runs", "boots"])
-    return {row[0]: row for row in rows[header + 1 :]}
+Ended = namedtuple("Ended", "word build runs boots said")
+
+
+def ended(run):
+    """How the deploy says each host ended, from its lines: `HOST: WORD; …; build B; runs R, boots D`."""
+    line = re.compile(r"([^ :]+): ([^;]+)((?:; .*)?); runs (\S+), boots (\S+)")
+    hosts = {}
+    for found in filter(None, map(line.fullmatch, run.out.splitlines())):
+        host, word, said, runs, boots = found.groups()
+        *said, build = said.removeprefix("; ").split("; ") if said else [""]
+        if not build.startswith("build "):
+            said, build = [*said, build], "build -"
+        said = "; ".join(filter(None, said))
+        hosts[host] = Ended(word, build.removeprefix("build "), runs, boots, said)
+    return hosts
 
 
 # The phases in which the engine's `status` exits 0: nothing goes on by itself.

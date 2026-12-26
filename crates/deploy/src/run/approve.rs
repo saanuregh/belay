@@ -26,12 +26,16 @@ pub(super) fn confirm_plan(
     let source = pinned.map_or_else(|| Ok(global.source.clone()), Pinned::source);
     let toplevels = build::known_or_say(source, &names);
     interrupt::check()?;
-    let rows = report::plan_rows(reached, &toplevels);
-    ui::print_out(&report::render_plan_styled(&rows, palette));
+    let rows = report::plan::rows(reached, &toplevels);
+    ui::print_out(&report::plan::render(&rows, global.verbose > 0, palette));
     nix_ui::print_plan_diffs(reached, &toplevels, global.verbose > 0, false, palette);
-    if !terminal::confirm("Proceed with deploy?", None, Palette::stderr(global.color)) {
+    let hosts = match reached {
+        [only] => only.host.name.clone(),
+        several => format!("these {} hosts", several.len()),
+    };
+    if !terminal::yes(&format!("Deploy {hosts}?")) {
         interrupt::check()?;
-        return Err(Error::refused("deploy cancelled; nothing changed"));
+        return Err(Error::declined("not deployed; nothing changed"));
     }
     Ok(toplevels)
 }
@@ -86,15 +90,11 @@ pub(super) fn systems(
         .map(|(name, _)| name.as_str())
         .collect();
     if other.is_empty()
-        || terminal::confirm(
-            &format!(
-                "The systems of {} are not the ones shown above, because beforeBuild hooks ran since. \
-                 Deploy them?",
-                other.join(", ")
-            ),
-            None,
-            Palette::stderr(global.color),
-        )
+        || terminal::yes(&format!(
+            "The systems of {} are not the ones shown above, because beforeBuild hooks ran since. \
+             Deploy them?",
+            other.join(", ")
+        ))
     {
         return evaluated;
     }
@@ -102,7 +102,7 @@ pub(super) fn systems(
         host.untouched(
             Outcome::Refused,
             "refused",
-            "deploy cancelled after its beforeBuild hooks".to_string(),
+            "not deployed after its beforeBuild hooks".to_string(),
         );
     }
     BTreeMap::new()

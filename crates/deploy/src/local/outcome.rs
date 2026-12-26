@@ -3,11 +3,13 @@
 use belay_protocol::{Phase, RefusalReason, Report, ResultKind, TrialReport, exit};
 
 use crate::cli::DeployGoal;
-use crate::drive::not_passing;
+use crate::drive::words::{not_passing, unclean};
 use crate::engine::restart_owed;
 use crate::error::{Error, Result};
 use crate::restart::why;
-use crate::ui::Palette;
+use crate::ui::{self, Palette};
+
+use super::generations::Profile;
 
 /// What was tried, and how to do the same without belay.
 pub struct Attempt<'a> {
@@ -24,34 +26,37 @@ pub fn tell(
     code: i32,
     report: Option<&Report>,
     attempt: &Attempt,
+    profile: &Profile,
     palette: Palette,
 ) -> Result<i32> {
     let Some(report) = report else {
         return Err(without_report(code));
     };
-    let (lines, code) = verdict(code, report, attempt);
+    let (lines, code) = verdict(code, report, attempt, profile);
     print(&lines, code, palette);
     Ok(code)
 }
 
 /// Says how undoing the switch that ran ended. The old system back is what was asked for: 0.
-pub fn tell_undone(code: i32, report: Option<&Report>, palette: Palette) -> Result<i32> {
-    let Some(report) = report else {
-        return Err(without_report(code));
-    };
-    let Some(trial) = &report.trial else {
+pub fn tell_undone(
+    code: i32,
+    report: Option<&Report>,
+    profile: &Profile,
+    palette: Palette,
+) -> Result<i32> {
+    let Some(trial) = report.and_then(|report| report.trial.as_ref()) else {
         return Err(without_report(code));
     };
     let clean = trial.rollback.as_ref().is_some_and(|back| back.clean);
     if trial.phase == Phase::RolledBack {
         let out_code = if clean { exit::OK } else { code };
-        print(&[undone(trial)], out_code, palette);
+        print(&rolled_back(trial, profile), out_code, palette);
         return Ok(out_code);
     }
     print(
         &[format!(
             "too late to undo it: {} runs; `belay rollback` again goes back",
-            trial.new
+            profile.name(&trial.new)
         )],
         code,
         palette,
@@ -59,31 +64,20 @@ pub fn tell_undone(code: i32, report: Option<&Report>, palette: Palette) -> Resu
     Ok(code)
 }
 
+/// The first line says how it ended, and the others belong to it.
 fn print(lines: &[String], code: i32, palette: Palette) {
+    let mark = match code {
+        exit::OK => palette.check_mark(),
+        exit::REFUSED | exit::NEEDS_REBOOT | exit::PENDING => palette.warn_mark(),
+        _ => palette.cross_mark(),
+    };
     for (index, line) in lines.iter().enumerate() {
-        if palette.styled {
-            let prefix = if index == 0 {
-                match code {
-                    exit::OK => palette.check_mark(),
-                    exit::REFUSED | exit::NEEDS_REBOOT | exit::PENDING => palette.warn_mark(),
-                    _ => palette.cross_mark(),
-                }
-            } else {
-                palette.dim("·")
-            };
-            let body = if index == 0 && code == exit::OK {
-                palette.ok(line)
-            } else if index == 0 && matches!(code, exit::FAILED | exit::NEEDS_HUMAN) {
-                palette.err(line)
-            } else if line.starts_with("restart needed:") {
-                palette.warn(line)
-            } else {
-                line.clone()
-            };
-            crate::ui::println_out(&format!("{prefix} {body}"));
-        } else {
-            crate::ui::println_out(&format!("belay: {line}"));
-        }
+        let line = match (palette.styled, index) {
+            (false, _) => format!("belay: {line}"),
+            (true, 0) => format!("{mark} {}", palette.bold(line)),
+            (true, _) => format!("  {}", line.replace('\n', "\n  ")),
+        };
+        ui::println_out(&line);
     }
 }
 
@@ -103,7 +97,7 @@ const GOES_ON: &str = "the switch goes on by itself; see `belay status`";
 
 /// `code` is the helper's exit status: the engine's, 100 when the system waits for a restart, or
 /// 130 after a Ctrl-C.
-fn verdict(code: i32, report: &Report, attempt: &Attempt) -> (Vec<String>, i32) {
+fn verdict(code: i32, report: &Report, attempt: &Attempt, profile: &Profile) -> (Vec<String>, i32) {
     let mut lines = Vec::new();
     if code == exit::NEEDS_REBOOT {
         lines.push(
@@ -127,8 +121,8 @@ fn verdict(code: i32, report: &Report, attempt: &Attempt) -> (Vec<String>, i32) 
         return (lines, exit::REFUSED);
     }
     let Some(trial) = &report.trial else {
-        let system = attempt.system;
-        let runs = report.running == system;
+        let system = profile.name(attempt.system);
+        let runs = report.running == attempt.system;
         lines.push(match code {
             exit::OK if report.result == ResultKind::Unchanged => {
                 format!("{system} already runs and boots next; nothing to do")
@@ -144,21 +138,23 @@ fn verdict(code: i32, report: &Report, attempt: &Attempt) -> (Vec<String>, i32) 
         return (lines, code);
     };
     match trial.phase {
-        Phase::Confirmed if code == exit::INTERRUPTED => {
-            lines.push(format!(
-                "the switch had already finished, so {} runs; `belay rollback` goes back",
-                trial.new
-            ));
-            lines.extend(trial.message.clone());
-            lines.push(owed(report));
-        }
         Phase::Confirmed => {
-            lines.push(format!("switched to {}", trial.new));
+            let new = profile.name(&trial.new);
+            lines.push(if code == exit::INTERRUPTED {
+                format!("too late to stop: switched to {new}")
+            } else {
+                format!("switched to {new}")
+            });
             lines.extend(trial.message.clone());
             lines.push(owed(report));
+            let staged = report.boot.as_ref().and_then(|boot| boot.staged.as_deref());
+            lines.push(match profile.before(&report.running, staged) {
+                Some(number) => format!("to go back to generation {number}: belay rollback"),
+                None => "to go back: belay rollback".to_string(),
+            });
         }
         Phase::RolledBack => {
-            lines.push(undone(trial));
+            lines.extend(rolled_back(trial, profile));
             if code != exit::INTERRUPTED {
                 lines.push(format!(
                     "to switch anyway, without belay:\n  {}",
@@ -171,28 +167,24 @@ fn verdict(code: i32, report: &Report, attempt: &Attempt) -> (Vec<String>, i32) 
     (lines, code)
 }
 
-fn undone(trial: &TrialReport) -> String {
+fn rolled_back(trial: &TrialReport, profile: &Profile) -> Vec<String> {
+    let old = profile.name(&trial.old);
     let clean = trial.rollback.as_ref().is_some_and(|back| back.clean);
-    let mut text = if clean {
-        format!("undone: {} runs again", trial.old)
+    let mut lines = if clean {
+        vec![format!("rolled back: {old} runs again")]
     } else {
-        let failed = trial
-            .rollback
-            .as_ref()
-            .map(|back| back.failed_units.join(", "))
-            .filter(|failed| !failed.is_empty())
-            .map_or_else(String::new, |failed| format!(" (failed units: {failed})"));
-        format!(
-            "undone, but {} did not come back cleanly{failed}; see `belay status`",
-            trial.old
-        )
+        vec![
+            format!("needs a human: {}", unclean(trial.rollback.as_ref())),
+            format!("it should run {old}"),
+            "look: belay status -v".to_string(),
+        ]
     };
     let mut why: Vec<String> = trial.message.clone().into_iter().collect();
     why.extend(not_passing(&trial.checks));
     if !why.is_empty() {
-        text.push_str(&format!("\n  why: {}", why.join("; ")));
+        lines.insert(1, format!("why: {}", why.join("; ")));
     }
-    text
+    lines
 }
 
 fn owed(report: &Report) -> String {
@@ -230,7 +222,7 @@ mod tests {
             way_out: WAY_OUT.into(),
             at_next_boot: "belay switch --goal boot".into(),
         };
-        let (lines, code) = verdict(code, report, &attempt);
+        let (lines, code) = verdict(code, report, &attempt, &Profile::default());
         (lines.join("\n"), code)
     }
 
@@ -239,24 +231,30 @@ mod tests {
         let (text, code) = told(0, &trial("confirmed", ""), DeployGoal::Switch);
         assert_eq!(
             (text.as_str(), code),
-            ("switched to /new\nno restart needed", 0)
+            (
+                "switched to /new\nno restart needed\nto go back: belay rollback",
+                0
+            )
         );
         let mut owing = trial("confirmed", "");
         owing.restart =
             Some(serde_json::from_str(r#"{"needed":true,"reasons":[{"kind":"kernel"}]}"#).unwrap());
         let (text, _) = told(0, &owing, DeployGoal::Switch);
-        assert!(text.ends_with("restart needed: kernel changed"), "{text}");
+        assert!(
+            text.contains("\nrestart needed: kernel changed\n"),
+            "{text}"
+        );
     }
 
     #[test]
-    fn undone_names_the_reason_and_the_way_out() {
+    fn a_rollback_names_the_reason_and_the_way_out() {
         let report = trial(
             "rolled-back",
             r#","rollback":{"clean":true},"message":"the activation exited with status 4""#,
         );
         let (text, code) = told(1, &report, DeployGoal::Switch);
         assert_eq!(code, 1);
-        assert!(text.contains("undone: /old runs again"), "{text}");
+        assert!(text.contains("rolled back: /old runs again"), "{text}");
         assert!(
             text.contains("the activation exited with status 4"),
             "{text}"
@@ -277,7 +275,7 @@ mod tests {
         let (text, code) = told(4, &report, DeployGoal::Switch);
         assert_eq!(code, 4);
         assert!(
-            text.contains("not come back cleanly (failed units: a.service)"),
+            text.contains("did not finish cleanly; failed units: a.service"),
             "{text}"
         );
     }
@@ -287,9 +285,10 @@ mod tests {
         let (text, code) = told(130, &trial("confirmed", ""), DeployGoal::Switch);
         assert_eq!(code, 130);
         assert!(
-            text.contains("/new runs; `belay rollback` goes back"),
+            text.contains("too late to stop: switched to /new"),
             "{text}"
         );
+        assert!(text.contains("to go back: belay rollback"), "{text}");
     }
 
     #[test]
@@ -338,13 +337,18 @@ mod tests {
             )
         };
         assert_eq!(
-            tell_undone(1, Some(&back(true)), Palette::plain()).unwrap(),
+            tell_undone(1, Some(&back(true)), &Profile::default(), Palette::plain()).unwrap(),
             0
         );
         assert_eq!(
-            tell_undone(4, Some(&back(false)), Palette::plain()).unwrap(),
+            tell_undone(4, Some(&back(false)), &Profile::default(), Palette::plain()).unwrap(),
             4
         );
-        assert_eq!(tell_undone(3, None, Palette::plain()).unwrap_err().exit, 3);
+        assert_eq!(
+            tell_undone(3, None, &Profile::default(), Palette::plain())
+                .unwrap_err()
+                .exit,
+            3
+        );
     }
 }

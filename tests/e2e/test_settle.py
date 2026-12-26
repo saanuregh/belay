@@ -12,13 +12,13 @@ from harness import (
     belay,
     calls_in,
     deploying,
+    ended,
     engine,
     engine_calls,
     inventory,
     new,
     prepared,
     repository,
-    summary,
 )
 
 KERNEL = {"needed": True, "reasons": [{"kind": "kernel"}]}
@@ -69,7 +69,7 @@ class Deploy(unittest.TestCase):
         self.assertIn("web-1: waiting up to 300 s", run.err)
         self.assertIn("drive: curl: (22) error: 502", run.err)
         self.assertNotIn("not passing", run.out)
-        self.assertEqual(summary(run)["web-1"][2], "kept")
+        self.assertEqual(ended(run)["web-1"].word, "switched")
 
     def test_a_check_that_stays_down_is_a_warning_and_later_waves_go_on(self):
         fake = engine("canary", check=DOWN)
@@ -82,10 +82,11 @@ class Deploy(unittest.TestCase):
         )
         self.assertEqual(run.code, 0, run.err)
         self.assertIn(
-            "canary: done; not passing after 1 s: drive: curl: (22) error: 502", run.out
+            "canary: switched; not passing after 1 s: drive: curl: (22) error: 502",
+            run.out,
         )
-        self.assertEqual(summary(run)["canary"][2], "kept")
-        self.assertEqual(summary(run)["web-1"][2], "kept")
+        self.assertEqual(ended(run)["canary"].word, "switched")
+        self.assertEqual(ended(run)["web-1"].word, "switched")
 
     def test_a_host_without_such_checks_is_not_asked(self):
         run = belay("deploy", "web-1", fixture=deploying(), inventory=waiting())
@@ -103,7 +104,7 @@ class Deploy(unittest.TestCase):
             inventory=waiting("web-1", timeout=1),
         )
         self.assertEqual(run.code, 0, run.err)
-        self.assertEqual(summary(run)["web-1"][3], "needed")
+        self.assertEqual(ended(run)["web-1"].word, "restart needed")
         self.assertIn("not passing after 1 s: drive", run.out)
 
     def test_a_system_kept_for_the_next_boot_is_not_waited_for(self):
@@ -152,7 +153,7 @@ class Deploy(unittest.TestCase):
             calls = calls_in(log)
         self.assertEqual(process.returncode, 130, err)
         self.assertFalse(any("rollback" in c.get("command", []) for c in calls), err)
-        self.assertIn("canary: done", out)
+        self.assertIn("canary: switched", out)
         self.assertIn("web-1: skipped", out)
 
 
@@ -173,5 +174,5 @@ class Restart(unittest.TestCase):
             inventory=waiting("web-1", timeout=1),
         )
         self.assertEqual(run.code, 0, run.out + run.err)
-        self.assertIn("restart done", run.out)
+        self.assertIn("web-1: restarted", run.out)
         self.assertIn("not passing after 1 s: drive", run.out)

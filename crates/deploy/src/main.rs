@@ -43,8 +43,8 @@ use crate::inventory::{Selection, Source};
 use crate::reach::{Reach, Reached};
 use crate::report::BuildRow;
 use crate::setup::{OnDemand, Setup};
-use crate::ui::Palette;
 use crate::ui::errln;
+use crate::ui::{ColorMode, Palette};
 
 fn main() {
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -52,25 +52,32 @@ fn main() {
         ui::print_out(&reply);
         return;
     }
-    let err_color = cli::extract_color_os(&raw_args);
-    let (code, needs_human) = match sudo::protect_process()
+    if raw_args.is_empty() {
+        let help = cli::render_help(None, false, Palette::stderr(ColorMode::Auto));
+        let _ = calm_io::stderr!("{help}");
+        std::process::exit(exit::USAGE);
+    }
+    let color = cli::extract_color_os(&raw_args);
+    let json = cli::asks_for_json(&raw_args);
+    ui::progress::allow(color, json);
+    let result = sudo::protect_process()
         .and_then(|()| interrupt::install())
-        .and_then(|()| run(raw_args))
-    {
-        Ok(code) => (code, code == exit::NEEDS_HUMAN),
-        Err(error) => {
-            let palette = Palette::stderr(err_color);
-            let _ = calm_io::stderr!("{}", error.render(palette));
-            (error.exit, false)
-        }
+        .and_then(|()| run(raw_args));
+    let code = match &result {
+        // A host that needs a human does so also after a Ctrl-C.
+        Ok(exit::NEEDS_HUMAN) => exit::NEEDS_HUMAN,
+        // Ctrl-C also ends the programs belay runs, and their failures are its consequence.
+        _ if interrupt::interrupted() => exit::INTERRUPTED,
+        Ok(code) => *code,
+        Err(error) => error.exit,
     };
-    // Ctrl-C also ends the programs belay runs, and their failures are its consequence. A host that
-    // needs a human does so either way.
-    std::process::exit(if interrupt::interrupted() && !needs_human {
-        exit::INTERRUPTED
-    } else {
-        code
-    });
+    if let Err(error) = &result {
+        let _ = calm_io::stderr!("{}", error.render(Palette::stderr(color)));
+        if json {
+            ui::println_out(&error.json(code));
+        }
+    }
+    std::process::exit(code);
 }
 
 fn run(raw_args: Vec<std::ffi::OsString>) -> Result<i32> {
@@ -208,18 +215,27 @@ fn plan(global: &Global, selection: &Selection, diff: bool) -> Result<i32> {
         &names(&reached),
     );
     interrupt::check()?;
-    let rows = report::plan_rows(&reached, &toplevels);
+    let rows = report::plan::rows(&reached, &toplevels);
     if global.json {
-        ui::println_out(&report::plan_json(&rows, &refused));
+        ui::println_out(&report::plan::json_line(&rows, &refused));
     } else {
         let palette = Palette::stdout(global.color);
-        ui::print_out(&report::render_plan_styled(&rows, palette));
+        ui::print_out(&report::plan::render(&rows, global.verbose > 0, palette));
         if diff {
             nix_ui::print_plan_diffs(&reached, &toplevels, global.verbose > 0, true, palette);
         }
     }
-    for (_, error) in &refused {
-        errln!("belay: not in this plan: {error}");
+    let palette = Palette::stderr(global.color);
+    for (host, error) in &refused {
+        if palette.styled {
+            let text = format!("not in this plan: {error}");
+            errln!(
+                "{}",
+                ui::host_line(palette, &palette.warn_mark(), host, &text)
+            );
+        } else {
+            errln!("belay: not in this plan: {error}");
+        }
     }
     let known = refused.is_empty() && rows.iter().all(|row| row.change.is_some());
     Ok(if known { exit::OK } else { exit::FAILED })
@@ -283,10 +299,7 @@ fn build(global: &Global, selection: &Selection) -> Result<i32> {
     if global.json {
         ui::println_out(&report::build_json(&rows));
     } else {
-        ui::print_out(&report::render_build_styled(
-            &rows,
-            Palette::stdout(global.color),
-        ));
+        ui::print_out(&report::render_build(&rows, Palette::stdout(global.color)));
     }
     Ok(if failed { exit::FAILED } else { exit::OK })
 }

@@ -4,14 +4,14 @@ use std::time::Instant;
 
 use super::HostRun;
 use crate::cli::{DeployOptions, Global};
-use crate::drive::Driven;
+use crate::drive::{Driven, words};
 use crate::engine;
 use crate::interrupt;
+use crate::report::ending::Look;
 use crate::report::{Outcome, RestartStep};
 use crate::restart::{self, Plan, Restarted};
 use crate::session::Session;
 use crate::settle;
-use crate::ui::Palette;
 
 /// Handles the restart a kept host owes, after its wave settled. `lost` is a host of the wave that did
 /// not come back from its own.
@@ -45,24 +45,31 @@ pub(super) fn restart_host(
         Plan::Ask if global.non_interactive => {
             Some(Err("not asked with --non-interactive".to_string()))
         }
-        Plan::Ask if restart::ask(config, &report, Palette::stderr(global.color)) => Some(Ok(())),
+        Plan::Ask if restart::ask(config, &report) => Some(Ok(())),
         Plan::Ask => Some(Err("not restarted now".to_string())),
         Plan::Restart => Some(Ok(())),
     };
+    let staged = settled.trial == "staged";
     let owed = |settled: &mut Driven, why: &str| {
         let reasons = report
             .restart
             .as_ref()
             .map(restart::why)
             .unwrap_or_default();
+        let runs = if staged {
+            "kept for the next boot, not running yet"
+        } else {
+            "switched"
+        };
         settled.outcome = Outcome::RestartOwed;
-        add_message(
-            settled,
-            &format!(
-                "restart needed ({reasons}): {why}; restart with `belay restart {}`",
-                config.name
+        settled.details.insert(
+            0,
+            format!(
+                "{runs}; {reasons}; {}",
+                restart::protection_words(report.boot.as_ref())
             ),
         );
+        settled.details.push(why.to_string());
     };
     host.restart = match decision {
         None => RestartStep::None,
@@ -83,20 +90,27 @@ pub(super) fn restart_host(
                 }
                 Restarted::NeedsHuman(after, why) => {
                     settled.outcome = Outcome::NeedsHuman;
+                    settled.look = Some(match after {
+                        Some(_) => Look::Status,
+                        None => Look::Silent { timer: false },
+                    });
+                    settled.details.insert(0, why);
+                    settled.details.push(match &after {
+                        Some(report) => {
+                            format!("{}; no timer undoes this", words::state(report))
+                        }
+                        None => "it was switched and kept before, so no timer undoes this".into(),
+                    });
                     settled.report = after;
-                    add_message(
-                        settled,
-                        &format!("{why}; see `belay status {}`", config.name),
-                    );
                     RestartStep::Failed
                 }
                 Restarted::Interrupted(why) => {
                     settled.outcome = Outcome::Interrupted;
                     settled.report = None;
-                    add_message(
-                        settled,
-                        &format!("{why}; see `belay status {}`", config.name),
-                    );
+                    settled.look = Some(Look::Status);
+                    settled
+                        .details
+                        .insert(0, format!("the new system was kept; {why}"));
                     RestartStep::Interrupted
                 }
             }
@@ -114,13 +128,6 @@ pub(super) fn settle_host(session: &Session, host: &mut HostRun, since: Instant)
     let runs_new = matches!(settled.outcome, Outcome::Done | Outcome::RestartOwed)
         && (settled.trial == "kept" || restarted);
     if runs_new && let Some(warning) = settle::wait(session, &host.reached.host, since, &host.job) {
-        add_message(settled, &warning);
+        settled.details.push(warning);
     }
-}
-
-fn add_message(settled: &mut Driven, text: &str) {
-    settled.message = Some(match settled.message.take() {
-        Some(message) => format!("{message}; {text}"),
-        None => text.to_string(),
-    });
 }

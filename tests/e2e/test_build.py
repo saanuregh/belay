@@ -126,7 +126,6 @@ class Reach(unittest.TestCase):
     def test_a_login_that_asks_is_tried_again_alone(self):
         run = belay("plan", "--all", fixture=hosts(web_1={"asks": True}))
         self.assertEqual(run.code, 0, run.err)
-        self.assertIn("web-1 | web-1: Permission denied", run.err)
         logins = [
             "BatchMode=yes" in call["options"]
             for call in run.ssh()

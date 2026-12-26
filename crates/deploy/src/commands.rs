@@ -3,19 +3,21 @@
 
 mod restart;
 
+use std::cell::Cell;
+
 use belay_protocol::{Phase, Report, exit};
 
 use crate::cli::Global;
-use crate::drive::{Trial, rollback_at, runs_and_boots};
+use crate::drive::{Trial, rollback_at, words};
 use crate::engine;
 use crate::error::{Error, Result};
 use crate::inventory::{self, Host, Selection, Selector};
 use crate::reach::{self, Probe};
-use crate::report::{Outcome, word};
+use crate::report::Outcome;
 use crate::root;
 use crate::setup::OnDemand;
 use crate::ssh::{Connection, Target};
-use crate::ui::progress::{HostJob, SessionGuard};
+use crate::ui::progress::HostJob;
 use crate::ui::{self, Palette};
 
 pub use restart::restart;
@@ -71,18 +73,14 @@ fn owner(report: &Report) -> &str {
 pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32> {
     let host = one(global, name)?;
     let (contacted, report) = contact(&host, address)?;
-    let trial = report
-        .trial
-        .as_ref()
-        .filter(|trial| !matches!(trial.phase, Phase::Confirmed | Phase::RolledBack));
-    let Some(trial) = trial else {
+    let Some(trial) = engine::open_trial(&report) else {
         return Err(Error::refused(format!("{name} has no trial to confirm")));
     };
     if trial.phase != Phase::AwaitingConfirm {
         return Err(Error::refused(format!(
-            "trial {} on {name} is {}, not awaiting its confirm; try again once it is",
+            "trial {} on {name} is not ready to confirm yet: {}",
             trial.id,
-            word(&trial.phase)
+            words::phase(trial)
         )));
     }
     let (id, new) = (trial.id.clone(), trial.new.clone());
@@ -93,8 +91,7 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
     let runs_checks = !host.deploy.checks.is_empty();
     let (session, setup) =
         root::session(global, &on_demand, runs_checks, &[(name, &contacted)], 1)?;
-    let mut progress_session = SessionGuard::start(global.color, global.json);
-    let job = HostJob::standalone(name, "running outside-in proofs…");
+    let job = HostJob::alone(name, "confirming");
     let driver = Trial {
         session: &session,
         programs: &setup.programs,
@@ -102,10 +99,10 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
         address: &address,
         new: &new,
         progress: &job,
+        confirm_sent: Cell::new(false),
     };
     let driven = driver.try_confirm(&id, deadline);
     job.hide();
-    progress_session.finish();
     let driven = driven.map_err(|why| Error::refused(format!("{name}: not confirmed: {why}")))?;
     if global.json {
         ui::println_out(
@@ -114,37 +111,22 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
                 "host": name,
                 "outcome": driven.outcome,
                 "trial": driven.trial,
-                "message": driven.message,
+                "message": (!driven.details.is_empty()).then(|| driven.details.join("; ")),
                 "report": driven.report,
             })
             .to_string(),
         );
     } else {
         let palette = Palette::stdout(global.color);
-        let where_ = driven
-            .report
-            .as_ref()
-            .map(runs_and_boots)
-            .unwrap_or_default();
-        let message = driven
-            .message
-            .as_deref()
-            .map_or_else(String::new, |message| format!("; {message}"));
-        if palette.styled {
-            let (mark, status) = match driven.outcome {
-                Outcome::Done => (palette.check_mark(), palette.ok(driven.trial)),
-                Outcome::RolledBack | Outcome::NeedsHuman => {
-                    (palette.cross_mark(), palette.err(driven.trial))
-                }
-                _ => (palette.warn_mark(), palette.warn(driven.trial)),
-            };
-            ui::println_out(&format!(
-                "{mark} {}: {status}: {where_}{message}",
-                palette.bold(name)
-            ));
-        } else {
-            ui::println_out(&format!("{name}: {}: {where_}{message}", driven.trial));
-        }
+        let (mark, what) = match driven.outcome {
+            Outcome::Done => (palette.check_mark(), "kept"),
+            Outcome::RolledBack => (palette.cross_mark(), "rolled back"),
+            _ => (palette.cross_mark(), "needs a human"),
+        };
+        let mut parts = vec![what.to_string()];
+        parts.extend(driven.report.as_ref().map(words::state));
+        parts.extend(driven.details);
+        ui::println_out(&ui::host_line(palette, &mark, name, &parts.join("; ")));
     }
     Ok(match driven.outcome {
         Outcome::Done => exit::OK,
@@ -196,16 +178,10 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
                     })
                     .to_string(),
                 );
-            } else if palette.styled {
-                ui::println_out(&format!(
-                    "{} {}: {}: {}",
-                    palette.check_mark(),
-                    palette.bold(name),
-                    palette.ok("rolled back"),
-                    runs_and_boots(report)
-                ));
             } else {
-                ui::println_out(&format!("{name}: rolled back: {}", runs_and_boots(report)));
+                let text = format!("rolled back; {}", words::state(report));
+                let mark = palette.check_mark();
+                ui::println_out(&ui::host_line(palette, &mark, name, &text));
             }
             Ok(exit::OK)
         }
@@ -224,19 +200,15 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
                     })
                     .to_string(),
                 );
-            } else if palette.styled {
-                ui::println_out(&format!(
-                    "{} {}: {}: {}; see `belay status {name}`",
-                    palette.cross_mark(),
-                    palette.bold(name),
-                    palette.err("the rollback did not finish cleanly"),
-                    runs_and_boots(report)
-                ));
             } else {
-                ui::println_out(&format!(
-                    "{name}: the rollback did not finish cleanly: {}; see `belay status {name}`",
-                    runs_and_boots(report)
-                ));
+                let rollback = report.trial.as_ref();
+                let text = format!(
+                    "needs a human; {}; {}; look: belay status {name} -v",
+                    words::unclean(rollback.and_then(|trial| trial.rollback.as_ref())),
+                    words::state(report)
+                );
+                let mark = palette.cross_mark();
+                ui::println_out(&ui::host_line(palette, &mark, name, &text));
             }
             Ok(exit::NEEDS_HUMAN)
         }

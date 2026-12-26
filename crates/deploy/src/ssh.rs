@@ -51,6 +51,18 @@ pub fn no_connection(stderr: &str) -> bool {
     .any(|reason| stderr.contains(reason))
 }
 
+/// Why ssh could not log in, from its messages, without the address that the caller names.
+pub fn reason(stderr: &str) -> String {
+    let text = crate::ui::plain_text(stderr);
+    let last = text.lines().map(str::trim).rfind(|line| !line.is_empty());
+    let last = last.unwrap_or("ssh gave no reason");
+    match last.strip_prefix("ssh: connect to host ") {
+        Some(rest) => rest.split_once(": ").map_or(rest, |(_, why)| why),
+        None => last,
+    }
+    .to_string()
+}
+
 /// Whether a call may use the operator's connection sharing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Connection {

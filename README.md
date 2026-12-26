@@ -89,20 +89,20 @@ is involved, uncommitted changes are fine, and `belaySettings` are not read.
 ```
 
 - **Ctrl-C** goes back to the old system. With `--goal boot` it may come too late, which belay then says.
-  A closed terminal does not go back: the switch finishes or undoes itself, and `belay status` says
+  A closed terminal does not go back: the switch finishes or rolls itself back, and `belay status` says
   which. So a switch may restart your desktop.
 - **`--ask`** asks after the package diff. **`--goal boot`** uses the new system from the next boot on.
 - **`belay rollback`** shows both systems and asks, then goes back to the one before. Run it again to
   return. While a switch runs, it undoes that switch. Inspect available generations with
   **`belay generations`**, pick one interactively with **`belay rollback --pick`** (`-p`), or jump
   directly with **`belay rollback --to GENERATION`**.
-- **A service that cannot start undoes the whole switch.** To run the new system anyway, use the
+- **A service that cannot start rolls back the whole switch.** To run the new system anyway, use the
   `nixos-rebuild` command that belay prints; it does not go through belay.
 - **The configuration** is the one named like the machine; `--host NAME` picks another.
 - **Options for Nix** go after `--`: `belay switch -- --show-trace`.
 - `switch.before` commands are the running system's, so a new one runs from the next switch on.
 
-Exit codes: 0 switched, 1 undone or not built, 2 usage, 3 refused before any change, 4 needs a human,
+Exit codes: 0 switched, 1 rolled back or not built, 2 usage, 3 refused before any change, 4 needs a human,
 75 the switch goes on without belay, 100 the new system only starts at the next boot, 130 Ctrl-C.
 
 ## Declaring health and rollout
@@ -217,7 +217,7 @@ refused, because Nix reads a commit without them.
 For the machine you are on ([above](#switching-the-machine-you-are-on)):
 
 ```text
-belay switch      [--goal switch|boot] [--ask]    build, show the changes, try, keep or undo
+belay switch      [--goal switch|boot] [--ask]    build, show the changes, try, keep or roll back
 belay build                                       build and show the changes, change nothing
 belay rollback    [--to GENERATION | --pick]      undo the running switch, or go back a generation
 belay generations [--json]                        list system generations with versions and markers
@@ -239,15 +239,15 @@ $ belay status
 host         runs      next boot  restart  notes
 desk (here)  w3m3jqcx  same       no
 gw           k3lfqyzz  same       needed   kernel changed
-web-1        -         -          -        unreachable
+web-1        -         -          -        unreachable: Connection timed out
 ```
 
 - It shows the machine you are on first, read without SSH, when that runs belay, then every host belay
   deploys. Other machines that switch themselves are missing, because belay does not reach them.
 - `runs` and `next boot` are the start of the system's store path. `-v` adds the full paths (including
   `booted` when it differs from `running`), the last switch and its check results, the boot protection,
-  the boot check, and the next action to run.
-- `-w` / `--watch` refreshes the status table every 3 seconds until Ctrl-C.
+  the boot check. On a terminal the commands to run next stand below the table.
+- `-w` / `--watch` reads the machines again every 3 seconds, on a screen of its own, until Ctrl-C.
 - Several hosts are read at once, so SSH cannot ask for a passphrase or a new host key: load your key
   into an agent, or name one host.
 - Without a flake it shows only the machine you are on, and so with one that does not evaluate, but then it
@@ -280,14 +280,11 @@ belay --version                                print version and protocol number
 - **Interactive prompts & fuzzy pickers**: **`belay deploy --ask`** previews the rollout plan (plus
   package diffs for locally present closures) and confirms before collecting sudo passwords,
   building, or activating. **`belay deploy --pick`** (`-p`), **`belay restart --pick`** (`-p`), and
-  **`belay rollback --pick`** (`-p`) open `COLORFGBG`-aware interactive fuzzy pickers.
-- **Colors, diagnostics & hierarchical live progress**: on a terminal, belay renders styled
-  `comfy-table` tables, wrapped `-v` details with clickable OSC 8 `file://` store-path links,
-  structured `miette` diagnostics with error codes, highlighted CLI token spans, and help footers,
-  and hierarchical `Wave → Host` live progress trees (with OSC 9;4 terminal progress bars in
-  Ghostty, VS Code, VTE, and Windows Terminal) during parallel deploys, restarts, and check waits.
-  Respects `NO_COLOR`, `CLICOLOR_FORCE`, `TERM=dumb`, `CLX_NO_PROGRESS`, and
-  `--color auto|always|never`. Piped output and `--json` stay plain and broken-pipe safe.
+  **`belay rollback --pick`** (`-p`) open interactive fuzzy pickers.
+- **Live progress and colours**: on a terminal belay shows what it waits for, and during a deploy every host with
+  the time left until it rolls back. Colour only marks the outcome, so that everything reads on a dark and a
+  light background; tables fit the terminal's width. `NO_COLOR`, `CLICOLOR_FORCE`, `TERM=dumb`,
+  `CLX_NO_PROGRESS` and `--color auto|always|never` are respected. Piped output and `--json` stay plain.
 - **Typo hints & dynamic completions**: mistyped commands, flags, host names, and `@tags` suggest
   the closest match. Dynamic shell completions complete local generation numbers on
   `belay rollback --to <TAB>` and cached hosts/`@tags` on selector arguments across `bash`, `zsh`,
@@ -315,8 +312,28 @@ a host too.
 | `--goal boot` | keeps the new system for the next boot, without activating it |
 
 `SEL` is a host name, a glob (`*`, `?`), or `@tag`. `--json` prints one JSON line per host, then a
-summary. Exit codes: 0 as wanted (a needed restart is reported, not a failure), 1 failed and
-cleanly back, 2 usage, 3 refused before any change, 4 needs a human (also after a Ctrl-C), 130 interrupted.
+summary; a run that ends in an error prints `{"type":"error","message":…,"hint":…,"exit":N}` last.
+
+`belay deploy` ends with one report. Hosts that ended the same way stand together, the worst last, each with the
+cause and a command that shows more; below are the counts and the commands to run next:
+
+```text
+✓ switched     canary, web-2
+– skipped      gw
+    wave 0 failed; nothing changed
+✗ rolled back  web-1
+    check api: HTTP 503 from http://127.0.0.1:8080/health
+    runs the old system and boots it next; data changed during the trial stays
+    look: belay exec web-1 --sudo -- journalctl -b -u belay-check-api.service -n 50
+4 hosts: 2 switched, 1 skipped, 1 rolled back · 1m 12s
+after the fix: belay deploy web-1 gw
+```
+
+Not on a terminal (or with `NO_COLOR`) it prints a line per host as each one ends, then a `summary:` line.
+
+The most urgent outcome gives the exit code: 4 a host needs a human (also after a Ctrl-C), 130 interrupted,
+1 a host was rolled back or not built, 3 a host was refused before anything changed on it (others may have
+switched; their lines say so), 2 usage, 0 as wanted. A needed restart is reported and is not a failure.
 
 On a host, `belay-host check` (or `belay check`) runs every check of the running system once, as
 root, for example from your monitoring. Its `--json` report lists them under `checks`. It exits 0

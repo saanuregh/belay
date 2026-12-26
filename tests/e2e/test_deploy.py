@@ -15,6 +15,7 @@ from harness import (
     answer,
     belay,
     deploying,
+    ended,
     engine,
     engine_calls,
     hook,
@@ -26,7 +27,6 @@ from harness import (
     on_terminal,
     rolled_back,
     settings,
-    summary,
     trial,
 )
 
@@ -51,11 +51,11 @@ class RunOrder(unittest.TestCase):
             ),
         )
         self.assertEqual(run.code, 0, run.err)
-        rows = summary(run)
+        rows = ended(run)
         self.assertEqual(sorted(rows), sorted(ALL))
         for host in ALL:
-            self.assertEqual(rows[host][2], "kept", run.out)
-            self.assertEqual(rows[host][4:], ["new", "new"], run.out)
+            self.assertEqual(rows[host].word, "switched", run.out)
+            self.assertEqual(rows[host][2:4], ("new", "new"), run.out)
 
         programs = [call["program"] for call in run.calls]
         first_ssh = programs.index("ssh")
@@ -196,7 +196,7 @@ class RunOrder(unittest.TestCase):
         run = belay("deploy", "canary", fixture=deploying(canary=fake))
         self.assertEqual(run.code, 0, run.err)
         self.assertEqual(engine_calls(run, "confirm"), [])
-        self.assertEqual(summary(run)["canary"][2], "unchanged")
+        self.assertEqual(ended(run)["canary"].word, "unchanged")
 
     def test_a_busy_host_is_refused(self):
         fake = engine(
@@ -233,7 +233,7 @@ class RunOrder(unittest.TestCase):
         self.assertEqual(len(starts), 2)
         self.assertEqual(starts[1][2][starts[1][2].index("--goal") + 1], "boot")
         self.assertEqual(run.code, 0, run.err)
-        self.assertEqual(summary(run)["canary"][3], "needed")
+        self.assertEqual(ended(run)["canary"].word, "restart needed")
         self.assertEqual(engine_calls(run, "confirm"), [])
 
     def test_a_trial_that_needs_a_reboot_is_staged_for_the_next_boot(self):
@@ -248,7 +248,7 @@ class RunOrder(unittest.TestCase):
             "deploy", "canary", "--restart", "never", fixture=deploying(canary=fake)
         )
         self.assertEqual(run.code, 0, run.err)
-        self.assertEqual(summary(run)["canary"][3], "needed")
+        self.assertEqual(ended(run)["canary"].word, "restart needed")
         self.assertEqual(engine_calls(run, "confirm"), [])
 
     def test_goal_boot_owes_the_restart_the_engine_reports(self):
@@ -264,8 +264,8 @@ class RunOrder(unittest.TestCase):
             "deploy", "canary", "--goal", "boot", fixture=deploying(canary=fake)
         )
         self.assertEqual(run.code, 0, run.err)
-        self.assertEqual(summary(run)["canary"][3], "needed")
-        self.assertIn("restart needed (the next system never ran)", run.out)
+        self.assertEqual(ended(run)["canary"].word, "restart needed")
+        self.assertIn("the next system never ran", run.out)
 
 
 def staged_fields(host):
@@ -388,10 +388,10 @@ class Waves(unittest.TestCase):
         self.assertNotIn(
             "gw.tail.example.net", [a for a, *_ in engine_calls(run, "start")]
         )
-        rows = summary(run)
-        self.assertEqual(rows["web-1"][2], "rolled-back")
-        self.assertEqual(rows["web-1"][4:], ["old", "old"])
-        self.assertEqual(rows["gw"][2], "skipped")
+        rows = ended(run)
+        self.assertEqual(rows["web-1"].word, "rolled back")
+        self.assertEqual(rows["web-1"][2:4], ("old", "old"))
+        self.assertEqual(rows["gw"].word, "skipped")
         self.assertIn("does not answer from outside", run.err)
         self.assertIn("belay status web-1", run.out)
         self.assertGreaterEqual(
@@ -407,7 +407,7 @@ class Waves(unittest.TestCase):
             env=env,
         )
         self.assertEqual(run.code, 1, run.err)
-        self.assertEqual(summary(run)["gw"][2], "kept")
+        self.assertEqual(ended(run)["gw"].word, "switched")
 
     def test_an_outside_in_check_that_never_ends_is_stopped(self):
         hanging = inventory(web_1={"checks": {"http": {"command": ["sleep", "60"]}}})
@@ -466,7 +466,7 @@ class Confirm(unittest.TestCase):
         ]
         run = belay("deploy", "canary", fixture=deploying(canary=fake))
         self.assertEqual(run.code, 4, run.err)
-        self.assertEqual(summary(run)["canary"][2], "needs-human")
+        self.assertEqual(ended(run)["canary"].word, "needs a human")
         self.assertIn("not the boot default", run.out)
 
     def test_no_confirm_once_the_timer_ran_low_during_the_proofs(self):
@@ -522,7 +522,7 @@ class Ask(unittest.TestCase):
         def evaluations(run):
             return len([argv for argv in run.nix("eval") if "drvPath" in argv[-1]])
 
-        yes = [("Proceed", "y")]
+        yes = [("Deploy canary?", "y\n")]
         run = on_terminal("deploy", "canary", "--ask", answers=yes, fixture=deploying())
         self.assertEqual(run.code, 0, run.out)
         self.assertEqual(evaluations(run), 1)
@@ -541,7 +541,11 @@ class Ask(unittest.TestCase):
 
     def test_a_no_changes_nothing(self):
         run = on_terminal(
-            "deploy", "canary", "--ask", answers=[("Proceed", "n")], fixture=deploying()
+            "deploy",
+            "canary",
+            "--ask",
+            answers=[("Deploy canary?", "n\n")],
+            fixture=deploying(),
         )
         self.assertEqual(run.code, 3, run.out)
         self.assertEqual(engine_calls(run), [])
@@ -560,7 +564,7 @@ class Ask(unittest.TestCase):
                 "deploy",
                 "canary",
                 "--ask",
-                answers=[("Proceed", "y"), ("Deploy them?", "n")],
+                answers=[("Deploy canary?", "y\n"), ("Deploy them?", "n\n")],
                 fixture=deploying(),
                 settings=settings(beforeBuild={"10": ["python3", "-c", change]}),
                 env={"STUB_TOPLEVELS": str(systems)},

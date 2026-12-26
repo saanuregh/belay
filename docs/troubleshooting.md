@@ -1,7 +1,7 @@
 # Troubleshooting
 
-Start with `belay status -v HOST`: it shows what the host runs and boots next, how the last switch ended and
-why, and the next command to run. On the host itself, `belay-host status` says the same.
+Start with `belay status -v HOST`: it shows what the host runs and boots next, and how the last switch ended
+and why. On the host itself, `belay-host status` says the same.
 
 ## A host needs you (exit 4)
 
@@ -45,7 +45,7 @@ tried again alone. A host whose address does not answer costs ten seconds per ad
 
 ## Removing belay
 
-1. Let every trial end, and restart the hosts that need it: `belay status` shows no switch in progress, no
+1. Let every trial end, and restart the hosts that need it: `belay status` shows nothing on trial, no
    staged system and no needed restart.
 2. Turn off `belay.shim.enable`, if you use it, and deploy that with belay.
 3. Remove `belay.enable` and the other `belay.*` options, and switch with your other tool, such as

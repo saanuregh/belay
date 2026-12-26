@@ -34,6 +34,7 @@ fn table_matches_plain_layout_and_aligns_styled_cells() {
             vec!["gw".into(), "ok".into(), "".into()],
             vec!["web-1".into(), "needed".into(), "kernel changed".into()],
         ],
+        &[],
     );
     assert_eq!(
         plain,
@@ -52,6 +53,7 @@ web-1  needed  kernel changed
             vec![p.bold("gw"), p.ok("ok")],
             vec![p.bold("web-1"), p.warn("needed")],
         ],
+        &[],
     );
     let lines: Vec<&str> = styled.lines().collect();
     assert_eq!(lines.len(), 4);
@@ -62,17 +64,58 @@ web-1  needed  kernel changed
     }
 }
 
-#[test]
-fn colorfgbg_detects_light_and_dark_terminals() {
-    assert!(colorfgbg_is_light("0;15"));
-    assert!(colorfgbg_is_light("0;default;7"));
-    assert!(!colorfgbg_is_light("15;0"));
-    assert!(!colorfgbg_is_light("7;0"));
-    assert!(!colorfgbg_is_light("nonsense"));
+fn at_width(width: usize) -> String {
+    let row = |cells: [&str; 4]| cells.map(String::from).to_vec();
+    let rows = [
+        row(["gw", "gw.tail.example.net", "never", "short"]),
+        row([
+            "web-1",
+            "web-1",
+            "ask",
+            "the last column says more than there is room for",
+        ]),
+    ];
+    let text = fitted_table(
+        Palette::styled(),
+        &["host", "address", "restart", "notes"],
+        &rows,
+        &["address", "restart"],
+        Some(width),
+    );
+    console::strip_ansi_codes(&text).into_owned()
+}
 
-    let _ = select_prompt_theme(false, false);
-    let _ = select_prompt_theme(true, true);
-    let _ = select_prompt_theme(true, false);
+#[test]
+fn a_table_fits_the_terminal_and_says_what_it_leaves_out() {
+    assert_eq!(
+        at_width(60),
+        "\
+host   address              restart  notes
+────────────────────────────────────────────────────────────
+gw     gw.tail.example.net  never    short
+web-1  web-1                ask      the last column says
+                                     more than there is room
+                                     for
+"
+    );
+    assert_eq!(
+        at_width(40),
+        "\
+host   restart  notes
+───────────────────────────────────────
+gw     never    short
+web-1  ask      the last column says
+                more than there is room
+                for
+(not shown at this width: address)
+"
+    );
+}
+
+#[test]
+fn the_time_of_day() {
+    let time = clock(SystemTime::UNIX_EPOCH);
+    assert_eq!(time.len(), 8, "{time}");
 }
 
 #[test]

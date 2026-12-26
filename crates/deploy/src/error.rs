@@ -1,28 +1,19 @@
-//! The deploy command's error: exit code, message, optional hint, optional CLI source span and
-//! documentation URL, and underlying cause.
-//!
-//! Renders as a `miette` graphical diagnostic on styled TTY stderr (with error code, underlined
-//! CLI span, doc URL, cause chain, and help footer), and as plain `belay: ...` text when piped or
-//! unstyled.
-
-use std::fmt;
+//! The deploy command's error: exit code, message, cause, and optionally a hint, the argument at fault
+//! and where to read more.
 
 use belay_protocol::exit;
-use miette::{
-    Diagnostic, GraphicalReportHandler, GraphicalTheme, LabeledSpan, NamedSource, Severity,
-};
+use serde_json::json;
 
 use crate::ui::{self, Palette};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Optional source snippet for underlining the offending argument in `miette` diagnostics.
+/// The command line with the argument at fault in it, by bytes.
 #[derive(Debug, Clone)]
-pub struct SourceSpanInfo {
+pub struct Argument {
     pub line: String,
     pub offset: usize,
     pub len: usize,
-    pub label: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -32,8 +23,11 @@ pub struct Error {
     pub exit: i32,
     pub message: String,
     pub hint: Option<String>,
-    pub doc_url: Option<&'static str>,
-    pub span: Option<Box<SourceSpanInfo>>,
+    /// Where to read more: a command or a URL.
+    pub see: Option<String>,
+    pub argument: Option<Box<Argument>>,
+    /// The operator said no. That is an answer and not a failure, so it is told without a mark.
+    declined: bool,
     #[source]
     pub source: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
@@ -51,8 +45,9 @@ impl Error {
             exit,
             message: message.into(),
             hint: None,
-            doc_url: None,
-            span: None,
+            see: None,
+            argument: None,
+            declined: false,
             source: None,
         }
     }
@@ -69,29 +64,26 @@ impl Error {
         Self::new(exit::REFUSED, message)
     }
 
+    /// The operator answered no.
+    pub fn declined(message: impl Into<String>) -> Self {
+        Error {
+            declined: true,
+            ..Self::refused(message)
+        }
+    }
+
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
         self
     }
 
-    pub fn with_url(mut self, url: &'static str) -> Self {
-        self.doc_url = Some(url);
+    pub fn with_see(mut self, see: impl Into<String>) -> Self {
+        self.see = Some(see.into());
         self
     }
 
-    pub fn with_span(
-        mut self,
-        line: impl Into<String>,
-        offset: usize,
-        len: usize,
-        label: impl Into<String>,
-    ) -> Self {
-        self.span = Some(Box::new(SourceSpanInfo {
-            line: line.into(),
-            offset,
-            len: len.max(1),
-            label: label.into(),
-        }));
+    pub fn with_argument(mut self, line: String, offset: usize, len: usize) -> Self {
+        self.argument = Some(Box::new(Argument { line, offset, len }));
         self
     }
 
@@ -100,128 +92,53 @@ impl Error {
         self
     }
 
-    /// Renders this error for stderr: a rich `miette` report on styled TTYs, or crisp plain lines
-    /// when piped / unstyled.
+    /// The error for stderr. Its lines are not wrapped, so that a command or path in them can be copied.
     pub fn render(&self, palette: Palette) -> String {
-        if !palette.styled {
-            let mut out = format!("belay: {self}\n");
-            if let Some(hint) = &self.hint {
-                out.push_str(&format!("  hint: {hint}\n"));
-            }
-            if self.exit == exit::USAGE {
-                out.push_str("run `belay --help` for usage\n");
-            }
-            return out;
+        if palette.styled && self.declined {
+            return format!("{}\n", self.message);
         }
-        let width = ui::terminal_width().clamp(40, 120);
-        let handler =
-            GraphicalReportHandler::new_themed(GraphicalTheme::unicode()).with_width(width);
-        let report = StyledReport::from_error(self);
-        let mut rendered = String::new();
-        if handler.render_report(&mut rendered, &report).is_ok() {
-            if !rendered.ends_with('\n') {
-                rendered.push('\n');
-            }
-            rendered
+        let mut out = if palette.styled {
+            self.marked(palette)
         } else {
             format!("belay: {self}\n")
+        };
+        if let Some(hint) = &self.hint {
+            out.push_str(&format!("  hint: {hint}\n"));
         }
-    }
-
-    fn code_name(&self) -> &'static str {
-        match self.exit {
-            exit::USAGE => "belay::usage",
-            exit::REFUSED => "belay::refused",
-            exit::FAILED => "belay::failed",
-            exit::NEEDS_HUMAN => "belay::needs_human",
-            exit::INTERRUPTED => "belay::interrupted",
-            _ => "belay::error",
+        if let Some(see) = &self.see {
+            out.push_str(&format!("  see: {}\n", palette.bold(see)));
         }
+        out
     }
 
-    fn help_text(&self) -> Option<String> {
-        match (&self.hint, self.exit == exit::USAGE) {
-            (Some(hint), true) => Some(format!("{hint}\nrun `belay --help` for usage")),
-            (Some(hint), false) => Some(hint.clone()),
-            (None, true) => Some("run `belay --help` for usage".to_string()),
-            (None, false) => None,
+    /// The message with its mark, the cause and the argument at fault, for a terminal.
+    fn marked(&self, palette: Palette) -> String {
+        let mark = match self.exit {
+            exit::REFUSED | exit::INTERRUPTED => palette.warn_mark(),
+            _ => palette.cross_mark(),
+        };
+        let mut out = format!("{mark} {}\n", self.message);
+        if let Some(source) = &self.source {
+            out.push_str(&format!("  cause: {source}\n"));
         }
-    }
-}
-
-/// Wrapper so `miette` prints `message` at the top, underlines any CLI span, shows doc URLs, and
-/// chains `source` cleanly under `Caused by:` without duplicating the source inline.
-#[derive(Debug)]
-struct StyledReport<'a> {
-    error: &'a Error,
-    named_source: Option<NamedSource<String>>,
-}
-
-impl<'a> StyledReport<'a> {
-    fn from_error(error: &'a Error) -> Self {
-        let named_source = error
-            .span
-            .as_ref()
-            .map(|span| NamedSource::new("command line", span.line.clone()));
-        StyledReport {
-            error,
-            named_source,
+        if let Some(argument) = &self.argument {
+            let before = ui::visible_len(&argument.line[..argument.offset]);
+            let width =
+                ui::visible_len(&argument.line[argument.offset..argument.offset + argument.len]);
+            out.push_str(&format!(
+                "  {}\n  {}{}\n",
+                argument.line,
+                " ".repeat(before),
+                palette.err_bold(&"^".repeat(width))
+            ));
         }
-    }
-}
-
-impl fmt::Display for StyledReport<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.error.message)
-    }
-}
-
-impl std::error::Error for StyledReport<'_> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.error
-            .source
-            .as_deref()
-            .map(|source| source as &(dyn std::error::Error + 'static))
-    }
-}
-
-impl Diagnostic for StyledReport<'_> {
-    fn code<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
-        Some(Box::new(self.error.code_name()))
+        out
     }
 
-    fn severity(&self) -> Option<Severity> {
-        Some(match self.error.exit {
-            exit::INTERRUPTED => Severity::Advice,
-            exit::REFUSED => Severity::Warning,
-            _ => Severity::Error,
-        })
-    }
-
-    fn url<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
-        self.error
-            .doc_url
-            .map(|url| Box::new(url) as Box<dyn fmt::Display + 'a>)
-    }
-
-    fn source_code(&self) -> Option<&dyn miette::SourceCode> {
-        self.named_source
-            .as_ref()
-            .map(|src| src as &dyn miette::SourceCode)
-    }
-
-    fn labels(&self) -> Option<Box<dyn Iterator<Item = LabeledSpan> + '_>> {
-        let span = self.error.span.as_ref()?;
-        Some(Box::new(std::iter::once(LabeledSpan::at(
-            span.offset..span.offset + span.len,
-            span.label.clone(),
-        ))))
-    }
-
-    fn help<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
-        self.error
-            .help_text()
-            .map(|text| Box::new(text) as Box<dyn fmt::Display + 'a>)
+    /// The last `--json` line of a run that this error ended with exit status `exit`.
+    pub fn json(&self, exit: i32) -> String {
+        json!({"type": "error", "message": self.to_string(), "hint": self.hint, "exit": exit})
+            .to_string()
     }
 }
 
@@ -229,31 +146,44 @@ impl Diagnostic for StyledReport<'_> {
 mod tests {
     use super::*;
 
+    fn typo() -> Error {
+        Error::usage("unknown option `--parralel`")
+            .with_argument("belay deploy --parralel 2".to_string(), 13, 10)
+            .with_hint("did you mean `--parallel`?")
+            .with_see("belay deploy --help")
+    }
+
+    fn on_a_terminal(error: &Error) -> String {
+        console::strip_ansi_codes(&error.render(Palette::styled())).into_owned()
+    }
+
     #[test]
-    fn plain_render_keeps_script_friendly_format() {
-        let err =
-            Error::usage("unknown option `--parralel`").with_hint("did you mean `--parallel`?");
+    fn a_log_gets_plain_lines() {
         assert_eq!(
-            err.render(Palette::plain()),
-            "belay: unknown option `--parralel`\n  hint: did you mean `--parallel`?\nrun `belay \
-             --help` for usage\n"
+            typo().render(Palette::plain()),
+            "belay: unknown option `--parralel`\n  hint: did you mean `--parallel`?\n  see: belay \
+             deploy --help\n"
         );
     }
 
     #[test]
-    fn styled_render_uses_miette_codes_spans_urls_causes_and_help() {
-        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "missing file");
-        let err = Error::refused("cannot open flake")
-            .with_hint("pass `--flake /path` or set `BELAY_FLAKE`")
-            .with_url("https://github.com/saanuregh/belay#installing-the-command")
-            .with_span("belay deploy --parralel 2", 13, 10, "unknown option")
-            .with_source(io_err);
-        let rendered = err.render(Palette::styled());
-        assert!(rendered.contains("belay::refused"), "{rendered}");
-        assert!(rendered.contains("cannot open flake"), "{rendered}");
-        assert!(rendered.contains("missing file"), "{rendered}");
-        assert!(rendered.contains("BELAY_FLAKE"), "{rendered}");
-        assert!(rendered.contains("--parralel"), "{rendered}");
-        assert!(rendered.contains("unknown option"), "{rendered}");
+    fn a_terminal_gets_the_argument_marked() {
+        assert_eq!(
+            on_a_terminal(&typo()),
+            "✗ unknown option `--parralel`\n  belay deploy --parralel 2\n               ^^^^^^^^^^\n  \
+             hint: did you mean `--parallel`?\n  see: belay deploy --help\n"
+        );
+        let cause = std::io::Error::new(std::io::ErrorKind::NotFound, "missing file");
+        assert_eq!(
+            on_a_terminal(&Error::refused("cannot open the flake").with_source(cause)),
+            "▲ cannot open the flake\n  cause: missing file\n"
+        );
+    }
+
+    #[test]
+    fn a_no_is_told_without_a_mark() {
+        let no = Error::declined("not deployed; nothing changed");
+        assert_eq!(no.exit, exit::REFUSED);
+        assert_eq!(on_a_terminal(&no), "not deployed; nothing changed\n");
     }
 }

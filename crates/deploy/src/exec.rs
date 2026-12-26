@@ -31,7 +31,7 @@ use crate::root;
 use crate::session::Session;
 use crate::setup::OnDemand;
 use crate::ssh::{Stream, UNREACHABLE};
-use crate::ui::errln;
+use crate::ui::{Palette, errln};
 
 /// The environment variable that names a hook's end of the session.
 pub const ENV: &str = "BELAY_SESSION";
@@ -80,10 +80,23 @@ fn direct(global: &Global, selection: &Selection, sudo: bool, argv: &[String]) -
     };
     let sink = |stream: Stream, bytes: &[u8]| write_out(stream, bytes);
     let mut first = exit::OK;
+    let palette = Palette::stderr(global.color);
+    // On stderr, so that stdout holds only what the commands print.
+    let say = |line: String| {
+        let _ = std::io::stdout().flush();
+        errln!("{line}");
+    };
     for host in &hosts {
         interrupt::check()?;
+        if hosts.len() > 1 {
+            say(palette.step_heading(&host.name));
+        }
         let code = session.stream(&host.name, argv, sudo, &sink)?;
         let code = code.unwrap_or(UNREACHABLE);
+        if hosts.len() > 1 && code != exit::OK {
+            let host = palette.bold(&host.name);
+            say(format!("{} {host} exited {code}", palette.cross_mark()));
+        }
         if first == exit::OK {
             first = code;
         }

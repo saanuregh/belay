@@ -11,7 +11,7 @@ from harness import (
 class Usage(unittest.TestCase):
     def test_usage_errors_exit_2(self):
         for args in [
-            [],
+            ["--json"],
             ["frobnicate"],
             ["plan", "--bogus"],
             ["plan", "--all", "gw"],
@@ -22,15 +22,19 @@ class Usage(unittest.TestCase):
         ]:
             run = belay(*args)
             self.assertEqual(run.code, 2, (args, run.err))
-            self.assertIn("belay --help", run.err)
+            self.assertIn("--help", run.err)
             self.assertEqual(run.calls, [], args)
 
     def test_help(self):
         run = belay("--help")
         self.assertEqual(run.code, 0)
         self.assertIn("belay deploy", run.out)
-        self.assertIn("belay generations", run.out)
-        self.assertIn("belay check", run.out)
+        self.assertIn("The fleet:", run.out)
+
+        # Without anything to do: a mistake, so on stderr, and briefly.
+        bare = belay()
+        self.assertEqual((bare.code, bare.out), (2, ""))
+        self.assertIn("The fleet:", bare.err)
 
         for cmd in (
             "deploy",
@@ -77,7 +81,7 @@ class Usage(unittest.TestCase):
 
         styled_err = belay("deply", "web-1", env={"CLICOLOR_FORCE": "1"})
         self.assertEqual(styled_err.code, 2)
-        self.assertIn("belay::usage", styled_err.err)
+        self.assertIn("✗", styled_err.err)
         self.assertIn("did you mean `belay deploy`?", styled_err.err)
 
         opt_typo = belay("deploy", "--parralel", "2", "web-1")
@@ -110,11 +114,11 @@ class Usage(unittest.TestCase):
         plain_err = belay("--color=never", "deply", "gw", env={"CLICOLOR_FORCE": "1"})
         self.assertEqual(plain_err.code, 2)
         self.assertNotIn("\x1b[", plain_err.err)
-        self.assertNotIn("belay::usage", plain_err.err)
+        self.assertNotIn("✗", plain_err.err)
 
         styled_err = belay("--color=always", "deply", "gw")
         self.assertEqual(styled_err.code, 2)
-        self.assertIn("belay::usage", styled_err.err)
+        self.assertIn("✗", styled_err.err)
 
     def test_plan_diff_pick_refusal_wildcards_and_dynamic_completions(self):
         # Single-character `?` glob selects web-1 and web-2.

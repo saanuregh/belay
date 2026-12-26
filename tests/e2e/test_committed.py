@@ -13,10 +13,10 @@ from harness import (
     belay,
     calls_in,
     deploying,
+    ended,
     git,
     prepared,
     repository,
-    summary,
 )
 
 
@@ -262,10 +262,10 @@ class Committed(unittest.TestCase):
             },
         )
         self.assertEqual(deploy.code, 3, deploy.err)
-        rows = summary(deploy.run)
-        self.assertEqual(rows["canary"][2], "kept")
-        self.assertEqual(rows["web-1"][2], "refused")
-        self.assertEqual(rows["web-2"][2], "refused")
+        rows = ended(deploy.run)
+        self.assertEqual(rows["canary"].word, "switched")
+        self.assertEqual(rows["web-1"].word, "refused")
+        self.assertEqual(rows["web-2"].word, "refused")
         self.assertIn("was already changed during this run", deploy.err)
         self.assertEqual(deploy.files["secrets/gw.yaml"], "new\n")
 
@@ -312,7 +312,7 @@ class Committed(unittest.TestCase):
         breaks = shell("echo broken > $BELAY_RUN_DIR/.belay/index")
         deploy = Deploy("canary", settings=committed(afterRun={"10": breaks}))
         self.assertEqual(deploy.code, 0, deploy.err)
-        self.assertEqual(summary(deploy.run)["canary"][2], "kept")
+        self.assertEqual(ended(deploy.run)["canary"].word, "switched")
         self.assertIn("warning: ", deploy.err)
 
     def test_the_commit_is_fixed_before_the_hosts_are_read(self):

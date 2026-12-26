@@ -9,11 +9,11 @@ from harness import (
     STDIN_SUDO,
     belay,
     deploying,
+    ended,
     engine_calls,
     hook,
     hook_calls,
     settings,
-    summary,
 )
 
 
@@ -35,10 +35,10 @@ class Hooks(unittest.TestCase):
         )
         run = belay("deploy", "--all", fixture=deploying(), settings=chosen)
         self.assertEqual(run.code, 3, run.err)
-        rows = summary(run)
-        self.assertEqual(rows["web-1"][2], "refused")
-        self.assertEqual(rows["gw"][2], "skipped")
-        self.assertEqual(rows["web-2"][2], "kept")
+        rows = ended(run)
+        self.assertEqual(rows["web-1"].word, "refused")
+        self.assertEqual(rows["gw"].word, "skipped")
+        self.assertEqual(rows["web-2"].word, "switched")
         [toplevels] = [a for a in run.nix("eval") if "drvPath" in a[-1]]
         self.assertNotIn('"web-1"', toplevels[-1])
         self.assertEqual(
@@ -48,7 +48,7 @@ class Hooks(unittest.TestCase):
             "deploy", "--all", "--keep-going", fixture=deploying(), settings=chosen
         )
         self.assertEqual(run.code, 3, run.err)
-        self.assertEqual(summary(run)["gw"][2], "kept")
+        self.assertEqual(ended(run)["gw"].word, "switched")
 
     def test_before_activate_failure_refuses_the_host(self):
         chosen = settings(
@@ -57,8 +57,8 @@ class Hooks(unittest.TestCase):
         run = belay("deploy", "--all", fixture=deploying(), settings=chosen)
         self.assertEqual(run.code, 3, run.err)
         self.assertEqual(engine_calls(run, "start"), [])
-        self.assertEqual(summary(run)["canary"][2], "refused")
-        self.assertEqual(summary(run)["web-1"][2], "skipped")
+        self.assertEqual(ended(run)["canary"].word, "refused")
+        self.assertEqual(ended(run)["web-1"].word, "skipped")
 
     def test_hooks_of_hosts_driven_in_parallel_run_one_at_a_time(self):
         chosen = settings(beforeActivate={"10": hook("slow", "--sleep", "1")})
