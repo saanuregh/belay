@@ -4,8 +4,8 @@
 
 First version.
 
-- Engine (`belay-host`, `belay.*` options): trial switches with two rollback timers armed before
-  anything changes, health checks declared in Nix (units, scripts and URLs) judged over a stability
+- Engine (`belay-host`, `belay.*` options): trial switches with a rollback timer from before
+  anything changes until the trial is decided, health checks declared in Nix (units, scripts and URLs) judged over a stability
   window, host hooks, a rollback that needs neither the engine nor the new closure, and a reboot
   when the rollback itself fails. A oneshot check's unit is not left running or failed when a
   trial, a boot check or `belay-host check` ends.

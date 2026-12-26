@@ -6,7 +6,7 @@
 /// changes.
 pub const ROLLBACK_PREFIX: &str = "belay-rollback-";
 
-/// Armed first; fires when activation takes longer than `activationTimeout`.
+/// Armed first; fires when the `beforeTrial` hooks, or then the activation, take too long.
 pub fn rollback_activation_timer(id: &str) -> String {
     format!("{ROLLBACK_PREFIX}{id}-activation.timer")
 }

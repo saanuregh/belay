@@ -171,7 +171,9 @@ run() {
   : >"$dir/rollback-started"
   echo "rolling back trial $id to $old"
   systemctl stop @TRIAL_SERVICE@ || echo "could not stop the trial's worker" >&2
-  systemctl stop @ACTIVATION_TIMER@ @CONFIRM_TIMER@ 2>/dev/null
+  # One call for each: a timer that is not loaded keeps systemd from stopping the other.
+  systemctl stop @ACTIVATION_TIMER@ 2>/dev/null
+  systemctl stop @CONFIRM_TIMER@ 2>/dev/null
   # The oneshot check the worker was running outlives it. Killed and not waited for: a check that
   # ignores SIGTERM must not hold up the rollback, nor fail while the old system is activated.
   check=

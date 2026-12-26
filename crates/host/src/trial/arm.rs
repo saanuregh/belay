@@ -71,6 +71,7 @@ fn arm_into(dir: &TrialDir, arm: &Arm, old_tools: String) -> Result<(), Failure>
         environment: arm.environment.clone(),
         profile_had_new: arm.result == ResultKind::Started && profile_points_at(&arm.target),
         phase: Phase::Activating,
+        timeout: arm.options.timeout.unwrap_or(arm.config.timeout),
         stable_seconds: arm.config.stable_seconds,
         failed_units: arm.config.failed_units,
         failed_before: systemd::failed_units()?,
@@ -112,16 +113,13 @@ fn arm_into(dir: &TrialDir, arm: &Arm, old_tools: String) -> Result<(), Failure>
         &unit_dir.join(units::rollback_service(&id)),
         &script::rollback_service(&rollback),
     )?;
-    let timeout = arm.options.timeout.unwrap_or(arm.config.timeout);
-    write_file(
-        &unit_dir.join(units::rollback_activation_timer(&id)),
-        &script::timer(&id, TimerKind::Activation, arm.config.activation_timeout),
-    )?;
-    write_file(
-        &unit_dir.join(units::rollback_confirm_timer(&id)),
-        &script::timer(&id, TimerKind::Confirm, timeout),
-    )?;
-    systemd::systemctl(&["start", "--", &units::rollback_activation_timer(&id)])?;
+    let mut activation_seconds = arm.config.activation_timeout;
+    if !state.skip_activation {
+        // The worker runs these hooks while the timer runs, and then moves it.
+        let before_trial = worker::hooks(&arm.new, &arm.config.hooks.before_trial, &id)?;
+        activation_seconds += script::hook_seconds(&before_trial);
+    }
+    start_timer(&id, TimerKind::Activation, activation_seconds)?;
     let worker = format!("{}/bin/belay-host", arm.new);
     systemd::run(
         "systemd-run",
@@ -140,6 +138,36 @@ fn arm_into(dir: &TrialDir, arm: &Arm, old_tools: String) -> Result<(), Failure>
         ],
     )?;
     Ok(())
+}
+
+/// Writes a rollback timer that fires in `seconds` and starts it.
+pub fn start_timer(id: &str, kind: TimerKind, seconds: u64) -> Result<(), Error> {
+    let name = write_timer(id, kind, seconds)?;
+    systemd::systemctl(&["start", "--", &name]).map(drop)
+}
+
+/// Makes a running rollback timer fire in `seconds` from now. It runs throughout: systemd reads the
+/// new deadline when it reloads.
+pub fn move_timer(id: &str, kind: TimerKind, seconds: u64) -> Result<(), Error> {
+    write_timer(id, kind, seconds)?;
+    systemd::systemctl(&["daemon-reload"]).map(drop)
+}
+
+/// Writes a rollback timer's unit file, whole or not at all, because systemd may reload at any time;
+/// returns the unit's name.
+fn write_timer(id: &str, kind: TimerKind, seconds: u64) -> Result<String, Error> {
+    let name = match kind {
+        TimerKind::Activation => units::rollback_activation_timer(id),
+        TimerKind::Confirm => units::rollback_confirm_timer(id),
+    };
+    let path = Path::new(UNIT_DIR).join(&name);
+    let temporary = Path::new(UNIT_DIR).join(format!("{name}.tmp"));
+    write_file(
+        &temporary,
+        &script::timer(id, kind, systemd::monotonic_now(), seconds),
+    )?;
+    fs::rename(&temporary, &path).map_err(Error::io("replace", &path))?;
+    Ok(name)
 }
 
 /// Undoes any partial trial state when arming fails before the worker starts.

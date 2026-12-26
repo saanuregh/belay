@@ -83,6 +83,7 @@ def specialisation(name):
 good = specialisation("good")
 broken = specialisation("broken")
 slow = specialisation("slow")
+slow_hook = specialisation("slow-hook")
 params = specialisation("kernel-params")
 held_back = specialisation("held-back")
 new_held_back = specialisation("new-held-back")
@@ -241,9 +242,18 @@ with subtest("a specialisation is tried, and its parent stays the profile"):
 with subtest("an activation that hangs is rolled back at the activation timeout"):
     machine.sleep(1)
     before = current()
+    # Each switch reloads systemd, and so may anything else: that must not postpone the timer.
+    machine.succeed(
+        "systemd-run --quiet --unit=planted-reloads --setenv=PATH=/run/current-system/sw/bin "
+        "sh -c 'while sleep 5; do systemctl daemon-reload; done'"
+    )
     trial = start(slow, "--confirm", "remote")
     status, report = call(good, "start", "--confirm", "remote")
     assert status == 3 and report["result"] == "busy", (status, report)
+    machine.wait_until_succeeds(
+        f"test -e /run/belay/{trial['id']}/rollback", timeout=60
+    )
+    machine.succeed("systemctl stop planted-reloads.service")
     report = settle(slow, 1, "rolled-back")
     assert report["trial"]["rollback"]["clean"] is True, report
     assert current() == before, current()

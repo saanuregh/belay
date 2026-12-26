@@ -20,6 +20,7 @@ fn state(window: Option<StabilityWindow>, failed_units: FailedUnits) -> TrialSta
         environment: vec![],
         profile_had_new: false,
         phase: Phase::Checking,
+        timeout: 180,
         stable_seconds: STABLE,
         failed_units,
         failed_before: vec![],

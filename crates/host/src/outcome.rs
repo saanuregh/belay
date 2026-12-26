@@ -153,6 +153,7 @@ mod tests {
             environment: vec![],
             profile_had_new: false,
             phase,
+            timeout: 180,
             stable_seconds: 15,
             failed_units: FailedUnits::Fail,
             failed_before: vec![],

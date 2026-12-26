@@ -21,6 +21,7 @@ use belay_protocol::{
 };
 
 use self::arm::{Arm, arm};
+pub use self::arm::{move_timer, start_timer};
 use crate::systemd::{self, Ran};
 use crate::{Failure, loader, report};
 

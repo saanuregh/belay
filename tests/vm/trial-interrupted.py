@@ -11,6 +11,15 @@ with subtest("a beforeTrial hook that fails refuses the trial"):
     wait_until_settled()
     machine.succeed("rm /run/belay-test/fail-hook")
 
+with subtest("a slow beforeTrial hook does not use up the activation timeout"):
+    machine.sleep(1)
+    before = current()
+    start(slow_hook, "--confirm", "remote")
+    settle(slow_hook, 0, "awaiting-confirm")
+    status, report = call(slow_hook, "rollback")
+    assert status == 1 and current() == before, (status, report)
+    wait_until_settled()
+
 with subtest("confirm racing a fired timer: exactly one wins"):
     machine.sleep(1)
     trial = start(base, "--confirm", "remote")
