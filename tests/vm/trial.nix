@@ -105,6 +105,11 @@ let
           };
         };
       };
+      # Its snapshot alone takes longer than its activation may.
+      slow-hook.configuration.belay = {
+        activationTimeout = lib.mkForce 30;
+        hooks.beforeTrial.slow.script = "sleep 35";
+      };
       # Same kernel, other parameters: applies only after a reboot.
       kernel-params.configuration.boot.kernelParams = [ "belay-test" ];
       held-back.configuration.systemd.services.held-back.environment.VERSION = "new";

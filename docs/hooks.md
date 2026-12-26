@@ -157,7 +157,7 @@ default).
 
 | Point | Runs | A failure |
 |---|---|---|
-| `beforeTrial` | before activation, e.g. a snapshot | refuses the trial; nothing changes |
+| `beforeTrial` | before activation, e.g. a snapshot; `belay.activationTimeout` counts from its end | refuses the trial; nothing changes |
 | `afterConfirm` | after a trial is confirmed | warning |
 | `afterRollback` | after a rollback | marks the rollback as not clean (exit 4) |
 

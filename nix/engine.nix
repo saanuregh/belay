@@ -234,7 +234,8 @@ in
       default = 300;
       description = ''
         Seconds the activation may take. A rollback timer armed before the switch fires after
-        this long if activation has not finished.
+        this long if activation has not finished. The time counts from the end of the `beforeTrial`
+        hooks.
       '';
     };
 

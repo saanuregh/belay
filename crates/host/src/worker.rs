@@ -13,12 +13,12 @@ use belay_host::Error;
 use belay_host::checks::{self, CheckKind, CheckSample, CheckState};
 use belay_host::config::{BelayConfig, CheckConfig, FailedUnits};
 use belay_host::decide::{Activation, Decision, Observations, decide, newly_failed, next_window};
-use belay_host::script::{self, Transient};
+use belay_host::script::{self, TimerKind, Transient};
 use belay_host::state::TrialState;
 use belay_protocol::{ConfirmMode, DecisionLink, Goal, Phase, Refusal, RefusalReason, units};
 
 use crate::systemd;
-use crate::trial::{TrialDir, switch_command};
+use crate::trial::{TrialDir, move_timer, start_timer, switch_command};
 
 const ROUND: Duration = Duration::from_secs(2);
 
@@ -75,6 +75,12 @@ pub fn worker(id: &str) -> Result<i32, Error> {
         if let Err(output) = run_hooks(&before) {
             return refuse(&dir, state, RefusalReason::BeforeTrialHook, output);
         }
+        // Until here the timer allowed for the longest the hooks may take.
+        if !before.is_empty()
+            && let Err(error) = move_timer(id, TimerKind::Activation, config.activation_timeout)
+        {
+            eprintln!("belay-host: {error}; the activation timer keeps its later deadline");
+        }
         let status = switch_command(&state.new, "test", &state.environment)
             .status()
             .map_err(|source| Error::Command {
@@ -104,7 +110,7 @@ pub fn worker(id: &str) -> Result<i32, Error> {
         );
     }
     // The confirm timer is active before the activation timer stops, so a timer always runs.
-    systemd::systemctl(&["start", "--", &units::rollback_confirm_timer(id)])?;
+    start_timer(id, TimerKind::Confirm, state.timeout)?;
     systemd::stop(&[&units::rollback_activation_timer(id)])?;
     state.phase = Phase::Checking;
     dir.write_state(&state)?;

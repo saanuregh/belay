@@ -56,8 +56,10 @@ fn hook_units_without_a_plain_command_are_errors() {
 }
 
 #[test]
-fn timers_start_the_one_rollback_service_and_unload_after_firing() {
-    let text = timer("T", TimerKind::Confirm, 180);
+fn timers_hold_a_fixed_deadline_and_start_the_one_rollback_service() {
+    let text = timer("T", TimerKind::Confirm, Duration::from_millis(5_900), 180);
+    // Rounded up, so it never fires early.
+    assert!(text.contains("\nOnBootSec=186\n"), "{text}");
     assert!(text.contains("\nOnActiveSec=180\n"), "{text}");
     assert!(text.contains("\nAccuracySec=1s\n"), "{text}");
     assert!(text.contains("\nRemainAfterElapse=no\n"), "{text}");
