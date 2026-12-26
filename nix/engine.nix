@@ -10,80 +10,7 @@ let
   inherit (lib) mkOption types;
   cfg = config.belay;
 
-  scriptSubmodule = defaultTimeout: {
-    path = mkOption {
-      type = types.listOf types.package;
-      default = [ ];
-      description = "Packages on the script's PATH.";
-    };
-    timeout = mkOption {
-      type = types.ints.positive;
-      default = defaultTimeout;
-      description = "Seconds before one run of the script counts as failed.";
-    };
-  };
-
-  checkType = types.submodule {
-    options = {
-      unit = mkOption {
-        # With its suffix, as systemd lists failed units.
-        type = types.nullOr (
-          types.strMatching ".+\\.(service|socket|target|mount|automount|swap|path|timer|slice|scope|device)"
-        );
-        default = null;
-        example = "nginx.service";
-        description = ''
-          A unit that decides health. A long-running unit must stay active; a oneshot without
-          `RemainAfterExit` is started again every round and must pass every round.
-        '';
-      };
-      script = mkOption {
-        type = types.nullOr types.lines;
-        default = null;
-        example = "ping -c1 -W2 192.0.2.1";
-        description = ''
-          A shell script run as a oneshot unit every round; exit 0 passes. Name the packages it
-          needs in `path`.
-        '';
-      };
-      url = mkOption {
-        type = types.nullOr (types.strMatching "https?://.+");
-        default = null;
-        example = "http://127.0.0.1:8080/health";
-        description = ''
-          A URL fetched every round by a sandboxed oneshot unit; a status below 400 passes.
-          Redirects are not followed.
-        '';
-      };
-      unixSocket = mkOption {
-        type = types.nullOr types.str;
-        default = null;
-        example = "/run/app/http.sock";
-        description = "A Unix socket to send the request for `url` through.";
-      };
-      required = mkOption {
-        type = types.bool;
-        default = true;
-        description = ''
-          Whether the check decides: a trial it fails is rolled back, and a staged system whose boot
-          it fails is given up. Otherwise the new system is kept, and the deploy command waits up to
-          `belay.bootCheck.timeout` for the check to pass and then only warns. Use that when a
-          failure may come from outside this host, or when a rollback costs more than it saves.
-        '';
-      };
-    }
-    // scriptSubmodule 30;
-  };
-
-  hookType = types.submodule {
-    options = {
-      script = mkOption {
-        type = types.lines;
-        description = "Shell script run as root in its own oneshot unit.";
-      };
-    }
-    // scriptSubmodule 300;
-  };
+  inherit (import ./check-types.nix { inherit lib; }) checkType hookType;
 
   hookPoints = [
     "beforeTrial"
@@ -185,6 +112,10 @@ let
   bootPartition.SYSTEMD_ESP_PATH = config.boot.loader.efi.efiSysMountPoint;
   usesCounting =
     cfg.boot.protection == "counting" || (cfg.boot.protection == "auto" && countingEnabled);
+  usesSystemdBootOneshot =
+    systemdBoot.enable
+    && canTouchEfi
+    && (cfg.boot.protection == "oneshot" || (cfg.boot.protection == "auto" && !countingEnabled));
   watchdogSet = (config.systemd.settings.Manager.RuntimeWatchdogSec or null) != null;
   panicSet = lib.any (p: lib.hasPrefix "panic=" p) config.boot.kernelParams;
 
@@ -249,7 +180,12 @@ in
       };
       package = mkOption {
         type = types.package;
-        default = pkgs.callPackage ./package.nix { belay-host = cfg.package; };
+        # `belay.package` was the command with the engine beside it, and may still be set to that.
+        default =
+          if (cfg.package.meta.mainProgram or null) == "belay" then
+            cfg.package
+          else
+            pkgs.callPackage ./package.nix { belay-host = cfg.package; };
         defaultText = lib.literalExpression "pkgs.callPackage <belay>/nix/package.nix { belay-host = config.belay.package; }";
         description = "The package that provides the `belay` command.";
       };
@@ -497,10 +433,16 @@ in
         }
       ];
 
-    warnings = lib.optional (cfg.boot.protection == "kexec" && !watchdogSet && !panicSet) ''
-      belay.boot.protection = "kexec" without systemd.settings.Manager.RuntimeWatchdogSec or a
-      panic= kernel parameter: a new kernel that hangs keeps the host down until someone resets it.
-    '';
+    warnings =
+      lib.optional (cfg.boot.protection == "kexec" && !watchdogSet && !panicSet) ''
+        belay.boot.protection = "kexec" without systemd.settings.Manager.RuntimeWatchdogSec or a
+        panic= kernel parameter: a new kernel that hangs keeps the host down until someone resets it.
+      ''
+      ++ lib.optional (usesSystemdBootOneshot && systemdBoot.configurationLimit == 1) ''
+        boot.loader.systemd-boot.configurationLimit = 1 leaves room for one system in the boot menu,
+        but belay needs two there, the old one and a new one to try once: no new kernel can be tried,
+        and `belay restart` refuses. Set it to 2 or more.
+      '';
 
     # The command's package has the engine beside it.
     environment.systemPackages = [ (if cfg.command.enable then cfg.command.package else cfg.package) ];

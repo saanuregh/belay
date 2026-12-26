@@ -71,6 +71,10 @@ refuses.
 belay records the staged system before it arms the entry. So a power cut at any moment leaves either
 the old system as the next boot, or a boot into the new one that is judged and can go back.
 
+`configurationLimit = 1` leaves no room for the new system beside the old one, so its one-time entry can
+never be armed; evaluation warns about it. The limit of the old system counts: raise it to 2 or more in a
+deploy that needs no restart, before the next new kernel.
+
 If the one-time entry cannot be armed (a full EFI variable store, a read-only `grubenv`), the
 system stays staged but unarmed: the default stays the old system, a warning says why, and
 `belay restart` tries to arm it again and refuses with exit 3 if it still cannot. `restart.when =
@@ -118,7 +122,8 @@ default), it reports that the new system failed and exits 4.
 
 A tool that uses the shim has already pointed the system profile at the new system. The rollback points
 it back and installs the boot loader of the old system. When systemd-boot's `configurationLimit` would
-leave the old system out of the menu, the rollback makes it the newest generation, as staging does.
+leave the old system out of the menu, the rollback makes it the newest generation, as staging does. When
+the old system is a specialisation, the profile goes back to its parent, the system that has it.
 
 ## A failing rollback
 

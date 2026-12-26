@@ -92,8 +92,14 @@ with subtest("a boot of another system replaces an earlier staged one"):
     }
     machine.succeed(f"echo {shlex.quote(json.dumps(planted))} >{STAGED}")
     set_profile(good)
+    # Another engine that is about to start a trial or to keep a system holds the lock.
+    machine.succeed(
+        "systemd-run --quiet --collect --setenv=PATH=/run/current-system/sw/bin "
+        "flock /run/belay/lock sleep 5"
+    )
+    machine.wait_until_fails("flock --nonblock /run/belay/lock true")
     status, output = stc(good, "boot")
-    assert status == 0, (status, output)
+    assert status == 0 and "waiting for another belay-host" in output, (status, output)
     machine.fail(f"test -e {STAGED}")
     assert current() == base and profile() == good, (current(), profile())
     set_profile(base)

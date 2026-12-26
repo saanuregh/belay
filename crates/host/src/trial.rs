@@ -1,8 +1,9 @@
 //! Starting a trial: the refusals, then arming the rollback before anything changes, then the
 //! worker (`arm`). Also a trial's files under `/run/belay/<id>`, the decision link and the system
-//! profile.
+//! profile (`profile`).
 
 mod arm;
+pub mod profile;
 
 use std::fs;
 use std::io::ErrorKind;
@@ -14,11 +15,11 @@ use std::time::Duration;
 
 use belay_host::Error;
 use belay_host::config::BelayConfig;
-use belay_host::outcome::{self, ConfirmRecord, RollbackRecord, TrialFiles};
+use belay_host::outcome::{self, ConfirmRecord, Owed, RollbackRecord, TrialFiles};
 use belay_host::script::RUN_DIR;
 use belay_host::state::{self, StateFile, TrialState};
 use belay_protocol::{
-    ConfirmMode, DecisionLink, Goal, Refusal, RefusalReason, Report, ResultKind, exit, units,
+    ConfirmMode, DecisionLink, Goal, Phase, Refusal, RefusalReason, Report, ResultKind, exit, units,
 };
 
 use self::arm::{Arm, arm};
@@ -26,8 +27,6 @@ pub use self::arm::{move_timer, start_timer};
 use crate::systemd::{self, Ran};
 use crate::{Failure, loader, report};
 
-pub const PROFILE: &str = "/nix/var/nix/profiles/system";
-const SYSTEM_PROFILES: &str = "/nix/var/nix/profiles/system-profiles";
 const SWITCH_LOCK: &str = "/run/nixos/switch-to-configuration.lock";
 /// The caller's settings every `switch-to-configuration` of the trial gets.
 const RECORDED_ENVIRONMENT: [&str; 2] = ["NIXOS_NO_CHECK", "NIXOS_INSTALL_BOOTLOADER"];
@@ -139,26 +138,51 @@ impl TrialDir {
         })
     }
 
-    /// The files as a caller may judge them: a confirm unit that died without its record reads as a
-    /// confirm that failed, because nothing else would ever settle the trial.
-    pub fn standing(&self, state: &TrialState) -> Result<TrialFiles, Error> {
-        let confirming = |files: &TrialFiles| {
-            files.decision == Some(DecisionLink::Confirmed) && files.confirm.is_none()
+    /// The state and the files as a caller may judge them: when the units that owe the trial's last
+    /// record ended without it, the trial reads as one that needs a human, because nothing else
+    /// would ever settle it.
+    pub fn standing(&self) -> Result<(TrialState, TrialFiles), Error> {
+        let (state, files) = (self.state()?, self.files()?);
+        let owed = outcome::owed_record(&state, &files);
+        let lost = match owed {
+            Some(Owed::Confirm) => {
+                let unit = units::confirm_service(&self.id);
+                outcome::unit_ended(&systemd::show(&unit, &outcome::UNIT_PROPERTIES)?)
+            }
+            Some(Owed::Rollback) => self.nothing_can_act(&state, &files),
+            None => false,
         };
-        let files = self.files()?;
-        if !confirming(&files) {
-            return Ok(files);
+        if !lost {
+            return Ok((state, files));
         }
-        let unit = units::confirm_service(&self.id);
-        if !outcome::confirm_unit_ended(&systemd::show(&unit, &outcome::CONFIRM_UNIT_PROPERTIES)?) {
-            return Ok(files);
+        // They may have written it and ended since the files were read.
+        let (mut state, mut files) = (self.state()?, self.files()?);
+        if outcome::owed_record(&state, &files) == owed {
+            outcome::settle_lost(&mut state, &mut files);
         }
-        // It may have written its record and ended since the files were read.
-        let mut files = self.files()?;
-        if confirming(&files) {
-            files.confirm = Some(ConfirmRecord::cut_short(state));
+        Ok((state, files))
+    }
+
+    /// Whether everything that could still roll this trial back has ended: the worker, both timers
+    /// and the rollback itself. Asked in this order, because each starts only the later ones.
+    fn nothing_can_act(&self, state: &TrialState, files: &TrialFiles) -> bool {
+        let id = &self.id;
+        // Without a trace of any of them the trial is still being armed.
+        let mut started = files.decision.is_some() || state.phase != Phase::Activating;
+        for unit in [
+            units::trial_service(id),
+            units::rollback_activation_timer(id),
+            units::rollback_confirm_timer(id),
+            units::rollback_service(id),
+        ] {
+            // The trial's own switch may restart systemd or D-Bus: without an answer the unit may run.
+            let properties = systemd::show(&unit, &outcome::UNIT_PROPERTIES).unwrap_or_default();
+            if !outcome::unit_ended(&properties) {
+                return false;
+            }
+            started |= outcome::unit_ran(&properties);
         }
-        Ok(files)
+        started
     }
 
     /// Creates the decision link; the first to create it decides the trial.
@@ -178,8 +202,7 @@ impl TrialDir {
     /// Waits until the trial settles ([`outcome::settled`]) and returns how it stands.
     pub fn wait(&self) -> Result<(TrialState, TrialFiles), Error> {
         loop {
-            let state = self.state()?;
-            let files = self.standing(&state)?;
+            let (state, files) = self.standing()?;
             if outcome::settled(outcome::phase(&state, &files)) {
                 return Ok((state, files));
             }
@@ -207,65 +230,6 @@ pub fn running() -> Result<String, Error> {
     fs::canonicalize(path)
         .map(|path| path.to_string_lossy().into_owned())
         .map_err(Error::io("resolve", path))
-}
-
-/// The system a profile entry holds: the entry itself, or the system inside a wrapper that links
-/// to its files, which deploy-rs makes. Every NixOS system has `nixos-version` at its top.
-pub fn held_system(entry: &Path) -> Option<String> {
-    let version = fs::canonicalize(entry.join("nixos-version")).ok()?;
-    version
-        .parent()
-        .map(|system| system.to_string_lossy().into_owned())
-}
-
-/// The links of the system profile's generations, oldest first.
-pub fn generations() -> Result<Vec<PathBuf>, Error> {
-    let profiles = Path::new(PROFILE).parent().unwrap_or(Path::new("/"));
-    let mut links = Vec::new();
-    for entry in fs::read_dir(profiles).map_err(Error::io("list", profiles))? {
-        let entry = entry.map_err(Error::io("list", profiles))?;
-        let number = entry.file_name().to_str().and_then(|name| {
-            let number = name.strip_prefix("system-")?.strip_suffix("-link")?;
-            number.parse::<u64>().ok()
-        });
-        links.extend(number.map(|number| (number, entry.path())));
-    }
-    links.sort();
-    Ok(links.into_iter().map(|(_, link)| link).collect())
-}
-
-/// The system the system profile holds.
-pub fn profile_system() -> Option<String> {
-    held_system(Path::new(PROFILE))
-}
-
-/// Whether the system profile, or a profile in `system-profiles`, holds `target`.
-pub fn profile_points_at(target: &str) -> bool {
-    if profile_system().as_deref() == Some(target) {
-        return true;
-    }
-    let Ok(entries) = fs::read_dir(SYSTEM_PROFILES) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        !name.ends_with("-link") && held_system(&entry.path()).as_deref() == Some(target)
-    })
-}
-
-/// The system whose specialisation `toplevel` is, and its name: nixos-rebuild and other tools
-/// point the system profile at the parent before they run a specialisation's program.
-pub fn parent_of(toplevel: &Path) -> Option<(PathBuf, String)> {
-    let profile = PathBuf::from(profile_system()?);
-    if profile == toplevel {
-        return None;
-    }
-    fs::read_dir(profile.join("specialisation"))
-        .ok()?
-        .flatten()
-        .find(|entry| fs::canonicalize(entry.path()).is_ok_and(|path| path == toplevel))
-        .map(|entry| (profile, entry.file_name().to_string_lossy().into_owned()))
 }
 
 /// A system's real `switch-to-configuration`: `-direct` when the shim replaced the other.
@@ -346,7 +310,8 @@ fn refused(
     Ok((report, code))
 }
 
-/// Waits until no other `start` or `check` runs, and holds them off until it is dropped.
+/// Waits until no other `start` or `check`, nor a `boot` through the shim, runs, and holds them off
+/// until it is dropped.
 pub fn engine_lock() -> Result<fs::File, Error> {
     create_run_dir()?;
     lock_file(&Path::new(RUN_DIR).join("lock"))
@@ -366,7 +331,7 @@ fn lock_file(path: &Path) -> Result<fs::File, Error> {
     match lock.try_lock() {
         Ok(()) => return Ok(lock),
         Err(fs::TryLockError::WouldBlock) => eprintln!(
-            "belay-host: waiting for another belay-host `start` or `check` to end; it holds {}",
+            "belay-host: waiting for another belay-host to end what it does; it holds {}",
             path.display()
         ),
         Err(fs::TryLockError::Error(error)) => return Err(Error::io("lock", path)(error)),

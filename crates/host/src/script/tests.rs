@@ -77,6 +77,7 @@ fn rollback() -> Rollback {
         old_switch: "/nix/store/old/bin/switch-to-configuration".into(),
         tools: "/nix/store/old/sw/bin".into(),
         restore_profile: false,
+        old_target: "/nix/store/old".into(),
         menu_limit: None,
         old_staged: false,
         reboot_on_failure: true,
@@ -226,11 +227,13 @@ fn a_restored_profile_puts_the_old_system_where_its_boot_menu_lists_it() {
         Some(target.file_name()?.to_string_lossy().into_owned())
     };
     // Two generations are newer than the old system's.
-    for (limit, holds_old) in [
-        (None, "system-9-link"),
-        (Some(3), "system-9-link"),
-        (Some(2), "system-12-link"),
-        (Some(1), "system-12-link"),
+    for (limit, holds_old, ran) in [
+        (None, "system-9-link", "old"),
+        (Some(3), "system-9-link", "old"),
+        (Some(2), "system-12-link", "old"),
+        (Some(1), "system-12-link", "old"),
+        // A specialisation of it ran, which no generation holds itself.
+        (None, "system-9-link", "old-night"),
     ] {
         std::fs::create_dir_all(&profiles).unwrap();
         for (generation, system) in [(8, "old"), (9, "old"), (10, "other"), (11, "new")] {
@@ -244,10 +247,16 @@ fn a_restored_profile_puts_the_old_system_where_its_boot_menu_lists_it() {
         let limit = limit.unwrap_or(0).to_string();
         let script = format!(
             "set -u\nid=T\nold={}\n{}{}restore_profile",
-            scratch.join("old").display(),
+            scratch.join(ran).display(),
             part("held-system"),
-            fill(&part("restore-profile"), &[("MENU_LIMIT", &limit)])
-                .replace("/nix/var/nix/profiles", &profiles.display().to_string()),
+            fill(
+                &part("restore-profile"),
+                &[
+                    ("OLD_TARGET", &quote(&scratch.join("old").to_string_lossy())),
+                    ("MENU_LIMIT", &limit),
+                ],
+            )
+            .replace("/nix/var/nix/profiles", &profiles.display().to_string()),
         );
         let output = std::process::Command::new("sh")
             .args(["-c", &script])
@@ -369,7 +378,11 @@ fn a_clock_step_does_not_end_the_lock_retry_early() {
 
 /// Runs a rendered rollback script in a scratch directory in place of `/run/belay/T`, with
 /// stand-ins for the programs that would touch the host. `prepare` breaks the directory first.
-fn run_rollback(name: &str, prepare: fn(&std::path::Path)) -> [(Option<i32>, String); 2] {
+/// Returns how `claim` and `run` ended, and the files `run` left.
+fn run_rollback(
+    name: &str,
+    prepare: fn(&std::path::Path),
+) -> ([(Option<i32>, String); 2], Vec<String>) {
     use std::os::unix::fs::PermissionsExt;
 
     let scratch = std::env::temp_dir().join(format!("belay-{name}-{}", std::process::id()));
@@ -413,16 +426,21 @@ fn run_rollback(name: &str, prepare: fn(&std::path::Path)) -> [(Option<i32>, Str
     });
     let activated = bin.join("switch-done").exists();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
     std::fs::remove_dir_all(&scratch).unwrap();
     assert!(activated, "the old system was not activated: {ran:?}");
-    ran
+    (ran, left)
 }
 
 #[test]
 fn the_rollback_runs_when_its_directory_cannot_be_written() {
     use std::os::unix::fs::PermissionsExt;
 
-    let [claim, run] = run_rollback("read-only", |dir| {
+    let ([claim, run], _) = run_rollback("read-only", |dir| {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     });
     assert_eq!(claim.0, Some(0), "{claim:?}");
@@ -432,7 +450,7 @@ fn the_rollback_runs_when_its_directory_cannot_be_written() {
 
 #[test]
 fn the_rollback_waits_for_the_lock_when_it_cannot_write_its_log() {
-    let [_, run] = run_rollback("locked", |dir| {
+    let ([_, run], _) = run_rollback("locked", |dir| {
         std::os::unix::fs::symlink("/dev/full", dir.join("rollback.log")).unwrap();
         std::fs::write(dir.with_file_name("bin").join("held"), "").unwrap();
     });
@@ -441,8 +459,22 @@ fn the_rollback_waits_for_the_lock_when_it_cannot_write_its_log() {
 
 #[test]
 fn the_rollback_runs_the_switch_again_when_its_output_does_not_fit() {
-    let [claim, run] = run_rollback("full", |dir| {
+    let ([claim, run], left) = run_rollback("full", |dir| {
         std::os::unix::fs::symlink("/dev/full", dir.join("rollback.log")).unwrap();
     });
     assert_eq!((claim.0, run.0), (Some(0), Some(0)), "{claim:?} {run:?}");
+    let kept = ["decision", "rollback", "rollback-started", "rollback.log"];
+    assert_eq!(left, kept);
+}
+
+#[test]
+fn a_rollback_record_that_does_not_fit_is_not_put_in_place() {
+    let ([_, run], left) = run_rollback("no-record", |dir| {
+        std::os::unix::fs::symlink("/dev/full", dir.join("rollback.tmp")).unwrap();
+        std::fs::write(dir.join("check-output.json"), "{}").unwrap();
+    });
+    assert_eq!(run.0, Some(0), "{run:?}");
+    assert!(run.1.contains("cannot record"), "{run:?}");
+    // Nor is `rollback-started` left, by which `stop-post` would take it for a killed one.
+    assert_eq!(left, ["decision"]);
 }

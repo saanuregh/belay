@@ -23,10 +23,11 @@ pub use adapters::{
 use adapters::{counted_entry, drop_exhausted_entry};
 
 use crate::systemd;
-use crate::trial::{
-    PROFILE, generations, held_system, profile_points_at, profile_system, real_switch, realpath,
-    switch_command,
+use crate::trial::profile::{
+    PROFILE, generation_target, generations, held_system, parent_of, profile_points_at,
+    profile_system,
 };
+use crate::trial::{real_switch, realpath, switch_command};
 
 const BOOTED: &str = "/run/booted-system";
 const EFI_VARS: &str = "/sys/firmware/efi/efivars";
@@ -303,7 +304,7 @@ pub fn shim_boot(toplevel: &Path) -> Result<Option<i32>, Error> {
 /// What the system profile points at for `toplevel`: tools point it at the parent of a
 /// specialisation before they run its program.
 pub fn profile_target(toplevel: &Path) -> String {
-    crate::trial::parent_of(toplevel).map_or_else(
+    parent_of(toplevel).map_or_else(
         || toplevel.to_string_lossy().into_owned(),
         |(parent, _)| parent.to_string_lossy().into_owned(),
     )
@@ -421,7 +422,9 @@ fn in_menu(system: &str, target: &str, kind: LoaderKind) -> Result<bool, Error> 
 fn stage(unarmed: &Staged, environment: &[(String, String)]) -> Result<Vec<String>, String> {
     let (new, default, kind) = (&unarmed.system, &unarmed.default, unarmed.loader);
     let text = |error: Error| error.to_string();
-    let default_target = profile_target(Path::new(default));
+    let default_target = generation_target(default, &unarmed.target)
+        .map_err(text)?
+        .unwrap_or_else(|| default.clone());
     set_profile(&unarmed.target).map_err(text)?;
     if !in_menu(default, &default_target, kind).map_err(text)? {
         // NixOS would make the newest generation the default instead, here the untested one, so
@@ -433,7 +436,7 @@ fn stage(unarmed: &Staged, environment: &[(String, String)]) -> Result<Vec<Strin
     // An entry that an earlier stage armed starts a system this record does not name.
     clear(kind).map_err(text)?;
     boot::write_record(STAGED_FILE, unarmed).map_err(text)?;
-    let armed = rearm(kind, new).map_err(text)?;
+    let armed = rearm(kind, new, default).map_err(text)?;
     Ok(vec![proof, armed])
 }
 

@@ -139,6 +139,9 @@ pub struct Rollback {
     /// The system profile pointed at the new system when the trial started, so a tool had set
     /// it: point it back and make the old system the boot default again.
     pub restore_profile: bool,
+    /// What the generation to point the profile back at holds: the old system, or its parent when it
+    /// is a specialisation.
+    pub old_target: String,
     /// How many of the newest generations the old system's boot menu lists, when not all.
     pub menu_limit: Option<usize>,
     /// `rollbackFailure = "reboot"`.
@@ -247,7 +250,13 @@ pub fn rollback_script(rollback: &Rollback) -> String {
     }
     if rollback.restore_profile {
         let limit = rollback.menu_limit.unwrap_or(0).to_string();
-        script.push_str(&fill(&part("restore-profile"), &[("MENU_LIMIT", &limit)]));
+        script.push_str(&fill(
+            &part("restore-profile"),
+            &[
+                ("OLD_TARGET", &quote(&rollback.old_target)),
+                ("MENU_LIMIT", &limit),
+            ],
+        ));
     }
     if rollback.reboot_on_failure {
         script.push_str(&part("clear-oneshot"));
