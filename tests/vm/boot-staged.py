@@ -110,21 +110,25 @@ with subtest(
     assert report["boot_default"] == good and not report["restart"]["needed"], report
     assert report["boot"].get("staged") is None, report
 
-with subtest("a failing boot check reboots once into the old default"):
+with subtest("a failing boot check reboots once into the last confirmed system"):
+    # Confirmed since the boot, and nothing a restart would change: the default without having booted.
+    confirmed = candidates["good-config"]
+    trial(confirmed)
+    assert booted() == good and boot_default() == confirmed
     bad = candidates["bad"]
     trial(bad)
-    assert boot_default() == good
+    assert boot_default() == confirmed, "staging moved the default to an older system"
     start_restart()
     await_reboot()
     assert booted() == bad
     # The check fails until bootCheck.timeout, then the engine reboots once.
     await_reboot()
-    assert booted() == good, "the fallback did not boot the old default"
+    assert booted() == confirmed, "the fallback did not boot the old default"
     report = wait_for_boot_check()
     assert staged() is None, staged()
     assert armed_entry() is None
-    assert boot_default() == good
-    assert report["boot_default"] == good, report
+    assert boot_default() == confirmed
+    assert report["boot_default"] == confirmed, report
     assert any(bad in warning for warning in report["boot"]["warnings"]), report
     settled = boot_id()
     time.sleep(10)

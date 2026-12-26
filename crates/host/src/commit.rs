@@ -65,7 +65,7 @@ pub fn confirm_unit(id: &str) -> Result<i32, Error> {
             Err(error) => {
                 record.exit = exit::NEEDS_HUMAN;
                 record.message = Some(format!(
-                    "{} runs but is not the boot default: {error}",
+                    "{} runs but could not be kept for the next boot: {error}",
                     state.new
                 ));
             }

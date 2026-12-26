@@ -60,6 +60,14 @@ tries the new system once, whether it comes from `belay restart`, `system.autoUp
 installed until the boot check passes: only `belay restart` boots the new system, and any other
 reboot starts the old one.
 
+The old system is what the boot loader starts by default at that moment, usually the last one you
+confirmed. It need not have booted itself: its kernel, initrd and other boot inputs must be those of
+the booted system. Otherwise the booted system becomes the default instead.
+systemd-boot lists only the newest `configurationLimit` generations. When the old system is not one of
+them, belay makes it the newest generation, so `nixos-rebuild list-generations` shows it again. If the
+loader still does not start the old system by default, the deploy ends with exit 4, and `belay restart`
+refuses.
+
 If the one-time entry cannot be armed (a full EFI variable store, a read-only `grubenv`), the
 system stays staged but unarmed: the default stays the old system, a warning says why, and
 `belay restart` tries to arm it again and refuses with exit 3 if it still cannot. `restart.when =

@@ -227,7 +227,8 @@ pub fn rollback(
     } else {
         to
     };
-    let target = generations::choose(&all, current, &found.running, chosen_to)?;
+    let staged = found.boot.as_ref().and_then(|boot| boot.staged.as_deref());
+    let target = generations::choose(&all, current, &found.running, staged, chosen_to)?;
     let plain = generations::plain_rollback(target, "switch");
     if !Path::new(&target.system).join("bin/belay-host").exists() {
         return Err(Error::refused(format!(

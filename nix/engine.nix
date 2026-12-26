@@ -171,6 +171,7 @@ let
     counting = countingEnabled;
     efiVariables = canTouchEfi && (!(limine.enable or false) || limine.efiSupport);
     efiSysMountPoint = config.boot.loader.efi.efiSysMountPoint;
+    configurationLimit = if systemdBoot.enable then systemdBoot.configurationLimit else null;
   };
   # Marking an entry good or bad needs the boot partition. systemd looks for one typed as an EFI
   # system partition unless told where it is, and NixOS's installer tells `bootctl` the same way.

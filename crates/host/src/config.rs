@@ -46,6 +46,14 @@ pub struct BootLoader {
     /// `boot.loader.efi.efiSysMountPoint`, when written by the engine module.
     #[serde(default)]
     pub efi_sys_mount_point: Option<String>,
+    /// systemd-boot `configurationLimit`: how many of the newest generations the menu lists, all
+    /// when none. In a `belay.json` written before the field existed, only the newest is certain.
+    #[serde(default = "newest_only")]
+    pub configuration_limit: Option<usize>,
+}
+
+fn newest_only() -> Option<usize> {
+    Some(1)
 }
 
 /// A check is always a unit; script checks are generated `belay-check-<name>.service` units.
@@ -194,8 +202,12 @@ mod tests {
                 counting: false,
                 efi_variables: true,
                 efi_sys_mount_point: Some("/efi".into()),
+                configuration_limit: Some(1),
             }
         );
+        let unlimited = text.replace(r#""counting""#, r#""configurationLimit":null,"counting""#);
+        let loader = parse(&unlimited).expect("parses").boot_loader;
+        assert_eq!(loader.configuration_limit, None);
     }
 
     #[test]

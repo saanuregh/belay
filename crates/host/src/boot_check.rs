@@ -297,8 +297,13 @@ fn way_back(staged: &Staged, kind: LoaderKind) -> Result<(String, String), Strin
     if let Ok(Some(entry)) = loader::armed(kind) {
         return Err(format!("a one-time entry is still armed ({entry})"));
     }
-    let proof = loader::prove_default(kind, &staged.previous)?;
-    Ok((staged.previous.clone(), proof))
+    let back = match staged.protection {
+        // `kexec` leaves the loader as it was, so its default may be a system that is untested too.
+        Protection::Kexec => loader::fallback(kind, &staged.system, &staged.previous),
+        _ => staged.default.clone(),
+    };
+    let proof = loader::prove_default(kind, &back)?;
+    Ok((back, proof))
 }
 
 /// `belay-host restart`: proves where the next boot lands, then the caller reboots (or kexecs).
@@ -335,6 +340,13 @@ pub fn restart() -> Result<(Report, i32), Failure> {
         })
     };
     match &staged {
+        Some(staged) if staged.default.is_empty() => {
+            return Err(fail(format!(
+                "belay could not keep a tested system as the boot default when it staged {}; \
+                 deploy it again",
+                staged.system
+            )));
+        }
         Some(staged) => match staged.protection {
             Protection::Oneshot | Protection::GrubReboot => {
                 proof.push(loader::prove_default(kind, &staged.default).map_err(fail)?);

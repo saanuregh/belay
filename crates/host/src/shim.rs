@@ -201,7 +201,7 @@ fn shim(args: &[String]) -> Result<i32, Failure> {
     let interface_changed =
         interface(Path::new("/run/current-system"))? != interface(&shim.toplevel)?;
     let running_and_staged = trial::running()? == new
-        && crate::loader::staged().is_some_and(|staged| staged.system == new);
+        && crate::loader::staged().is_some_and(|staged| staged.holds(&new));
     match switch_step(goal, interface_changed, running_and_staged) {
         SwitchStep::Trial => {}
         SwitchStep::NextBoot => return next_boot(&shim.toplevel),
