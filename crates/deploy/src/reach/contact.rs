@@ -129,9 +129,8 @@ fn contact_at(host: &Host, address: &str, connection: Connection) -> Result<At> 
     };
     let script = ["sh", "-c", PROBE, "sh", ENGINE].map(str::to_string);
     let output = match connection {
-        Connection::Login | Connection::UnattendedLogin => {
-            login::run(name, &target, connection, &script)?
-        }
+        Connection::Login => login::attended(&target, &script)?,
+        Connection::UnattendedLogin => login::unattended(name, &target, &script)?,
         // Several run at once, and what they say belongs to their host's line.
         Connection::Unattended => {
             ssh::run_until_stopped(&target, connection, &script, Stderr::Capture)?

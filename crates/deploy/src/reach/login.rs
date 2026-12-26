@@ -10,8 +10,8 @@ use crate::error::Result;
 use crate::ssh::{self, Connection, Target};
 use crate::ui::{self, errln};
 
-/// When several log in at once, one that goes on for this long after a message may wait for somebody,
-/// who then has to see it. One that ends sooner says so itself.
+/// A login that goes on for this long after a message may wait for somebody, who then has to see it. One
+/// that ends sooner says so itself.
 const PATIENCE: Duration = Duration::from_secs(3);
 const LOOK: Duration = Duration::from_millis(100);
 
@@ -36,34 +36,23 @@ impl Said {
     }
 }
 
-/// Runs `script` at `target` over a [`Connection::Login`], and shows what ssh writes as it comes. Over a
-/// [`Connection::UnattendedLogin`], several of which go on at once, it shows that with the name of `host`,
-/// and only when the login takes long or succeeded; a failed one leaves it to the caller.
-pub fn run(
-    host: &str,
-    target: &Target,
-    connection: Connection,
-    script: &[String],
-) -> Result<Output> {
-    let alone = connection == Connection::Login;
-    let (prefix, patience) = if alone {
-        (String::new(), Duration::ZERO)
-    } else {
-        (format!("{host} | "), PATIENCE)
-    };
+/// Runs `script` at `target` over a login that asks nothing on the terminal, so that several can go on
+/// at once. What ssh writes is shown with the name of `host` when the login takes long, or once it
+/// succeeded; a failed one leaves it to the caller.
+pub fn unattended(host: &str, target: &Target, script: &[String]) -> Result<Output> {
+    let prefix = &format!("{host} | ");
     let said = &Mutex::new(Said::default());
     let (ended, wait) = channel::<()>();
     let output = std::thread::scope(|scope| {
-        let prefix = &prefix;
         scope.spawn(move || {
             while wait.recv_timeout(LOOK) == Err(RecvTimeoutError::Timeout) {
                 let mut said = lock(said);
-                if said.since.is_none_or(|since| since.elapsed() < patience) {
+                if said.since.is_none_or(|since| since.elapsed() < PATIENCE) {
                     continue;
                 }
                 let first = said.shown == 0;
                 said.show(prefix);
-                if first && !alone {
+                if first {
                     errln!(
                         "belay: {host} has not answered yet. If it asks for something above, belay \
                          waits up to {} minutes for it.",
@@ -77,14 +66,27 @@ pub fn run(
             said.since.get_or_insert_with(Instant::now);
             said.bytes.extend_from_slice(bytes);
         };
+        let connection = Connection::UnattendedLogin;
         let output = ssh::run_until_stopped(target, connection, script, Stderr::To(&listen));
         drop(ended);
         output
     })?;
-    if alone || !ssh::unreachable(&output) {
-        lock(said).show(&prefix);
+    if !ssh::unreachable(&output) {
+        lock(said).show(prefix);
     }
     Ok(output)
+}
+
+/// Runs `script` at `target` over a login that may ask. What ssh writes is shown as it comes, before the
+/// question that ssh asks on the terminal itself.
+pub fn attended(target: &Target, script: &[String]) -> Result<Output> {
+    let said = Mutex::new(Said::default());
+    let listen = |bytes: &[u8]| {
+        let mut said = lock(&said);
+        said.bytes.extend_from_slice(bytes);
+        said.show("");
+    };
+    ssh::run_until_stopped(target, Connection::Login, script, Stderr::To(&listen))
 }
 
 fn lock(said: &Mutex<Said>) -> MutexGuard<'_, Said> {
