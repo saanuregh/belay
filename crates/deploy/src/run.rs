@@ -9,6 +9,7 @@
 mod approve;
 mod restarts;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -22,15 +23,17 @@ use crate::interrupt;
 use crate::inventory::{self, BuildOn, Selection};
 use crate::parallel;
 use crate::reach::{self, Reached};
+use crate::report::ending::{self, Ending};
 use crate::report::{self, HostOutcome, Outcome, RestartStep};
 use crate::session::Session;
+use crate::settings::own_arguments;
 use crate::setup::Setup;
 use crate::snapshot::{self, Pinned, Snapshot};
 use crate::source::Flake;
 use crate::sudo::{self, Login};
 use crate::terminal;
 use crate::ui::errln;
-use crate::ui::progress::{self, HostJob, SessionGuard, WaveJob};
+use crate::ui::progress::{HostJob, PauseGuard, RunBlock};
 use crate::ui::{self, Palette};
 
 /// One selected host through the run.
@@ -57,12 +60,8 @@ impl HostRun {
 
     /// Settles a host on which nothing changed.
     fn untouched(&mut self, outcome: Outcome, trial: &'static str, message: String) {
-        self.settled = Some(Driven {
-            outcome,
-            trial,
-            report: None,
-            message: Some(message),
-        });
+        let details = vec![format!("{message}; nothing changed")];
+        self.settled = Some(Driven::new(outcome, trial, None, details));
     }
 
     fn failed(&self) -> bool {
@@ -116,7 +115,14 @@ impl HostRun {
             runs: runs.to_string(),
             boots: boots.to_string(),
             new: self.new.clone(),
-            message: settled.and_then(|settled| settled.message.clone()),
+            message: settled.and_then(|settled| {
+                let look = settled.look.as_ref();
+                let look = look.map(|look| format!("look: {}", look.command(&[self.name()])));
+                let parts: Vec<String> = settled.details.iter().cloned().chain(look).collect();
+                (!parts.is_empty()).then(|| parts.join("; "))
+            }),
+            details: settled.map_or_else(Vec::new, |settled| settled.details.clone()),
+            look: settled.and_then(|settled| settled.look.clone()),
         }
     }
 }
@@ -138,11 +144,7 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
     let flake = Flake::of(&global.source)?;
     let hosts = if options.pick {
         let all = inventory::all_deployable(&global.source)?;
-        terminal::pick_hosts(
-            &all,
-            "Select hosts to deploy",
-            Palette::stderr(global.color),
-        )?
+        terminal::pick_hosts(&all, "Deploy which hosts?")?
     } else {
         inventory::selected(&global.source, selection)?
     };
@@ -200,7 +202,6 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
         session.reached(&host.host.name, host.target.clone());
     }
     let out_palette = Palette::stdout(global.color);
-    let err_palette = Palette::stderr(global.color);
     let approved = if options.ask {
         Some(approve::confirm_plan(
             global,
@@ -230,7 +231,7 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
             new: None,
             settled: None,
             restart: RestartStep::Untried,
-            job: HostJob::noop(),
+            job: HostJob::default(),
         })
         .collect();
     for host in &mut runs {
@@ -247,28 +248,29 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
         let toplevels = approve::systems(global, pinned.as_ref(), approved, hooks_ran, &mut runs);
         build_all(global, toplevels, at_once, &mut runs);
     }
-    let mut progress_session = SessionGuard::start(global.color, global.json);
+    let block = RunBlock::start(runs.len(), started);
+    let width = runs.iter().map(|host| host.name().len()).max().unwrap_or(0);
+    for host in &mut runs {
+        host.job = block.add(host.name(), width);
+        if host.settled.is_some() {
+            finish_host_job(host);
+        }
+    }
     drive_waves(global, options, &session, &runner, &mut runs);
-    progress_session.finish();
+    // A styled stdout is this terminal, and the report says it all again.
+    block.finish(!out_palette.styled);
 
     let outcomes: Vec<HostOutcome> = runs.iter().map(HostRun::outcome).collect();
     let code = report::exit_code(&outcomes, interrupt::interrupted());
+    let typed = ending::repeated_options(&own_arguments());
     if global.json {
         ui::println_out(&report::summary_json(&outcomes, code));
+    } else if out_palette.styled {
+        let width = ui::terminal_width();
+        let report = ending::render(&outcomes, started.elapsed(), &typed, width, out_palette);
+        ui::print_out(&format!("\n{report}"));
     } else {
-        if out_palette.styled {
-            ui::println_out("");
-        }
-        ui::print_out(&report::render_summary_styled(&outcomes, out_palette));
-        if err_palette.styled {
-            errln!(
-                "{}",
-                err_palette.dim(&format!(
-                    "finished in {}",
-                    ui::format_duration(started.elapsed())
-                ))
-            );
-        }
+        ui::println_out(&ending::log_summary(&outcomes, started.elapsed(), &typed));
     }
     let summary = serde_json::json!({"hosts": outcomes, "exit": code});
     // A failing afterRun hook only warns.
@@ -325,8 +327,7 @@ fn drive_waves(
     runs: &mut [HostRun],
 ) {
     let out_palette = Palette::stdout(global.color);
-    let err_palette = Palette::stderr(global.color);
-    let mut earlier_failed = false;
+    let mut failed_wave: Option<i64> = None;
     let mut start = 0;
     while start < runs.len() {
         let wave = runs[start].reached.host.deploy.wave;
@@ -337,30 +338,17 @@ fn drive_waves(
                 .count();
         let hosts = &mut runs[start..end];
         start = end;
-        if interrupt::interrupted() || (earlier_failed && !options.keep_going) {
-            let why = if interrupt::interrupted() {
-                "the run was interrupted"
-            } else {
-                "an earlier wave failed"
+        if interrupt::interrupted() || (failed_wave.is_some() && !options.keep_going) {
+            let why = match failed_wave {
+                Some(failed) if !interrupt::interrupted() => format!("wave {failed} failed"),
+                _ => "the run was interrupted".to_string(),
             };
             for host in hosts.iter_mut().filter(|host| host.settled.is_none()) {
-                host.untouched(Outcome::Skipped, "skipped", why.to_string());
+                host.untouched(Outcome::Skipped, "skipped", why.clone());
+                finish_host_job(host);
             }
         } else {
-            let wave_job = WaveJob::start(wave, hosts.len());
-            if !global.json && err_palette.styled && !progress::is_active() {
-                let wave_names: Vec<&str> = hosts.iter().map(HostRun::name).collect();
-                errln!("{}", err_palette.wave_banner(wave, &wave_names));
-            }
-            for host in hosts.iter_mut() {
-                let initial = if host.settled.is_some() {
-                    "skipped"
-                } else {
-                    "queued"
-                };
-                host.job = wave_job.add_host(host.name(), initial);
-            }
-            drive_wave(options, session, runner, hosts, &wave_job);
+            drive_wave(options, session, runner, hosts);
             let mut lost: Option<String> = None;
             for host in hosts.iter_mut() {
                 restarts::restart_host(global, options, session, host, lost.as_deref());
@@ -374,15 +362,14 @@ fn drive_waves(
                 restarts::settle_host(session, host, since);
                 finish_host_job(host);
             }
-            wave_job.finish(hosts.iter().any(HostRun::failed));
         }
         for host in hosts.iter_mut() {
             let outcome = host.outcome();
             if global.json {
                 ui::println_out(&report::host_json(&outcome));
-            } else {
-                let _pause = progress::PauseGuard::acquire();
-                ui::println_out(&report::render_outcome_styled(&outcome, out_palette));
+            } else if !out_palette.styled {
+                let _pause = PauseGuard::acquire();
+                ui::println_out(&ending::log_line(&outcome));
             }
             let value = serde_json::to_value(&outcome).ok();
             // A failing afterHost hook only warns.
@@ -394,31 +381,21 @@ fn drive_waves(
             );
             session.finish(host.name());
         }
-        earlier_failed |= hosts.iter().any(HostRun::failed);
+        if hosts.iter().any(HostRun::failed) {
+            failed_wave = failed_wave.or(Some(wave));
+        }
     }
 }
 
 fn finish_host_job(host: &HostRun) {
     let outcome = host.outcome();
-    match outcome.outcome {
-        Outcome::Done => host.job.done(&outcome.trial),
-        Outcome::RestartOwed => host.job.warn("done · restart needed"),
-        Outcome::Refused | Outcome::Interrupted | Outcome::Skipped => host.job.warn(&outcome.trial),
-        Outcome::RolledBack | Outcome::BuildFailed | Outcome::NeedsHuman => {
-            host.job.fail(&outcome.trial)
-        }
-    }
+    let cause = outcome.details.first().map(String::as_str);
+    host.job.end(Ending::of(&outcome), cause);
 }
 
 /// Runs `beforeActivate` and the trial of each built host of one wave, up to `--parallel` at a
 /// time.
-fn drive_wave(
-    options: &DeployOptions,
-    session: &Session,
-    runner: &Runner,
-    hosts: &mut [HostRun],
-    wave_job: &WaveJob,
-) {
+fn drive_wave(options: &DeployOptions, session: &Session, runner: &Runner, hosts: &mut [HostRun]) {
     let ready: Vec<&mut HostRun> = hosts
         .iter_mut()
         .filter(|host| host.settled.is_none())
@@ -426,7 +403,6 @@ fn drive_wave(
     let workers = usize::try_from(options.parallel).unwrap_or(1);
     parallel::map(ready, workers, |host| {
         activate(options, session, runner, host);
-        wave_job.host_settled();
     });
 }
 
@@ -447,14 +423,14 @@ fn activate(options: &DeployOptions, session: &Session, runner: &Runner, host: &
         );
         return;
     };
-    host.job.message("running beforeActivate hooks…");
+    host.job.message("running its beforeActivate hooks");
     if let Err(error) = runner.run(
         Point::BeforeActivate,
         Some(&host.hook_host()),
         Some(&new),
         None,
     ) {
-        progress::log_stderr(&format!("belay: {}: {error}", host.name()));
+        errln!("belay: {}: {error}", host.name());
         host.untouched(Outcome::Refused, "refused", error.to_string());
         return;
     }
@@ -465,6 +441,7 @@ fn activate(options: &DeployOptions, session: &Session, runner: &Runner, host: &
         address: &host.reached.target.address,
         new: &new,
         progress: &host.job,
+        confirm_sent: Cell::new(false),
     };
     host.settled = Some(trial.drive(options.goal));
 }

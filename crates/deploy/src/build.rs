@@ -13,13 +13,13 @@ use serde::Deserialize;
 use crate::child::{self, Output, Stderr};
 use crate::error::{Error, Result};
 use crate::interrupt;
-use crate::inventory::{self, Outputs, Source};
+use crate::inventory::{self, BuildOn, Outputs, Source};
 use crate::nix_ui;
 use crate::parallel;
 use crate::reach::{Reached, Side};
 use crate::ssh::{self, Connection, Target};
-use crate::ui::ColorMode;
-use crate::ui::errln;
+use crate::ui::progress::{self, HostsStep, Step};
+use crate::ui::{self, ColorMode, Palette, errln};
 
 /// What Nix prints when a store refuses a path for its signatures.
 const SIGNATURE_ERRORS: [&str; 3] = [
@@ -121,11 +121,16 @@ pub fn evaluate_known(source: &Source, names: &[String]) -> Known {
     let stderr = if chunks.len() > 1 {
         Stderr::Forward(None)
     } else {
-        Stderr::Inherit
+        progress::nix_stderr()
     };
+    let step = Step::start(match names {
+        [name] => format!("evaluating {name}"),
+        several => format!("evaluating {} systems", several.len()),
+    });
     let results = parallel::map(chunks, EVALUATIONS, |names| {
         (names, evaluate_together(source, names, stderr))
     });
+    drop(step);
     let mut known = Known::default();
     for (names, result) in results {
         match result {
@@ -255,17 +260,7 @@ pub fn build_and_copy(
     let nix_sshopts = ssh::nix_sshopts(std::env::var("NIX_SSHOPTS").ok().as_deref());
     let (local, target): (Vec<&Reached>, Vec<&Reached>) =
         hosts().partition(|reached| reached.build.side == Side::Local);
-    for reached in hosts() {
-        let side = match reached.build.side {
-            Side::Local => "here",
-            Side::Target => "on the host",
-        };
-        errln!(
-            "belay: {}: building {side} ({})",
-            reached.host.name,
-            reached.build.reason
-        );
-    }
+    say_where(&local, &target, Palette::stderr(color));
     let lane = Lane {
         toplevels: &toplevels,
         nix_sshopts: &nix_sshopts,
@@ -275,16 +270,61 @@ pub fn build_and_copy(
         // interleaved on the same terminal).
         live_local: target.is_empty() && nix_ui::use_live_monitor(color),
     };
+    let alone_on_target = local.is_empty() && !target.is_empty();
     std::thread::scope(|scope| {
         let local = scope.spawn(|| lane.local(&local));
+        // Nix draws its own progress for the local lane.
+        let step = alone_on_target.then(|| {
+            let names = target.iter().map(|reached| reached.host.name.clone());
+            HostsStep::start("building on the hosts", "still building", names)
+        });
         let on_target = parallel::map(target, at_once, |reached| {
             let built = lane.on_target(reached, &reached.build.reason);
+            if let Some(step) = &step {
+                step.done(&reached.host.name);
+            }
             (reached.host.name.clone(), built)
         });
+        drop(step);
         results.extend(on_target);
         results.extend(child::joined(local));
         results
     })
+}
+
+/// Says where each host's system is built: all of them in one line on a terminal, with the reason only
+/// where belay chose.
+fn say_where(local: &[&Reached], target: &[&Reached], palette: Palette) {
+    if !palette.styled {
+        for reached in local.iter().chain(target) {
+            errln!(
+                "belay: {}: building {} ({})",
+                reached.host.name,
+                BuildOn::from(reached.build.side).words(),
+                reached.build.reason
+            );
+        }
+        return;
+    }
+    let sides: Vec<String> = [local, target]
+        .into_iter()
+        .filter_map(|side| {
+            let names: Vec<&str> = side.iter().map(|on| on.host.name.as_str()).collect();
+            let words = BuildOn::from(side.first()?.build.side).words();
+            Some(format!("{} {words}", names.join(", ")))
+        })
+        .collect();
+    if sides.is_empty() {
+        return;
+    }
+    errln!(
+        "{}",
+        palette.step_heading(&format!("Building {}", sides.join("; ")))
+    );
+    for reached in target.iter().filter(|reached| reached.build.chosen) {
+        let why = format!("{}: {}", reached.host.name, reached.build.reason);
+        errln!("  {}", ui::wrap_indent(&why, 2, ui::terminal_width()));
+    }
 }
 
 struct Lane<'a> {
@@ -365,9 +405,12 @@ impl Lane<'_> {
         hosts: &[&Reached],
         is_built: impl Fn(&str) -> Result<()> + Sync,
     ) -> BTreeMap<String, Result<Built>> {
+        let names = hosts.iter().map(|reached| reached.host.name.clone());
+        let step = HostsStep::start("copying systems", "still copying", names);
         parallel::map(hosts.to_vec(), self.at_once, |reached| {
             let name = &reached.host.name;
             let copied = is_built(name).and_then(|()| self.copy(reached));
+            step.done(name);
             (name.clone(), copied)
         })
         .into_iter()

@@ -166,8 +166,8 @@ fn help_version_and_completions() {
     let overview = render_help(None, true, Palette::plain());
     assert!(overview.contains("belay deploy"), "{overview}");
     assert!(overview.contains("belay switch"), "{overview}");
-    assert!(overview.contains("belay generations"), "{overview}");
-    assert!(overview.contains("belay check"), "{overview}");
+    assert!(overview.contains("The fleet:"), "{overview}");
+    assert!(!overview.contains("Commands:"), "{overview}");
     assert!(!overview.contains('\x1b'));
     let styled_help = render_help(Some("deploy"), true, Palette::styled());
     assert!(styled_help.contains('\x1b'));
@@ -179,7 +179,7 @@ fn help_version_and_completions() {
 
 #[test]
 fn command_mistakes() {
-    assert!(usage_error("").contains("usage"));
+    assert!(usage_error("--json").contains("no command given"));
     assert!(usage_error("frobnicate").contains("frobnicate"));
     assert!(usage_error("plan --bogus").contains("--bogus"));
     usage_error("plan --all gw");
@@ -478,17 +478,41 @@ fn pick_options_and_conflicts() {
 }
 
 #[test]
-fn cli_usage_errors_carry_miette_token_spans() {
-    let err = run("deploy gw --parralel 2").unwrap_err();
-    let styled = err.render(Palette::styled());
-    assert!(styled.contains("belay deploy gw --parralel 2"), "{styled}");
-    assert!(styled.contains("unknown option"), "{styled}");
-    assert!(styled.contains("did you mean `--parallel`?"), "{styled}");
-
-    let cmd_err = run("deply gw").unwrap_err();
-    let cmd_styled = cmd_err.render(Palette::styled());
-    assert!(cmd_styled.contains("belay deply gw"), "{cmd_styled}");
-    assert!(cmd_styled.contains("unknown command"), "{cmd_styled}");
+fn a_usage_error_marks_the_argument_and_names_the_help_to_read() {
+    let told = |line: &str| {
+        let text = run(line).unwrap_err().render(Palette::styled());
+        console::strip_ansi_codes(&text).into_owned()
+    };
+    assert_eq!(
+        told("deploy gw --parralel 2"),
+        "\
+✗ unknown option `--parralel`
+  belay deploy gw --parralel 2
+                  ^^^^^^^^^^
+  hint: did you mean `--parallel`?
+  see: belay deploy --help
+"
+    );
+    assert_eq!(
+        told("deply gw"),
+        "\
+✗ unknown command `deply`
+  belay deply gw
+        ^^^^^
+  hint: did you mean `belay deploy`?
+  see: belay --help
+"
+    );
+    // Another command's option.
+    assert_eq!(
+        told("plan gw --pick"),
+        "\
+✗ `belay plan` takes no `--pick`
+  belay plan gw --pick
+                ^^^^^^
+  see: belay plan --help
+"
+    );
 }
 
 #[test]

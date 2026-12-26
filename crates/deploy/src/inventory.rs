@@ -12,9 +12,10 @@ use std::process::Command;
 use belay_protocol::PROTOCOL;
 use serde::{Deserialize, Serialize};
 
-use crate::child::{self, Stderr};
+use crate::child;
 use crate::error::{Error, Result};
 use crate::settings::{locked_belay, own_arguments, unreadable};
+use crate::ui::progress::{self, Step};
 
 /// `belay.bootCheck.timeout`'s default, for an engine module that does not declare it.
 const DEFAULT_BOOT_CHECK_TIMEOUT: u64 = 300;
@@ -73,6 +74,17 @@ pub enum BuildOn {
     Auto,
     Local,
     Target,
+}
+
+impl BuildOn {
+    /// Where that is, seen from the operator.
+    pub fn words(self) -> &'static str {
+        match self {
+            BuildOn::Auto => "auto",
+            BuildOn::Local => "here",
+            BuildOn::Target => "on the host",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,7 +292,9 @@ pub fn evaluate(source: &Source, names: Option<&[String]>) -> Result<Inventory> 
     let argv = eval_command(source, names);
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
-    let output = child::capture(command, "nix eval", None, Stderr::Inherit)?;
+    let step = Step::start("evaluating the hosts");
+    let output = child::capture(command, "nix eval", None, progress::nix_stderr())?;
+    drop(step);
     if !output.success() {
         return Err(Error::failed(format!(
             "`nix eval` of the host configurations failed ({}); its messages are above",

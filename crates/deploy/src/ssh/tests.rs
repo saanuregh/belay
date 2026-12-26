@@ -149,3 +149,14 @@ fn output_tells_an_unreachable_host_from_a_failed_command() {
     assert!(unreachable(&output(Some(UNREACHABLE))));
     assert!(!output(None).success());
 }
+
+#[test]
+fn the_reason_is_what_ssh_said_last_without_the_address() {
+    let refused = "Warning: x\r\nssh: connect to host gw port 22: Connection refused\r\n";
+    assert_eq!(reason(refused), "Connection refused");
+    assert_eq!(
+        reason("root@gw: Permission denied (publickey).\n"),
+        "root@gw: Permission denied (publickey)."
+    );
+    assert_eq!(reason(""), "ssh gave no reason");
+}

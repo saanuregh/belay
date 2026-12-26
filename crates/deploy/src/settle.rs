@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use belay_protocol::CheckStatus;
 
-use crate::drive::not_passing;
+use crate::drive::words::not_passing;
 use crate::engine;
 use crate::interrupt;
 use crate::inventory::Host;

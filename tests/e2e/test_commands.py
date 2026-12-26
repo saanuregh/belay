@@ -41,7 +41,7 @@ class Status(unittest.TestCase):
         self.assertEqual(
             [line.split()[0] for line in lines[1:]], ["canary", "web-1", "gw"]
         )
-        self.assertIn("switch in progress: awaiting-confirm, 120 s left", lines[1])
+        self.assertIn("on trial: waiting for confirm · rolls back in 2m 00s", lines[1])
         self.assertIn("not on belay yet", lines[2])
         self.assertNotIn(TRIAL_ID, run.out)
         self.assertEqual(sudo_calls(run), [])
@@ -101,9 +101,10 @@ class Status(unittest.TestCase):
     def test_an_unreachable_host_fails_the_status_and_hides_no_other(self):
         run = belay("status", fixture=hosts(web_2={"unreachable": True}))
         self.assertEqual(run.code, 1, run.err)
-        self.assertIn("cannot reach web-2", run.err)
         lines = {line.split()[0]: line for line in run.out.splitlines()}
-        self.assertTrue(lines["web-2"].endswith("unreachable"), run.out)
+        self.assertTrue(
+            lines["web-2"].endswith("unreachable: Connection refused"), run.out
+        )
         self.assertIn("gw", lines)
 
 
@@ -173,7 +174,7 @@ class Rollback(unittest.TestCase):
         [(_, _, command, call)] = engine_calls(run, "rollback")
         self.assertEqual(command[0], f"{new('web-1')}/bin/belay-host")
         self.assertIn("ControlPath=none", call["options"])
-        self.assertIn("/nix/store/r", run.out)
+        self.assertIn("rolled back; runs the old system", run.out)
 
     def test_a_degraded_rollback_needs_a_human(self):
         fixture = pending("web-1")
@@ -216,6 +217,16 @@ class Exec(unittest.TestCase):
         self.assertEqual(sudo_calls(run), [])
         self.assertEqual(run.argv("pw"), [])
         self.assertIn("failing on purpose", run.err)
+        self.assertNotIn("▸", run.err)
+
+    def test_names_each_of_several_hosts_beside_the_output(self):
+        run = belay("exec", "web-1", "web-2", "--", "fail", "5", fixture=hosts())
+        self.assertEqual(run.code, 5, run.err)
+        self.assertEqual(run.out, "")
+        said = [line for line in run.err.splitlines() if "web-" in line]
+        self.assertEqual(
+            said, ["▸ web-1", "✗ web-1 exited 5", "▸ web-2", "✗ web-2 exited 5"]
+        )
 
 
 class Check(unittest.TestCase):

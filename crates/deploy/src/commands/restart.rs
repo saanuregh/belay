@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::{contact, selected};
 use crate::cli::{Global, RestartOptions};
-use crate::drive::runs_and_boots;
+use crate::drive::words;
 use crate::engine;
 use crate::error::{Error, Result};
 use crate::interrupt;
@@ -18,7 +18,7 @@ use crate::settle;
 use crate::setup::OnDemand;
 use crate::terminal;
 use crate::ui::errln;
-use crate::ui::progress::{HostJob, SessionGuard};
+use crate::ui::progress::HostJob;
 use crate::ui::{self, Palette};
 
 /// How `belay restart` left one host.
@@ -99,43 +99,37 @@ impl Ended {
 
     fn line(&self, host: &str, palette: Palette) -> String {
         let message = self.message.as_deref().unwrap_or_default();
-        let state = self.report.as_ref().map(runs_and_boots).unwrap_or_default();
+        let state = self
+            .report
+            .as_ref()
+            .map(|report| format!("; {}", words::state(report)))
+            .unwrap_or_default();
         let (mark, text) = match self.status {
-            Status::NotNeeded => (palette.check_mark(), palette.dim("no restart needed")),
+            Status::NotNeeded => (palette.check_mark(), "no restart needed".to_string()),
             Status::Done => {
                 let note = if message.is_empty() {
                     String::new()
                 } else {
                     format!("; {message}")
                 };
-                (
-                    palette.check_mark(),
-                    format!("{}: {state}{note}", palette.ok("restart done")),
-                )
+                (palette.check_mark(), format!("restarted{state}{note}"))
             }
-            Status::Refused => (
-                palette.warn_mark(),
-                format!("{}; the restart is still needed", palette.warn(message)),
-            ),
-            Status::Unavailable => (palette.cross_mark(), palette.err(message)),
+            Status::Refused => (palette.warn_mark(), format!("restart needed; {message}")),
+            Status::Unavailable => (palette.warn_mark(), format!("refused; {message}")),
             Status::NeedsHuman => (
                 palette.cross_mark(),
-                format!("{}; see `belay status {host}`", palette.err(message)),
+                format!(
+                    "needs a human; {message}{state}; no timer undoes this; look: belay status \
+                     {host} -v"
+                ),
             ),
             Status::Interrupted => (
                 palette.warn_mark(),
-                format!("{}; see `belay status {host}`", palette.warn(message)),
+                format!("interrupted; {message}; look: belay status {host} -v"),
             ),
-            Status::Skipped => (
-                palette.dim("–"),
-                palette.dim(&format!("not restarted: {message}")),
-            ),
+            Status::Skipped => (palette.idle_mark(), format!("skipped; {message}")),
         };
-        if palette.styled {
-            format!("{mark} {}: {text}", palette.bold(host))
-        } else {
-            format!("{host}: {text}")
-        }
+        ui::host_line(palette, &mark, host, &text)
     }
 }
 
@@ -153,11 +147,7 @@ pub fn restart(global: &Global, selection: &Selection, options: &RestartOptions)
     let on_demand = OnDemand::new(&global.source);
     let hosts = if options.pick {
         let all = inventory::all_deployable(&global.source)?;
-        terminal::pick_hosts(
-            &all,
-            "Select hosts to restart",
-            Palette::stderr(global.color),
-        )?
+        terminal::pick_hosts(&all, "Restart which hosts?")?
     } else {
         selected(global, selection)?
     };
@@ -218,8 +208,7 @@ fn restart_one(global: &Global, on_demand: &OnDemand, host: &Host) -> Ended {
     if let Some(why) = restart::unprotected(report.boot.as_ref()) {
         errln!("belay: {name}: warning: {why}");
     }
-    let _progress = SessionGuard::start(global.color, global.json);
-    let job = HostJob::standalone(name, "restarting…");
+    let job = HostJob::alone(name, "restarting");
     let ended = match restart::restart(&session, host, engine::CURRENT, &report, &job) {
         Restarted::Done(report) => {
             let warning = settle::wait(&session, host, Instant::now(), &job);

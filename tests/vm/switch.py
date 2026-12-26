@@ -11,7 +11,9 @@ with subtest("a switch asks for one password, and the new system stays"):
     status, output = switch(one, PASSWORD)
     assert status == 0, (status, output)
     assert output.count("password for ops") == 1, output
-    assert f"switched to {one}" in output and "no restart needed" in output, output
+    assert "switched to generation" in output, output
+    assert "no restart needed" in output, output
+    assert "to go back to generation" in output, output
     assert "activating the configuration" in output, output
     expect_state(one, one)
     assert last_trial()["confirm"] == "self", last_trial()
@@ -57,10 +59,10 @@ with subtest("--ask changes nothing without a yes"):
     )
     assert status == 3 and "terminal" in output, (status, output)
 
-with subtest("a failed switch is undone and says how to switch without belay"):
+with subtest("a failed switch is rolled back and says how to switch without belay"):
     status, output = switch(broken, PASSWORD)
     assert status == 1, (status, output)
-    assert f"undone: {one} runs again" in output, output
+    assert "rolled back: generation" in output, output
     assert f"sudo nixos-rebuild switch --flake '{FLAKE}#machine' --impure" in output, (
         output
     )
@@ -86,7 +88,7 @@ with subtest("Ctrl-C during the activation goes back to the old system"):
         slow, PASSWORD, {"wait": "activating the configuration", "send": CTRL_C}
     )
     assert status == 130, (status, output)
-    assert f"undone: {one} runs again" in output, output
+    assert "rolled back: generation" in output, output
     assert "nixos-rebuild" not in output, output
     expect_state(one, one)
     wait_until_settled()

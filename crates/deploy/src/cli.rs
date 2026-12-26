@@ -210,8 +210,26 @@ pub fn extract_color_os(raw_args: &[OsString]) -> ColorMode {
     extract_color(&lossy)
 }
 
+/// Whether belay's own arguments ask for `--json`, also when they cannot be parsed.
+pub fn asks_for_json(raw_args: &[OsString]) -> bool {
+    raw_args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--json")
+}
+
 /// Parses the arguments after the program name. `here` is this machine's name when it is on belay.
 pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
+    parse_command(args, here).map_err(|error| {
+        let help = match grammar::subcommand(args) {
+            Some(command) => format!("belay {command} --help"),
+            None => "belay --help".to_string(),
+        };
+        error.with_see(help)
+    })
+}
+
+fn parse_command(args: &[String], here: Option<&str>) -> Result<Cli> {
     for arg in args.iter().take_while(|a| a.as_str() != "--") {
         if let Some((flag, _)) = arg.split_once('=')
             && is_valueless_long_flag(flag)
@@ -266,9 +284,7 @@ pub fn parse(args: &[String], here: Option<&str>) -> Result<Cli> {
         color: raw.color.map_or(ColorMode::Auto, ColorMode::from),
     };
     let Some(sub) = raw.command else {
-        return Err(Error::usage(
-            "no command given; see the usage with `belay --help`",
-        ));
+        return Err(Error::usage("no command given"));
     };
 
     let command = finalize(sub, &global, here, has_double_dash)?;

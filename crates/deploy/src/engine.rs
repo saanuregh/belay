@@ -1,6 +1,6 @@
 //! Calls to a host's engine, `<system>/bin/belay-host … --json`, and reading its report.
 
-use belay_protocol::{Report, RestartReport};
+use belay_protocol::{Phase, Report, RestartReport, TrialReport};
 
 use crate::child::{Output, Stderr};
 use crate::error::Result;
@@ -67,6 +67,14 @@ pub fn harmless(report: Report) -> Report {
     };
     clean(&mut value);
     serde_json::from_value(value).unwrap_or(report)
+}
+
+/// The host's newest trial while it is neither kept nor rolled back.
+pub fn open_trial(report: &Report) -> Option<&TrialReport> {
+    report
+        .trial
+        .as_ref()
+        .filter(|trial| !matches!(trial.phase, Phase::Confirmed | Phase::RolledBack))
 }
 
 /// Whether the engine reports a restart the running system owes.

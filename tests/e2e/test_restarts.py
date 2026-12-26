@@ -5,7 +5,7 @@
 import json
 import unittest
 
-from harness import answer, belay, deploying, engine, engine_calls, new, summary
+from harness import answer, belay, deploying, ended, engine, engine_calls, new
 
 PROTECTED = {"protection": "oneshot", "resolved_from": "auto", "armed": True}
 
@@ -27,7 +27,7 @@ class Deploy(unittest.TestCase):
             run = belay("deploy", "web-1", *args, fixture=fixture)
             self.assertEqual(run.code, 0, run.err)
             self.assertEqual(engine_calls(run, "restart"), [])
-            self.assertEqual(summary(run)["web-1"][3], "needed")
+            self.assertEqual(ended(run)["web-1"].word, "restart needed")
             self.assertIn("kernel", run.out)
 
     def test_auto_refuses_an_unprotected_restart(self):
@@ -36,7 +36,7 @@ class Deploy(unittest.TestCase):
         run = belay("deploy", "web-1", "--restart", "auto", fixture=fixture)
         self.assertEqual(run.code, 0, run.err)
         self.assertEqual(engine_calls(run, "restart"), [])
-        self.assertEqual(summary(run)["web-1"][3], "needed")
+        self.assertEqual(ended(run)["web-1"].word, "restart needed")
         self.assertIn("not protected", run.out)
 
     def test_auto_restarts_a_protected_host_and_waits_for_the_boot_check(self):
@@ -66,7 +66,7 @@ class Deploy(unittest.TestCase):
         )
         self.assertEqual(run.code, 0, run.err)
         self.assertEqual(len(engine_calls(run, "restart")), 1)
-        self.assertEqual(summary(run)["web-1"][3], "done")
+        self.assertEqual(ended(run)["web-1"].said, "restarted")
 
     def test_a_restart_that_fell_back_to_the_old_system_needs_a_human(self):
         protected = {"protection": "oneshot", "resolved_from": "auto", "armed": True}
@@ -86,7 +86,7 @@ class Deploy(unittest.TestCase):
             "deploy", "web-1", "--restart", "auto", fixture=deploying(web_1=fake)
         )
         self.assertEqual(run.code, 4, run.err)
-        self.assertEqual(summary(run)["web-1"][3], "failed")
+        self.assertEqual(ended(run)["web-1"].word, "needs a human")
         self.assertIn("not the new system", run.out)
 
     def test_a_host_that_did_not_come_back_holds_its_waves_other_restarts(self):
@@ -99,7 +99,7 @@ class Deploy(unittest.TestCase):
         run = belay("deploy", "@web", "--restart", "auto", fixture=deploying(**fakes))
         self.assertEqual(run.code, 4, run.err)
         self.assertEqual([a for a, *_ in engine_calls(run, "restart")], ["web-1"])
-        self.assertEqual(summary(run)["web-2"][3], "needed")
+        self.assertEqual(ended(run)["web-2"].word, "restart needed")
         self.assertIn("web-1 did not come back", run.out)
 
     def test_an_explicit_none_is_restarted_by_auto(self):
@@ -152,7 +152,7 @@ class Command(unittest.TestCase):
             command, ["/run/current-system/bin/belay-host", "restart", "--json"]
         )
         self.assertEqual(call["stdin"], "pw-web-1\n")
-        self.assertIn("done", run.out)
+        self.assertIn("web-1: restarted", run.out)
 
     def test_a_restart_owed_to_a_committed_default_expects_that_default(self):
         # A kernel change committed without protection: the default is the new system.
@@ -174,7 +174,7 @@ class Command(unittest.TestCase):
         ]
         run = belay("restart", "web-1", fixture=fixture)
         self.assertEqual(run.code, 0, run.out + run.err)
-        self.assertIn("restart done", run.out)
+        self.assertIn("web-1: restarted", run.out)
 
     def test_several_hosts_read_the_settings_once(self):
         fixture = deploying()

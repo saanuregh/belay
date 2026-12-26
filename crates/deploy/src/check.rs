@@ -15,6 +15,7 @@ use crate::error::{Error, Result};
 use crate::interrupt;
 use crate::inventory::{self, Host, Selection};
 use crate::reach::{self, Contacts, ENGINE};
+use crate::report::word;
 use crate::root;
 use crate::setup::OnDemand;
 use crate::ssh::Connection;
@@ -166,70 +167,40 @@ fn not_checked_json(host: &str, error: &Error) -> String {
 
 pub fn render_host_checks(host: &str, report: &Report, palette: Palette) -> String {
     if let Some(refusal) = &report.refusal {
-        return format!(
-            "{}: {} ({})\n",
-            palette.bold(host),
-            palette.warn("busy"),
-            refusal.output.trim()
-        );
+        return format!("{}: busy ({})\n", palette.bold(host), refusal.output.trim());
     }
     let checks = report.checks.as_deref().unwrap_or_default();
     if checks.is_empty() {
-        return format!(
-            "{}: {}\n",
-            palette.bold(host),
-            palette.dim("no health checks declared")
-        );
+        return format!("{}: no health checks declared\n", palette.bold(host));
     }
     let passed = checks
         .iter()
         .filter(|check| check.state == CheckStatus::Passed)
         .count();
-    let summary = format!("{passed}/{} passed", checks.len());
-    let summary_styled = if passed == checks.len() {
-        palette.ok(&summary)
-    } else if checks.iter().any(|c| c.state == CheckStatus::Failed) {
-        palette.err(&summary)
-    } else {
-        palette.warn(&summary)
-    };
     let rows: Vec<Vec<String>> = checks
         .iter()
         .map(|check| check_row(check, palette))
         .collect();
-    let mut out = format!("{}  ({})\n", palette.bold(host), summary_styled);
+    let mut out = format!(
+        "{}  ({passed}/{} passed)\n",
+        palette.bold(host),
+        checks.len()
+    );
     out.push_str(&ui::table(
         palette,
         &["check", "state", "unit", "details"],
         &rows,
+        &["unit"],
     ));
     out
 }
 
 fn check_row(check: &CheckReport, palette: Palette) -> Vec<String> {
-    let state = match check.state {
-        CheckStatus::Passed => {
-            if palette.styled {
-                format!("{} {}", palette.check_mark(), palette.ok("passed"))
-            } else {
-                "passed".to_string()
-            }
-        }
-        CheckStatus::Pending => {
-            if palette.styled {
-                format!("{} {}", palette.warn_mark(), palette.warn("pending"))
-            } else {
-                "pending".to_string()
-            }
-        }
-        CheckStatus::Failed => {
-            if palette.styled {
-                format!("{} {}", palette.cross_mark(), palette.err("failed"))
-            } else {
-                "failed".to_string()
-            }
-        }
-        CheckStatus::Unknown => "unknown".to_string(),
+    let mark = match check.state {
+        CheckStatus::Passed => palette.check_mark(),
+        CheckStatus::Pending => palette.warn_mark(),
+        CheckStatus::Failed => palette.cross_mark(),
+        CheckStatus::Unknown => palette.idle_mark(),
     };
     let details = check
         .message
@@ -238,8 +209,8 @@ fn check_row(check: &CheckReport, palette: Palette) -> Vec<String> {
         .unwrap_or_default();
     vec![
         palette.bold(&check.name),
-        state,
-        palette.dim(&check.unit),
+        palette.marked(&mark, &word(&check.state)),
+        check.unit.clone(),
         details,
     ]
 }

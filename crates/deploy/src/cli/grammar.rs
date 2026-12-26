@@ -1,7 +1,6 @@
 //! `usage-rs` declarative CLI grammar for `belay`: single source of truth for parsing,
 //! short/long help, dynamic shell completions (`__complete_word__`), and KDL spec (`__usage_spec__`).
 
-use std::collections::BTreeSet;
 use std::ffi::OsStr;
 
 use usage_rs::completion::Completion;
@@ -25,35 +24,27 @@ fn command_names() -> Vec<&'static str> {
     names
 }
 
-/// Whether `word` matches any declared subcommand or alias in `RawCli`'s grammar.
-fn is_known_subcommand(word: &str) -> bool {
-    if word == "help" {
-        return true;
-    }
-    RawCli::command()
-        .subcommands
-        .iter()
-        .any(|sub| sub.name == word || sub.aliases.contains(&word))
+/// The first of belay's own words in `args` that is a command.
+pub(super) fn subcommand(args: &[String]) -> Option<&'static str> {
+    let commands = RawCli::command().subcommands;
+    args.iter().take_while(|arg| *arg != "--").find_map(|arg| {
+        let known =
+            |sub: &&&UsageCommand<'static>| sub.name == arg || sub.aliases.contains(&arg.as_str());
+        commands.iter().find(known).map(|sub| sub.name)
+    })
 }
 
-/// Collects every declared `--flag` across the root and all subcommands from `RawCli`'s grammar.
-fn known_long_options() -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    fn visit(cmd: &UsageCommand<'static>, out: &mut BTreeSet<String>) {
-        for flag in cmd.flags {
-            for long in flag.longs {
-                out.insert(format!("--{long}"));
-            }
-        }
-        for sub in cmd.subcommands {
-            visit(sub, out);
-        }
-    }
-    visit(RawCli::command(), &mut seen);
-    for builtin in ["--help", "--version"] {
-        seen.insert(builtin.to_string());
-    }
-    seen.into_iter().collect()
+/// Every `--flag` of `belay` itself and of those of its subcommands that `wanted` names.
+fn long_options(wanted: impl Fn(&str) -> bool) -> Vec<String> {
+    let root = RawCli::command();
+    let wanted = root.subcommands.iter().filter(|sub| wanted(sub.name));
+    let flags = std::iter::once(&root)
+        .chain(wanted)
+        .flat_map(|command| command.flags)
+        .flat_map(|flag| flag.longs)
+        .map(|long| format!("--{long}"));
+    let builtin = ["--help", "--version"].map(String::from);
+    flags.chain(builtin).collect()
 }
 
 /// Whether `--flag` is a declared boolean/count/action flag that takes no `=VALUE` argument.
@@ -153,7 +144,12 @@ impl From<RawBuildOn> for BuildOn {
     repository = "https://github.com/saanuregh/belay",
     unknown_flags = "error",
     completion,
-    after_help = "Examples:\n  belay switch --ask\n  belay generations\n  belay check\n  belay status -w\n  belay plan --diff --all\n  belay deploy @web --parallel 2 --ask\n  belay deploy --pick\n\nSEL is a host name, a glob (`*`, `?`), or `@tag`. Without --flake, belay uses BELAY_FLAKE, else the flake in this folder or above."
+    subcommand_help_heading = "Other",
+    after_help = "SEL is a host name, a glob (`*`, `?`), or `@tag`. Without --flake, belay uses BELAY_FLAKE, else the flake in this folder or above.",
+    example("belay switch --ask", header = "Try a new system on this machine, after a look at what changes"),
+    example("belay plan --all --diff", header = "What a deploy would do"),
+    example("belay deploy @web --parallel 2", header = "Deploy the hosts tagged web, two at a time"),
+    example("belay status -w", header = "Watch every machine")
 )]
 pub(super) struct RawCli {
     /// Flake reference (overrides BELAY_FLAKE and current folder)
@@ -177,7 +173,7 @@ pub(super) struct RawCli {
     pub(super) non_interactive: bool,
 
     /// Control ANSI colors (respects NO_COLOR)
-    #[usage(long, global, value_enum)]
+    #[usage(long, global, value_enum, value_name = "WHEN")]
     pub(super) color: Option<RawColor>,
 
     /// Show more detail (e.g. in status)
@@ -191,29 +187,124 @@ pub(super) struct RawCli {
 #[derive(Debug, Subcommands)]
 pub(super) enum RawCommand {
     /// Build, diff packages, and switch this machine in a trial
+    #[usage(
+        help_heading = "This machine",
+        display_order = 1,
+        example("belay switch --ask", header = "See what changes, then decide"),
+        example(
+            "belay switch --goal boot",
+            header = "Use the new system only from the next boot on"
+        )
+    )]
     Switch(RawSwitch),
     /// Build this machine's system, or build and copy closures to other hosts
+    #[usage(
+        help_heading = "This machine, or the hosts you name",
+        display_order = 4,
+        example(
+            "belay build",
+            header = "Build this machine's system and show what changes"
+        ),
+        example(
+            "belay build @web",
+            header = "Build and copy ahead of a deploy; nothing switches"
+        )
+    )]
     Build(RawBuild),
     /// Undo a running trial, go back a generation here, or roll back a host
+    #[usage(
+        help_heading = "This machine, or the hosts you name",
+        display_order = 6,
+        example(
+            "belay rollback",
+            header = "Undo the switch that runs here, or go back a generation"
+        ),
+        example("belay rollback --pick", header = "Choose the generation"),
+        example("belay rollback web-1", header = "Undo the trial that runs on a host")
+    )]
     Rollback(RawRollback),
     /// List this machine's NixOS system generations
+    #[usage(help_heading = "This machine", display_order = 2)]
     Generations(RawEmpty),
     /// Show what runs and boots next, and what needs attention
+    #[usage(
+        help_heading = "This machine, or the hosts you name",
+        display_order = 3,
+        example("belay status", header = "Every machine"),
+        example(
+            "belay status web-1 -v",
+            header = "One host, with its last switch and checks"
+        )
+    )]
     Status(RawStatus),
     /// Run declared health checks on this machine or remote hosts
+    #[usage(
+        help_heading = "This machine, or the hosts you name",
+        display_order = 5,
+        example("belay check @web", header = "Run the checks of the hosts tagged web")
+    )]
     Check(RawSelectAll),
     /// Preview waves, changes, build side, and boot protection
+    #[usage(
+        help_heading = "The fleet",
+        display_order = 7,
+        example("belay plan --all", header = "What a deploy would change"),
+        example("belay plan web-1 --diff", header = "With the packages that change")
+    )]
     Plan(RawPlan),
     /// Build, copy, try, confirm or roll back wave by wave
+    #[usage(
+        help_heading = "The fleet",
+        display_order = 8,
+        example("belay deploy --all --ask", header = "Show the plan and ask first"),
+        example(
+            "belay deploy @web --parallel 2",
+            header = "Two hosts of a wave at a time"
+        ),
+        example(
+            "belay deploy web-1 --goal boot",
+            header = "Use the new system only from the next boot on"
+        )
+    )]
     Deploy(RawDeploy),
     /// Perform a protected restart on selected hosts
+    #[usage(
+        help_heading = "The fleet",
+        display_order = 9,
+        example(
+            "belay restart web-1",
+            header = "Restart one host and wait until it is back"
+        ),
+        example(
+            "belay restart --all",
+            header = "Every host that needs it, one after another"
+        )
+    )]
     Restart(RawRestartCmd),
     /// Confirm a trial awaiting confirmation over a fresh login
+    #[usage(
+        help_heading = "The fleet",
+        display_order = 10,
+        example("belay confirm web-1", header = "Keep the system that is on trial")
+    )]
     Confirm(RawConfirm),
     /// Run a command on hosts (uses BELAY_SESSION inside hooks)
+    #[usage(
+        help_heading = "The fleet",
+        display_order = 11,
+        example("belay exec web-1 -- uptime"),
+        example(
+            "belay exec @web --sudo -- systemctl restart nginx",
+            header = "As root"
+        )
+    )]
     Exec(RawExec),
     /// Print or install dynamic shell completions
-    #[usage(visible_alias = "completion")]
+    #[usage(
+        help_heading = "Other",
+        display_order = 12,
+        visible_alias = "completion"
+    )]
     Completions(Completion),
 }
 
@@ -223,7 +314,7 @@ pub(super) struct RawEmpty {}
 #[derive(Debug, Args)]
 pub(super) struct RawSwitch {
     /// Activate now (default) or only from the next boot
-    #[usage(long, value_enum)]
+    #[usage(long, value_enum, value_name = "GOAL")]
     pub(super) goal: Option<RawGoal>,
     /// Ask for confirmation after showing the package diff
     #[usage(long)]
@@ -329,7 +420,7 @@ pub(super) struct RawDeploy {
     #[usage(long)]
     pub(super) ask: bool,
     /// Override every host's belay.deploy.restart.when
-    #[usage(long, value_enum)]
+    #[usage(long, value_enum, value_name = "WHEN")]
     pub(super) restart: Option<RawRestart>,
     /// Drive up to N hosts per wave at once (default: 1)
     #[usage(long, value_name = "N")]
@@ -338,13 +429,13 @@ pub(super) struct RawDeploy {
     #[usage(long)]
     pub(super) keep_going: bool,
     /// Override where systems are built
-    #[usage(long, value_enum)]
+    #[usage(long, value_enum, value_name = "WHERE")]
     pub(super) build_on: Option<RawBuildOn>,
     /// Use ADDR for HOST instead of its configured addresses (repeatable)
     #[usage(long, value_name = "HOST=ADDR")]
     pub(super) address: Vec<String>,
     /// Activate now (default) or stage/keep for the next boot only
-    #[usage(long, value_enum)]
+    #[usage(long, value_enum, value_name = "GOAL")]
     pub(super) goal: Option<RawGoal>,
     /// Host names, globs (`web-*`), or `@tags`
     #[usage(arg, value_name = "SEL", complete = super::complete::complete_selectors)]
@@ -398,7 +489,7 @@ pub(super) fn extract_color(args: &[String]) -> ColorMode {
 }
 
 /// Converts a `usage-rs` parse error into `belay`'s structured `Error` with exit code 2,
-/// `miette` CLI token spans, and typo suggestions.
+/// the argument at fault, and typo suggestions.
 pub(super) fn translate_error(
     args: &[String],
     argv: &[&OsStr],
@@ -408,47 +499,42 @@ pub(super) fn translate_error(
         usage_rs::Error::UnknownFlag { token } => {
             let raw = String::from_utf8_lossy(token);
             let flag = raw.split_once('=').map_or(raw.as_ref(), |(f, _)| f);
+            let command = subcommand(args);
+            if let Some(command) = command
+                && long_options(|_| true).iter().any(|known| known == flag)
+            {
+                let error = Error::usage(format!("`belay {command}` takes no `{flag}`"));
+                return mark_argument(error, args, &raw);
+            }
             let mut error = Error::usage(format!("unknown option `{raw}`"));
-            let options = known_long_options();
+            let options = long_options(|name| command.is_none_or(|command| command == name));
             let refs: Vec<&str> = options.iter().map(String::as_str).collect();
             if let Some(close) = ui::suggest(flag, &refs) {
                 error = error.with_hint(format!("did you mean `{close}`?"));
             }
-            attach_cli_span(error, args, &raw, "unknown option")
+            mark_argument(error, args, &raw)
         }
         usage_rs::Error::UnexpectedArg { token } => {
             let word = String::from_utf8_lossy(token);
-            let has_known_sub = args
-                .iter()
-                .take_while(|a| a.as_str() != "--")
-                .any(|a| is_known_subcommand(a));
-            if !has_known_sub {
+            if subcommand(args).is_none() && !args.iter().any(|arg| arg == "help") {
                 let mut error = Error::usage(format!("unknown command `{word}`"));
                 let commands = command_names();
                 if let Some(close) = ui::suggest(&word, &commands) {
                     error = error.with_hint(format!("did you mean `belay {close}`?"));
                 }
-                return attach_cli_span(error, args, &word, "unknown command");
+                return mark_argument(error, args, &word);
             }
-            attach_cli_span(
-                diagnostic_error(argv, err),
-                args,
-                &word,
-                "unexpected argument",
-            )
+            mark_argument(diagnostic_error(argv, err), args, &word)
         }
-        usage_rs::Error::InvalidValue(invalid) => attach_cli_span(
-            diagnostic_error(argv, err),
-            args,
-            &invalid.value,
-            "invalid value",
-        ),
+        usage_rs::Error::InvalidValue(invalid) => {
+            mark_argument(diagnostic_error(argv, err), args, &invalid.value)
+        }
         _ => diagnostic_error(argv, err),
     }
 }
 
-/// Highlights the offending argument token in `belay <args...>` for `miette`'s graphical output.
-fn attach_cli_span(error: Error, args: &[String], needle: &str, label: &str) -> Error {
+/// Marks the argument `needle`, or the option with that value, in the command line.
+fn mark_argument(error: Error, args: &[String], needle: &str) -> Error {
     if needle.is_empty() {
         return error;
     }
@@ -456,13 +542,13 @@ fn attach_cli_span(error: Error, args: &[String], needle: &str, label: &str) -> 
     let mut offset = "belay ".len();
     for arg in args {
         if arg == needle {
-            return error.with_span(cmdline, offset, arg.len(), label);
+            return error.with_argument(cmdline, offset, arg.len());
         }
         if let Some((_, val)) = arg.split_once('=')
             && val == needle
         {
             let val_offset = offset + arg.len() - val.len();
-            return error.with_span(cmdline, val_offset, val.len(), label);
+            return error.with_argument(cmdline, val_offset, val.len());
         }
         offset += arg.len() + 1;
     }

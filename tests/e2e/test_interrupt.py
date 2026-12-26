@@ -13,12 +13,12 @@ from harness import (
     ctrl_c,
     deploying,
     during,
+    ended,
     engine,
     engine_calls,
     is_engine,
     rolled_back,
     settings,
-    summary,
     trial,
 )
 
@@ -40,7 +40,9 @@ class Interrupt(unittest.TestCase):
         )
         self.assertEqual(run.code, 130, run.err)
         self.assertEqual(len(engine_calls(run, "rollback")), 1)
-        self.assertEqual(summary(run)["canary"][2:], ["interrupted", "-", "old", "old"])
+        self.assertEqual(
+            ended(run)["canary"][:4], ("interrupted", "local", "old", "old")
+        )
         self.assertIn("the host rolled back", run.out)
 
     def test_ctrl_c_in_the_terminal_lets_start_answer_then_rolls_back(self):
@@ -66,7 +68,7 @@ class Interrupt(unittest.TestCase):
             fixture=deploying(canary=fake),
         )
         self.assertEqual(run.code, 4, run.err)
-        self.assertEqual(summary(run)["canary"][2], "needs-human")
+        self.assertEqual(ended(run)["canary"].word, "needs a human")
         self.assertIn("did not finish cleanly", run.out)
 
     def test_no_change_starts_after_ctrl_c(self):
@@ -82,7 +84,7 @@ class Interrupt(unittest.TestCase):
         )
         self.assertEqual(run.code, 130, run.err)
         self.assertEqual(len(engine_calls(run, "start")), 1)
-        self.assertEqual(summary(run)["canary"][2], "skipped")
+        self.assertEqual(ended(run)["canary"].word, "skipped")
 
         # The signal reaches belay alone, and the hook ends well only after it.
         patient = "trap 'sleep 1; exit 0' TERM; sleep 30 & wait"
@@ -158,7 +160,8 @@ class LostContact(unittest.TestCase):
         run = belay("deploy", "canary", fixture=deploying(canary=fake))
         self.assertEqual(run.code, 4, run.err)
         self.assertEqual(
-            summary(run)["canary"][2:], ["needs-human", "-", "unknown", "unknown"]
+            ended(run)["canary"][:4],
+            ("needs a human", "local", "unknown", "unknown"),
         )
 
 

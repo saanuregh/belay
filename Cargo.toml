@@ -19,7 +19,6 @@ dix = { version = "=3.0.0", default-features = false, features = ["store"] }
 itertools = "=0.15.0"
 jiff = { version = "=1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 libc = "=0.2.192"
-miette = { version = "=7.6.0", features = ["fancy-no-backtrace"] }
 nix = { version = "=0.32.0", default-features = false, features = ["fs", "poll", "process", "resource", "signal", "term", "user"] }
 proptest = "=1.12.0"
 rom = { version = "=0.6.2", default-features = false }

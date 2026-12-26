@@ -24,9 +24,9 @@ use crate::reach::ENGINE;
 use crate::source::{Flake, Place};
 use crate::ui::errln;
 use crate::ui::{self, Palette};
-use crate::{interrupt, setup, terminal};
+use crate::{engine, interrupt, setup, terminal};
 
-use generations::{Generation, HostContext};
+use generations::{Generation, HostContext, Profile};
 use outcome::Attempt;
 
 const CURRENT: &str = "/run/current-system";
@@ -46,12 +46,7 @@ pub fn switch(global: &Global, options: &SwitchOptions) -> Result<i32> {
     before(global, || folder(&global.source))?;
     let run_dir = RunDir::create(&hooks::run_id())?;
     let host = host_name(&options.build)?;
-    if err_palette.styled {
-        errln!(
-            "{}",
-            err_palette.step_heading(&format!("Building configuration `{host}`"))
-        );
-    }
+    heading(err_palette, &format!("Building configuration `{host}`"));
     let system = show::build(
         &global.source,
         &host,
@@ -59,9 +54,7 @@ pub fn switch(global: &Global, options: &SwitchOptions) -> Result<i32> {
         &run_dir,
         global.color,
     )?;
-    if err_palette.styled {
-        errln!("{}", err_palette.step_heading("Package changes"));
-    }
+    heading(err_palette, "Package changes");
     show::diff(
         Path::new(CURRENT),
         &system,
@@ -87,15 +80,13 @@ pub fn switch(global: &Global, options: &SwitchOptions) -> Result<i32> {
     };
     if options.ask && !terminal::yes(question) {
         interrupt::check()?;
-        return Err(Error::refused("not switched; nothing changed"));
+        return Err(Error::declined("not switched; nothing changed"));
     }
-    if err_palette.styled {
-        let step = match options.goal {
-            DeployGoal::Switch => "Switching in a trial (Ctrl-C rolls back)",
-            DeployGoal::Boot => "Installing for the next boot",
-        };
-        errln!("{}", err_palette.step_heading(step));
-    }
+    let step = match options.goal {
+        DeployGoal::Switch => "Switching in a trial (Ctrl-C rolls back)",
+        DeployGoal::Boot => "Installing for the next boot",
+    };
+    heading(err_palette, step);
     let code = activate(global, &helper, &attempt)?;
     if err_palette.styled && code == exit::OK {
         errln!(
@@ -109,18 +100,20 @@ pub fn switch(global: &Global, options: &SwitchOptions) -> Result<i32> {
     Ok(code)
 }
 
+/// Names the step that starts now, on a terminal only.
+fn heading(palette: Palette, step: &str) {
+    if palette.styled {
+        errln!("{}", palette.step_heading(step));
+    }
+}
+
 /// `belay build` of this machine's system. Changes nothing.
 pub fn build(global: &Global, options: &LocalBuild) -> Result<i32> {
     let started = Instant::now();
     let err_palette = Palette::stderr(global.color);
     let run_dir = RunDir::create(&hooks::run_id())?;
     let host = host_name(options)?;
-    if err_palette.styled {
-        errln!(
-            "{}",
-            err_palette.step_heading(&format!("Building configuration `{host}`"))
-        );
-    }
+    heading(err_palette, &format!("Building configuration `{host}`"));
     let system = show::build(
         &global.source,
         &host,
@@ -128,9 +121,7 @@ pub fn build(global: &Global, options: &LocalBuild) -> Result<i32> {
         &run_dir,
         global.color,
     )?;
-    if err_palette.styled {
-        errln!("{}", err_palette.step_heading("Package changes"));
-    }
+    heading(err_palette, "Package changes");
     show::diff(
         Path::new(CURRENT),
         &system,
@@ -142,7 +133,7 @@ pub fn build(global: &Global, options: &LocalBuild) -> Result<i32> {
         errln!(
             "{}",
             err_palette.dim(&format!(
-                "built in {} · switch with `belay switch`",
+                "built in {} · to switch: belay switch",
                 ui::format_duration(started.elapsed())
             ))
         );
@@ -168,8 +159,7 @@ pub fn generations(global: &Global) -> Result<i32> {
         ));
         if palette.styled && all.len() > 1 {
             ui::println_out(
-                &palette
-                    .dim("Roll back with `belay rollback --to <GEN>` or `belay rollback --pick`."),
+                "to go back to one of them: belay rollback --to GEN, or belay rollback --pick",
             );
         }
     }
@@ -201,7 +191,7 @@ pub fn rollback(
     interrupt::only_ctrl_c()?;
     let helper = helper()?;
     let found = status(&helper)?;
-    if pending(&found) {
+    if engine::open_trial(&found).is_some() {
         if to.is_some() || pick {
             return Err(Error::refused(
                 "a switch still runs here; undo it with `belay rollback`, or wait for it, and then \
@@ -209,7 +199,12 @@ pub fn rollback(
             ));
         }
         let (code, report) = as_root(global, &helper, &["undo"])?;
-        return outcome::tell_undone(code, report.as_ref(), Palette::stdout(global.color));
+        return outcome::tell_undone(
+            code,
+            report.as_ref(),
+            &Profile::now(),
+            Palette::stdout(global.color),
+        );
     }
     let (all, current) = generations::read()?;
     let chosen_to = if pick {
@@ -219,12 +214,7 @@ pub fn rollback(
             ));
         }
         let context = HostContext::from_report(Some(&found));
-        Some(generations::pick_interactive(
-            &all,
-            current,
-            &context,
-            Palette::stderr(global.color),
-        )?)
+        Some(generations::pick_interactive(&all, current, &context)?)
     } else {
         to
     };
@@ -253,7 +243,7 @@ pub fn rollback(
     );
     if chosen_to.is_none() && !terminal::yes(&format!("Go back to generation {}?", target.number)) {
         interrupt::check()?;
-        return Err(Error::refused("not going back; nothing changed"));
+        return Err(Error::declined("not going back; nothing changed"));
     }
     // A broken flake is a reason to go back, so it only costs the steps their folder.
     before(global, || {
@@ -293,7 +283,7 @@ fn describe(all: &[Generation], found: &Report, target: &Generation) {
         && trial.phase == Phase::RolledBack
     {
         ui::println_out(&format!(
-            "last switch: to {}, already undone (trial {})",
+            "last switch: to {}, already rolled back (trial {})",
             trial.new, trial.id
         ));
     }
@@ -312,6 +302,7 @@ fn activate(global: &Global, helper: &Path, attempt: &Attempt) -> Result<i32> {
         code,
         report.as_ref(),
         attempt,
+        &Profile::now(),
         Palette::stdout(global.color),
     )
 }
@@ -390,16 +381,9 @@ fn status(helper: &Path) -> Result<Report> {
     })
 }
 
-fn pending(report: &Report) -> bool {
-    report
-        .trial
-        .as_ref()
-        .is_some_and(|trial| !matches!(trial.phase, Phase::Confirmed | Phase::RolledBack))
-}
-
 /// Refuses early, because the engine would only refuse after the build.
 fn refuse_while_pending(helper: &Path) -> Result<()> {
-    if status(helper).is_ok_and(|report| pending(&report)) {
+    if status(helper).is_ok_and(|report| engine::open_trial(&report).is_some()) {
         return Err(Error::refused(
             "another switch still runs here; wait for it (`belay status`), or undo it with `belay \
              rollback`",

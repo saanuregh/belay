@@ -3,7 +3,8 @@
 or like the fake host in $BELAY_FAKES (fleet.py), which runs commands for real.
 
 STUB_HOSTS is a JSON file keyed by address: `uid`, `keys` (the live trusted-public-keys, or
-null when `nix config show` fails), `engine` (null without belay-host, else `{"exit", "report"}`),
+null when `nix config show` fails), `engine` (null without belay-host, else `{"exit", "report"}`, and
+`delay` as below),
 `sudo` (`"nopasswd"` or the password `sudo --stdin` accepts), `sudo_error` (what sudo says instead of
 accepting any password), `unreachable`, and `asks` (it only lets in a login that may ask). Remote builds
 print the output path STUB_TOPLEVELS names for the derivation.
@@ -75,6 +76,7 @@ if command[:2] == ["sh", "-c"] and command[2].startswith("printf 'uid="):
     else:
         print("trusted-public-keys-error=error: experimental Nix feature 'nix-command' is disabled")
     engine = host.get("engine")
+    time.sleep((engine or {}).get("delay", 0))
     if folder:
         code, report = fleet.Engine(host).status()
         engine = {"exit": code, "report": report}

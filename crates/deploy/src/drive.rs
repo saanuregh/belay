@@ -1,27 +1,30 @@
-//! Driving one host's trial: start it, poll it, and when it awaits its confirm, prove a fresh
-//! login and the outside-in checks before confirming it over a new connection.
+//! Driving one host's trial: start it, poll it, and when it waits for its confirm, prove a fresh
+//! login and the checks from this machine before confirming it over a new connection.
 //!
 //! On any failure the deployer does nothing and lets the host's timer roll the trial back; it
 //! sends `rollback` only when the run is interrupted.
 
+mod from_here;
+pub mod words;
+
+use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use belay_protocol::{
-    CheckReport, CheckStatus, Phase, RefusalReason, Report, ResultKind, TrialReport, exit,
-};
+use belay_protocol::{CheckReport, CheckStatus, Phase, RefusalReason, Report, ResultKind, exit};
 
-use crate::child::{self, Limits, Stderr};
+use crate::child::Stderr;
 use crate::cli::DeployGoal;
 use crate::engine::{self, Answer};
 use crate::interrupt;
 use crate::inventory::Host;
 use crate::programs::Programs;
-use crate::report::{Outcome, word};
+use crate::report::Outcome;
+use crate::report::ending::Look;
 use crate::session::Session;
 use crate::ssh::{self, Connection};
-use crate::ui::errln;
-use crate::ui::progress::{self, HostJob};
+use crate::ui::progress::HostJob;
+use crate::ui::{clock, errln, format_seconds};
 
 /// How often a trial is polled.
 pub const POLL: Duration = Duration::from_secs(3);
@@ -36,22 +39,35 @@ const CONTACT_GRACE: Duration = Duration::from_secs(120);
 #[derive(Debug)]
 pub struct Driven {
     pub outcome: Outcome,
-    /// The trial column: `kept`, `unchanged`, `rolled-back`, `refused`, `needs-human`,
+    /// The JSON's `trial`: `kept`, `unchanged`, `staged`, `rolled-back`, `refused`, `needs-human`,
     /// `interrupted`.
     pub trial: &'static str,
     /// The engine's last report.
     pub report: Option<Report>,
-    pub message: Option<String>,
+    /// What happened, the cause first, a sentence each.
+    pub details: Vec<String>,
+    pub look: Option<Look>,
 }
 
 impl Driven {
-    fn new(outcome: Outcome, trial: &'static str, report: Option<Report>, message: String) -> Self {
+    pub fn new(
+        outcome: Outcome,
+        trial: &'static str,
+        report: Option<Report>,
+        details: Vec<String>,
+    ) -> Self {
         Driven {
             outcome,
             trial,
             report,
-            message: Some(message),
+            details,
+            look: None,
         }
+    }
+
+    pub fn look(mut self, look: Look) -> Self {
+        self.look = Some(look);
+        self
     }
 }
 
@@ -64,6 +80,8 @@ pub struct Trial<'a> {
     pub address: &'a str,
     pub new: &'a str,
     pub progress: &'a HostJob,
+    /// Whether a confirm was sent, after which the host may keep the new system whatever belay hears.
+    pub confirm_sent: Cell<bool>,
 }
 
 impl Trial<'_> {
@@ -71,15 +89,11 @@ impl Trial<'_> {
         &self.host.name
     }
 
-    fn see_status(&self) -> String {
-        format!("see `belay status {}`", self.name())
-    }
-
     fn call(&self, connection: Connection, args: &[&str], root: bool) -> Option<Answer> {
         match engine::call(self.session, self.name(), connection, self.new, args, root) {
             Ok(answer) => Some(answer),
             Err(error) => {
-                progress::log_stderr(&format!("belay: {}: {error}", self.name()));
+                errln!("belay: {}: {error}", self.name());
                 None
             }
         }
@@ -93,7 +107,7 @@ impl Trial<'_> {
                 Outcome::Skipped,
                 "skipped",
                 None,
-                "the run was interrupted".to_string(),
+                vec!["the run was interrupted; nothing changed".to_string()],
             );
         }
         let mut args = vec!["start", "--confirm", "remote"];
@@ -101,16 +115,14 @@ impl Trial<'_> {
             args.extend(["--goal", "boot"]);
         }
         // A periodic `belay-host check` holds `start` until its round ends.
-        self.progress.message("starting trial…");
-        if !self.progress.is_live() {
-            errln!("belay: {}: starting its trial", self.name());
-        }
+        self.progress.message("starting its trial");
+        self.say("starting its trial");
         let Some(start) = self.call(Connection::Shared, &args, true) else {
             return Driven::new(
                 Outcome::Refused,
                 "refused",
                 None,
-                format!("could not run the engine's `start`; {}", self.see_status()),
+                vec!["could not run the engine's `start`; nothing changed".to_string()],
             );
         };
         // Ctrl-C while `start` ran: ssh let it finish, so a trial it started is rolled back now.
@@ -123,27 +135,13 @@ impl Trial<'_> {
             return self.interrupted();
         }
         match (start.code(), start.report.as_ref()) {
-            (Some(exit::OK), Some(report)) if report.result == ResultKind::Unchanged => Driven {
-                outcome: Outcome::Done,
-                trial: "unchanged",
-                report: start.report,
-                message: None,
-            },
+            (Some(exit::OK), Some(report)) if report.result == ResultKind::Unchanged => {
+                Driven::new(Outcome::Done, "unchanged", start.report, Vec::new())
+            }
             (Some(exit::OK), Some(report)) => match &report.trial {
                 Some(trial) => {
-                    self.progress.message(&format!(
-                        "trial {} started ({}); waiting for checks…",
-                        trial.id,
-                        word(&report.result)
-                    ));
-                    if !self.progress.is_live() {
-                        errln!(
-                            "belay: {}: trial {} started ({}); waiting for its checks",
-                            self.name(),
-                            trial.id,
-                            word(&report.result)
-                        );
-                    }
+                    self.progress.message(&words::phase(trial));
+                    self.say(&format!("trial {} runs; waiting for its checks", trial.id));
                     let id = trial.id.clone();
                     let left = trial.seconds_left;
                     self.follow(&id, left)
@@ -151,61 +149,78 @@ impl Trial<'_> {
                 // `--goal boot` activates nothing: the new system is staged or committed for the
                 // next boot.
                 None if goal == DeployGoal::Boot => self.for_next_boot(report.clone()),
-                None => self.needs_human(start.report, "the engine started no trial"),
+                None => self.broken_start("the engine started no trial", start.report),
             },
             (Some(exit::NEEDS_REBOOT), _) if goal == DeployGoal::Switch => {
-                progress::log_stderr(&format!(
-                    "belay: {}: the new system takes effect only after a reboot; staging it \
-                     with `--goal boot`",
+                errln!(
+                    "belay: {}: the new system takes effect only after a reboot; keeping it for the next \
+                     boot",
                     self.name()
-                ));
+                );
                 self.drive(DeployGoal::Boot)
             }
             // `start` without `--wait` never exits 1: that is sudo or the login refusing.
             (Some(exit::FAILED | exit::REFUSED | exit::USAGE | exit::NEEDS_REBOOT), report) => {
                 let why = match report.and_then(|report| report.refusal.as_ref()) {
-                    Some(refusal) => {
-                        format!("{}: {}", word(&refusal.reason), refusal.output.trim())
-                    }
+                    Some(refusal) => words::refused(refusal),
                     None => start.why(),
                 };
                 Driven::new(
                     Outcome::Refused,
                     "refused",
                     start.report.clone(),
-                    format!("the engine refused the trial ({why})"),
+                    vec![why, "nothing changed".to_string()],
                 )
             }
-            _ if ssh::unreachable(&start.output) => self.needs_human(
-                None,
+            _ if ssh::unreachable(&start.output) => self.silent(
                 &format!(
-                    "the connection broke while starting the trial ({})",
+                    "the connection broke while its trial started ({})",
                     start.why()
                 ),
+                None,
             ),
-            _ => self.needs_human(
+            _ => self.broken_start(
+                &format!("the engine's `start` failed ({})", start.why()),
                 start.report.clone(),
-                &format!("`start` failed ({})", start.why()),
             ),
         }
     }
 
-    fn needs_human(&self, report: Option<Report>, what: &str) -> Driven {
-        Driven::new(
-            Outcome::NeedsHuman,
-            "needs-human",
-            report,
-            format!(
-                "{what}; the host's timers decide the trial; {}",
-                self.see_status()
-            ),
-        )
+    /// `start` ended in a way that leaves open whether a trial runs.
+    fn broken_start(&self, what: &str, report: Option<Report>) -> Driven {
+        let mut details = vec![what.to_string()];
+        details.extend(report.as_ref().map(words::state));
+        details.push("a trial that did start is undone by the host's own timer".to_string());
+        Driven::new(Outcome::NeedsHuman, "needs-human", report, details).look(Look::Status)
     }
 
-    /// Polls the trial until it is decided, confirming it once it awaits its confirm and every
-    /// outside-in proof passes.
+    /// The host does not answer any more. `last_seen` is its countdown and when that was read.
+    fn silent(&self, what: &str, last_seen: Option<&(u64, String)>) -> Driven {
+        let mut details = vec![what.to_string()];
+        if self.confirm_sent.get() {
+            details.push(
+                "the confirm was sent, but no answer came: the host may have kept the new system"
+                    .to_string(),
+            );
+            return Driven::new(Outcome::NeedsHuman, "needs-human", None, details)
+                .look(Look::Silent { timer: false });
+        }
+        let last_seen = last_seen.map_or_else(String::new, |(left, at)| {
+            format!("; last seen: {}, at {at}", words::rolls_back_in(*left))
+        });
+        details.push(format!(
+            "belay does not know what it runs; its own timer undoes the trial{last_seen}"
+        ));
+        Driven::new(Outcome::NeedsHuman, "needs-human", None, details)
+            .look(Look::Silent { timer: true })
+    }
+
+    /// Polls the trial until it is decided, confirming it once it waits for that and every check from
+    /// here passes.
     fn follow(&self, id: &str, seconds_left: Option<u64>) -> Driven {
         let mut deadline = rollback_at(seconds_left);
+        let mut last_seen = seconds_left.map(|left| (left, clock(SystemTime::now())));
+        let mut answered = Instant::now();
         let mut failure: Option<String> = None;
         let mut giving_up = false;
         let mut said = BTreeSet::new();
@@ -219,33 +234,38 @@ impl Trial<'_> {
             let Some(report) = report else {
                 if Instant::now() > deadline + CONTACT_GRACE {
                     let why = status.map_or_else(|| "no answer".to_string(), |answer| answer.why());
-                    return self.needs_human(None, &format!("lost contact with the host ({why})"));
+                    return self.silent(
+                        &format!("belay lost contact with the host ({why})"),
+                        last_seen.as_ref(),
+                    );
                 }
-                self.progress.message("waiting for host to respond…");
+                self.progress.message(&format!(
+                    "no answer for {} · it rolls back by itself unless it was confirmed",
+                    format_seconds(answered.elapsed().as_secs())
+                ));
                 interrupt::sleep(POLL);
                 continue;
             };
+            answered = Instant::now();
             let Some(trial) = report.trial.as_ref().filter(|trial| trial.id == id) else {
-                return self
-                    .needs_human(Some(report), &format!("trial {id} is gone from the host"));
+                let details = vec![
+                    format!("trial {id} is gone from the host"),
+                    words::state(&report),
+                ];
+                return Driven::new(Outcome::NeedsHuman, "needs-human", Some(report), details)
+                    .look(Look::Status);
             };
             if let Some(left) = trial.seconds_left {
-                deadline = Instant::now() + Duration::from_secs(left);
+                deadline = rollback_at(Some(left));
+                last_seen = Some((left, clock(SystemTime::now())));
             }
-            // What the checks say, a warning from one that passes included, is shown once.
-            for check in &trial.checks {
-                if let Some(message) = &check.message
-                    && said.insert((check.name.clone(), message.clone()))
-                {
-                    progress::log_stderr(&format!(
-                        "belay: {}: check {}: {message}",
-                        self.name(),
-                        check.name
-                    ));
+            if !self.progress.is_live() {
+                for check in &trial.checks {
+                    self.say_once(check, &mut said);
                 }
             }
             if !trial.checks.is_empty() {
-                not_passing = not_passing_checks(trial);
+                not_passing = words::pending_checks(trial);
             }
             match trial.phase {
                 Phase::Confirmed => {
@@ -257,35 +277,66 @@ impl Trial<'_> {
                 Phase::AwaitingConfirm if !giving_up => {
                     if trial.seconds_left.is_some_and(|left| left < CONFIRM_MARGIN) {
                         giving_up = true;
-                        progress::log_stderr(&format!(
-                            "belay: {}: not confirming with less than {CONFIRM_MARGIN} s left; \
-                             the host's timer rolls the trial back",
-                            self.name()
+                        self.progress
+                            .message(&format!("not confirmed in time · {}", words::phase(trial)));
+                        self.say(&format!(
+                            "not confirming with less than {CONFIRM_MARGIN} s left; the host's timer \
+                             rolls the trial back"
                         ));
                     } else {
-                        self.progress
-                            .message("awaiting-confirm · running outside-in proofs…");
                         match self.try_confirm(id, deadline) {
                             Ok(driven) => {
                                 return driven;
                             }
                             Err(why) => {
+                                self.say(&format!("not confirmed yet: {why}"));
                                 failure = Some(why);
                             }
                         }
                     }
                 }
                 _ => {
-                    self.progress.message(&trial_progress(trial));
+                    let checks = words::not_passing(&trial.checks).join("; ");
+                    self.progress
+                        .message(&[words::phase(trial), checks].join(" · "));
                 }
             }
             interrupt::sleep(POLL);
         }
     }
 
-    /// A fresh login, the outside-in checks, then `confirm` over a new connection, all before the
+    /// Prints a step where no live row shows it.
+    fn say(&self, what: &str) {
+        if !self.progress.is_live() {
+            errln!("belay: {}: {}", self.name(), what.replace('\n', " | "));
+        }
+    }
+
+    /// Prints what a check says, once for each thing it says.
+    fn say_once(&self, check: &CheckReport, said: &mut BTreeSet<(String, String)>) {
+        let Some(message) = &check.message else {
+            return;
+        };
+        if said.insert((check.name.clone(), message.clone())) {
+            let yet = match check.state {
+                CheckStatus::Passed => "",
+                _ => " (not passing yet)",
+            };
+            self.say(&format!("check {}{yet}: {}", check.name, message.trim()));
+        }
+    }
+
+    /// A fresh login, the checks from here, then `confirm` over a new connection, all before the
     /// host's timer fires at `deadline`. `Err` says why the trial was not confirmed this round.
     pub fn try_confirm(&self, id: &str, deadline: Instant) -> Result<Driven, String> {
+        let step = |what: &str| {
+            let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+            self.progress.message(&format!(
+                "confirming · {} · {what}",
+                words::rolls_back_in(left)
+            ));
+        };
+        step("logging in again");
         let login = self.session.run(
             self.name(),
             Connection::Fresh,
@@ -296,13 +347,11 @@ impl Trial<'_> {
         match login {
             Ok(output) if output.success() => {}
             Ok(output) => {
-                let why = format!("a fresh login with sudo failed ({})", output.status());
-                progress::log_stderr(&format!(
-                    "belay: {}: {why}: {}",
-                    self.name(),
+                return Err(format!(
+                    "a fresh login with sudo failed ({}): {}",
+                    output.status(),
                     output.stderr.trim()
                 ));
-                return Err(why);
             }
             Err(error) => return Err(format!("a fresh login failed: {error}")),
         }
@@ -310,7 +359,9 @@ impl Trial<'_> {
         let until = deadline
             .checked_sub(Duration::from_secs(CONFIRM_MARGIN))
             .unwrap_or(deadline);
-        outside_in(self.host, self.address, self.programs, until)?;
+        from_here::check(self.host, self.address, self.programs, until, |name| {
+            step(&format!("check {name} from here"));
+        })?;
         interrupt::check().map_err(|error| error.to_string())?;
         // The proofs took time.
         let left = self
@@ -319,11 +370,13 @@ impl Trial<'_> {
             .and_then(|report| report.trial.filter(|trial| trial.id == id))
             .and_then(|trial| trial.seconds_left);
         if left.is_some_and(|left| left < CONFIRM_MARGIN) {
-            let why = format!("less than {CONFIRM_MARGIN} s were left after the proofs");
-            progress::log_stderr(&format!("belay: {}: not confirming: {why}", self.name()));
-            return Err(why);
+            return Err(format!(
+                "less than {CONFIRM_MARGIN} s were left after the checks from here"
+            ));
         }
         interrupt::check().map_err(|error| error.to_string())?;
+        step("keeping the new system");
+        self.confirm_sent.set(true);
         let Some(confirm) = self.call(Connection::Fresh, &["confirm", "--id", id], true) else {
             return Err("could not run the engine's `confirm`".to_string());
         };
@@ -331,23 +384,15 @@ impl Trial<'_> {
         match (confirm.code(), confirm.report) {
             (Some(exit::OK), Some(report)) => Ok(self.kept(report)),
             (Some(exit::FAILED), Some(report)) => Ok(self.rolled_back(report, None, &[])),
-            (Some(exit::NEEDS_HUMAN), report) => {
-                let what = report
-                    .as_ref()
-                    .and_then(|report| report.trial.as_ref()?.message.clone())
-                    .unwrap_or_else(|| "the confirm did not finish cleanly".to_string());
-                Ok(self.needs_human(report, &what))
+            (Some(exit::NEEDS_HUMAN), Some(report)) => Ok(not_kept_cleanly(
+                report,
+                "the confirm did not finish cleanly".to_string(),
+            )),
+            (Some(exit::PENDING), _) => {
+                self.confirm_sent.set(false);
+                Err("the engine says the trial is not healthy yet".to_string())
             }
-            (code, _) => {
-                let why = match code {
-                    Some(exit::PENDING) => {
-                        "the engine says the trial is not healthy yet".to_string()
-                    }
-                    _ => format!("`confirm` failed ({failed})"),
-                };
-                progress::log_stderr(&format!("belay: {}: {why}", self.name()));
-                Err(why)
-            }
+            _ => Err(format!("`confirm` failed ({failed})")),
         }
     }
 
@@ -355,273 +400,164 @@ impl Trial<'_> {
     /// boot default) needs a human, with the engine's message.
     fn kept(&self, report: Report) -> Driven {
         let trial = report.trial.as_ref();
-        let message = trial.and_then(|trial| trial.message.clone());
         if let Some(code) = trial
             .and_then(|trial| trial.confirm_exit)
             .filter(|code| *code != exit::OK)
         {
-            let what =
-                message.unwrap_or_else(|| format!("the confirm ended with exit status {code}"));
-            return self.needs_human(Some(report), &what);
+            return not_kept_cleanly(report, format!("the confirm ended with exit status {code}"));
         }
-        Driven {
-            outcome: Outcome::Done,
-            trial: "kept",
-            report: Some(report),
-            message,
-        }
+        let mut details: Vec<String> = trial
+            .and_then(|trial| trial.message.clone())
+            .into_iter()
+            .collect();
+        // What a check says although it passes is a warning.
+        details.extend(
+            trial
+                .iter()
+                .flat_map(|trial| &trial.checks)
+                .filter_map(|check| {
+                    Some(format!(
+                        "check {}: {}",
+                        check.name,
+                        check.message.as_deref()?.trim()
+                    ))
+                }),
+        );
+        Driven::new(Outcome::Done, "kept", Some(report), details)
     }
 
     /// The new system waits for the next boot: kept by `--goal boot`, or by a trial whose
     /// switch found that it takes effect only after a reboot. The engine reports the restart it
     /// owes; the restart policy decides next.
     fn for_next_boot(&self, report: Report) -> Driven {
-        Driven {
-            outcome: Outcome::Done,
-            trial: "staged",
-            report: Some(report),
-            message: None,
-        }
+        Driven::new(Outcome::Done, "staged", Some(report), Vec::new())
     }
 
-    /// `not_passing` is what the last report with checks said about those that had not passed.
+    /// `not_passing` are the checks that had not passed in the last report that named any.
     fn rolled_back(
         &self,
         report: Report,
         failure: Option<String>,
-        not_passing: &[String],
+        not_passing: &[CheckReport],
     ) -> Driven {
-        let trial = report.trial.as_ref();
-        if report
-            .refusal
-            .as_ref()
-            .is_some_and(|refusal| refusal.reason == RefusalReason::InitInterface)
-        {
-            return self.for_next_boot(report);
-        }
         if let Some(refusal) = &report.refusal {
-            let message = format!(
-                "refused before activation ({}: {})",
-                word(&refusal.reason),
-                refusal.output.trim()
-            );
-            return Driven::new(Outcome::Refused, "refused", Some(report), message);
+            if refusal.reason == RefusalReason::InitInterface {
+                return self.for_next_boot(report);
+            }
+            let details = vec![words::refused(refusal), "nothing changed".to_string()];
+            return Driven::new(Outcome::Refused, "refused", Some(report), details);
         }
-        let checks = match trial.map(not_passing_checks) {
+        let trial = report.trial.as_ref();
+        let checks = match trial.map(words::pending_checks) {
             Some(now) if !now.is_empty() => now,
             _ => not_passing.to_vec(),
         };
-        let parts: Vec<String> = [
-            failure,
-            trial.and_then(|trial| trial.message.clone()),
-            (!checks.is_empty()).then(|| format!("checks not passing: {}", checks.join("; "))),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let why = if parts.is_empty() {
-            "the trial failed".to_string()
-        } else {
-            parts.join("; ")
-        };
-        let clean = trial
-            .and_then(|trial| trial.rollback.as_ref())
-            .is_some_and(|rollback| rollback.clean);
-        let where_ = runs_and_boots(&report);
-        if clean {
-            let message = format!(
-                "{why}; the host rolled back: {where_}; data changed during the trial stays; {}",
-                self.see_status()
-            );
-            Driven::new(Outcome::RolledBack, "rolled-back", Some(report), message)
-        } else {
-            let message = format!(
-                "{why}; the rollback did not finish cleanly: {where_}; {}",
-                self.see_status()
-            );
-            Driven::new(Outcome::NeedsHuman, "needs-human", Some(report), message)
+        let from_here = failure.is_some();
+        let mut causes: Vec<String> = failure.into_iter().collect();
+        causes.extend(checks.iter().map(words::failed_check));
+        // The engine's words, unless they only name the checks again.
+        causes.extend(
+            trial
+                .and_then(|trial| trial.message.clone())
+                .filter(|message| !checks.iter().any(|check| message.contains(&check.name))),
+        );
+        if causes.is_empty() {
+            causes.push("the trial failed".to_string());
         }
+        let look = match (checks.first(), trial) {
+            (Some(check), _) => Look::Journal(check.unit.clone()),
+            (None, Some(trial)) if !from_here => {
+                Look::Journal(belay_protocol::units::trial_service(&trial.id))
+            }
+            _ => Look::Status,
+        };
+        let state = format!(
+            "{}; data changed during the trial stays",
+            words::state(&report)
+        );
+        let rollback = trial.and_then(|trial| trial.rollback.as_ref());
+        if rollback.is_some_and(|rollback| rollback.clean) {
+            causes.push(state);
+            return Driven::new(Outcome::RolledBack, "rolled-back", Some(report), causes)
+                .look(look);
+        }
+        let mut details = vec![words::unclean(rollback)];
+        details.push(format!("it was rolled back because: {}", causes.join("; ")));
+        details.push(state);
+        Driven::new(Outcome::NeedsHuman, "needs-human", Some(report), details).look(Look::Status)
     }
 
     /// Tells the host to roll the trial back because the run was interrupted.
     fn interrupted(&self) -> Driven {
-        progress::log_stderr(&format!(
-            "belay: {}: interrupted; telling the host to roll back",
-            self.name()
-        ));
+        self.progress.message("rolling back · the run was stopped");
+        self.say("interrupted; telling the host to roll back");
         let answer = self.call(Connection::Fresh, &["rollback"], true);
         let why = answer
             .as_ref()
             .map_or_else(|| "no answer".to_string(), Answer::why);
+        let driven =
+            |report, details| Driven::new(Outcome::Interrupted, "interrupted", report, details);
         let Some(report) = answer.and_then(|answer| answer.report) else {
-            return Driven::new(
-                Outcome::Interrupted,
-                "interrupted",
-                None,
-                format!(
-                    "interrupted; could not tell the host to roll back ({why}); its timer rolls \
-                     the trial back; {}",
-                    self.see_status()
-                ),
-            );
+            let decides = if self.confirm_sent.get() {
+                "the confirm was sent before, so the host may have kept the new system"
+            } else {
+                "its own timer rolls the trial back"
+            };
+            let details = vec![format!(
+                "belay could not tell it to roll back ({why}); {decides}"
+            )];
+            return driven(None, details).look(Look::Silent {
+                timer: !self.confirm_sent.get(),
+            });
         };
+        let state = words::state(&report);
         let trial = report.trial.as_ref();
-        let clean = trial.and_then(|trial| Some(trial.rollback.as_ref()?.clean));
-        let (outcome, column, what) = match (clean, trial.map(|trial| trial.phase)) {
-            (Some(true), _) => (Outcome::Interrupted, "interrupted", "the host rolled back"),
-            (Some(false), _) => (
-                Outcome::NeedsHuman,
-                "needs-human",
-                "the rollback did not finish cleanly",
+        let rollback = trial.and_then(|trial| trial.rollback.clone());
+        match (rollback, trial.map(|trial| trial.phase)) {
+            (Some(rollback), _) if rollback.clean => driven(
+                Some(report),
+                vec![format!(
+                    "the host rolled back: {state}; data changed during the trial stays"
+                )],
             ),
-            (None, Some(Phase::Confirmed)) => (
-                Outcome::Interrupted,
-                "interrupted",
-                "too late to roll back, the new system was already kept",
+            (Some(rollback), _) => {
+                let details = vec![
+                    words::unclean(Some(&rollback)),
+                    format!("{state}; data changed during the trial stays"),
+                ];
+                Driven::new(Outcome::NeedsHuman, "needs-human", Some(report), details)
+                    .look(Look::Status)
+            }
+            (None, Some(Phase::Confirmed)) => driven(
+                Some(report),
+                vec![format!(
+                    "too late to roll back, the new system was already kept: {state}"
+                )],
             ),
-            (None, _) => (
-                Outcome::Interrupted,
-                "interrupted",
-                "told the host to roll back",
-            ),
-        };
-        let message = format!(
-            "interrupted; {what}: {}; {}",
-            runs_and_boots(&report),
-            self.see_status()
-        );
-        Driven::new(outcome, column, Some(report), message)
+            (None, _) => driven(
+                Some(report),
+                vec!["told to roll back; not finished when belay stopped".to_string()],
+            )
+            .look(Look::Status),
+        }
     }
+}
+
+/// The new system runs, but the host did not keep it as asked; `what` when the engine does not say.
+fn not_kept_cleanly(report: Report, what: String) -> Driven {
+    let why = report
+        .trial
+        .as_ref()
+        .and_then(|trial| trial.message.clone())
+        .unwrap_or(what);
+    let details = vec![
+        why,
+        format!("{}; no timer undoes this", words::state(&report)),
+    ];
+    Driven::new(Outcome::NeedsHuman, "needs-human", Some(report), details).look(Look::Status)
 }
 
 /// When the host's timer rolls a trial back; ten minutes from now when the engine does not say.
 pub fn rollback_at(seconds_left: Option<u64>) -> Instant {
     Instant::now() + Duration::from_secs(seconds_left.unwrap_or(600))
-}
-
-fn trial_progress(trial: &TrialReport) -> String {
-    let mut parts = vec![word(&trial.phase)];
-    if !trial.checks.is_empty() {
-        let passed = trial
-            .checks
-            .iter()
-            .filter(|check| check.state == CheckStatus::Passed)
-            .count();
-        parts.push(format!("{passed}/{} checks passed", trial.checks.len()));
-    }
-    if let Some(stable) = trial.stable_for {
-        parts.push(format!("stable {stable}s"));
-    }
-    if let Some(left) = trial.seconds_left {
-        parts.push(format!("{left}s left"));
-    }
-    parts.join(" · ")
-}
-
-fn not_passing_checks(trial: &TrialReport) -> Vec<String> {
-    not_passing(&trial.checks)
-}
-
-/// The checks that have not passed, each with what it said.
-pub fn not_passing(checks: &[CheckReport]) -> Vec<String> {
-    checks
-        .iter()
-        .filter(|check| check.state != CheckStatus::Passed)
-        .map(|check| match &check.message {
-            Some(message) => format!("{}: {message}", check.name),
-            None => check.name.clone(),
-        })
-        .collect()
-}
-
-/// Expands `{host}` and `{address}` in one pass so a host name containing `{address}` is not
-/// substituted twice.
-fn expand_placeholders(template: &str, host: &str, address: &str) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(brace) = rest.find('{') {
-        out.push_str(&rest[..brace]);
-        rest = &rest[brace..];
-        if let Some(after) = rest.strip_prefix("{host}") {
-            out.push_str(host);
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix("{address}") {
-            out.push_str(address);
-            rest = after;
-        } else {
-            out.push('{');
-            rest = &rest[1..];
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Runs the host's outside-in checks on this machine, in name order, stopping one that still runs
-/// `until` then. `Err` names the first that failed; its output goes to stderr.
-fn outside_in(
-    host: &Host,
-    address: &str,
-    programs: &Programs,
-    until: Instant,
-) -> Result<(), String> {
-    for (name, check) in &host.deploy.checks {
-        let argv: Vec<String> = check
-            .command
-            .iter()
-            .map(|word| expand_placeholders(word, &host.name, address))
-            .collect();
-        let Some((program, arguments)) = argv.split_first() else {
-            return Err(format!(
-                "the outside-in check `{name}` has an empty command"
-            ));
-        };
-        let mut command = programs.command(program);
-        command.args(arguments);
-        let limits = Limits {
-            until: Some(until),
-            ..Limits::default()
-        };
-        let output = child::capture_within(command, program, None, Stderr::Capture, limits)
-            .map_err(|error| format!("the outside-in check `{name}` failed: {error}"))?;
-        if !output.success() {
-            for line in output.stdout.lines().chain(output.stderr.lines()) {
-                progress::log_stderr(&format!("belay: {}: check {name}: {line}", host.name));
-            }
-            return Err(format!(
-                "the outside-in check `{name}` failed ({})",
-                output.status()
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// `runs …, boots …` from a report, for messages.
-pub fn runs_and_boots(report: &Report) -> String {
-    format!(
-        "runs {}, boots {}",
-        report.running,
-        report
-            .boot_default
-            .as_deref()
-            .unwrap_or("an unknown system")
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::expand_placeholders;
-
-    #[test]
-    fn placeholders_expand_in_a_single_pass() {
-        assert_eq!(
-            expand_placeholders("https://{address}/{host}", "web-1", "10.0.0.1"),
-            "https://10.0.0.1/web-1"
-        );
-        assert_eq!(
-            expand_placeholders("{host}@{address}", "{address}", "10.0.0.1"),
-            "{address}@10.0.0.1"
-        );
-    }
 }

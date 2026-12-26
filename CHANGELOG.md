@@ -45,22 +45,23 @@ First version.
     `elvish`, and `powershell` including live local generation candidates on `rollback --to <TAB>`
     and cached host/`@tag` candidates on selector arguments, `belay __usage_spec__` KDL export, and
     an automatically installed `man belay` page).
-  - Semantic terminal styling (`console` + `comfy-table`, `--color auto|always|never`, `NO_COLOR`,
-    `CLICOLOR_FORCE`), wrapped `-v` details (`textwrap`) with OSC 8 `file://` hyperlinks
-    (`supports-hyperlinks`), structured `miette` diagnostics with error codes, underlined CLI token
-    spans, doc links, cause chains, and help footers on TTYs, hierarchical `Wave → Host` live
-    progress trees with OSC 9;4 terminal progress bars (`clx`), and broken-pipe safety (`calm_io`).
-    Piped output and `--json` stay plain and machine-readable.
+  - On a terminal (`--color auto|always|never`, `NO_COLOR`, `CLICOLOR_FORCE`): live rows for what belay
+    waits for and for every host of a deploy, one report at the end with causes and the commands to run
+    next, tables that fit the terminal's width, and errors that mark the argument at fault. Colour only
+    marks outcomes. Elsewhere a deploy prints a line per host and a summary line, and `--json` ends with
+    an error line when the run does.
   - New commands & workflows: `belay generations` (local generation table + `--json` with NixOS
     version, kernel, relative age, and running/booted/next-boot markers), `belay rollback --pick`
     (`-p`), `belay deploy --pick` (`-p`) and `belay restart --pick` (`-p`) interactive fuzzy
-    pickers (`demand` with `COLORFGBG`-aware light/dark theme), `belay check` (local and remote
+    pickers, `belay check` (local and remote
     health check runner + `--json`), `belay status --watch` (`-w`, live 3 s refresh) and richer
     `-v` output, `belay plan --diff`, and `belay deploy --ask` (plan preview + confirmation).
   - `belay-host` gains `--help`, `--version`, and richer human-readable status output (running,
     booted, next boot, boot protection/proof/warnings, boot check, trial checks, restart reasons,
     and failed units) while keeping its dependency graph minimal (`libc`, `serde`, `serde_json`)
     and `MIT`-licensed (`crates/deploy` is `GPL-3.0-only`).
+- The engine is a package of its own, `belay-host`. `belay.command.enable = false` leaves the command off a host
+  that is only deployed to.
 - Shim (`belay.shim.enable`): `switch` and `test` from nixos-rebuild, nh, colmena, clan, comin,
   wire, deploy-rs (`activate.custom`, `autoRollback = false`) and `system.autoUpgrade` become
   trials. A system profile entry that wraps the system, as deploy-rs makes, counts as that
