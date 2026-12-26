@@ -32,6 +32,15 @@ pub fn confirm_unit(id: &str) -> Result<i32, Error> {
         );
         return Ok(exit::PENDING);
     }
+    // A rollback that could not create the decision link, because /run was full, ran without it.
+    let rollback = systemd::show(&units::rollback_service(id), &["SubState"])?;
+    let state_of = rollback.get("SubState").map_or("", String::as_str);
+    if !matches!(state_of, "dead" | "condition") {
+        eprintln!(
+            "belay-host: trial {id} is being rolled back or was ({state_of}); not confirming"
+        );
+        return Ok(exit::FAILED);
+    }
     match dir.claim(DecisionLink::Confirmed)? {
         None | Some(DecisionLink::Confirmed) => {}
         Some(held) => {

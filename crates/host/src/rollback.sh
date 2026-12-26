@@ -22,10 +22,13 @@ boot=ok
 
 # The decision link: whoever creates it first decides the trial.
 claim() {
-  if ln -s rolling-back "$dir/decision" 2>/dev/null; then
+  error=$(ln -s rolling-back "$dir/decision" 2>&1) && exit 0
+  if ! decision=$(readlink "$dir/decision"); then
+    # /run is full or read-only. Nobody else decided: a confirm needs the link too, and one that comes
+    # later sees that this unit ran.
+    echo "cannot record the decision on trial $id ($error); rolling back anyway" >&2
     exit 0
   fi
-  decision=$(readlink "$dir/decision")
   if [ "$decision" = confirmed ]; then
     echo "trial $id was confirmed; nothing to roll back"
     exit 1
@@ -115,6 +118,8 @@ clear_oneshot() {
 
 record() {
   [ -e "$dir/rollback" ] && return 0
+  # What `claim` could not record then may fit now.
+  [ -L "$dir/decision" ] || ln -s rolling-back "$dir/decision"
   hooks=ok
 #@section record-hook
 #@ Once per afterRollback hook.
@@ -160,7 +165,7 @@ record() {
   } >"$dir/rollback.tmp"
   mv "$dir/rollback.tmp" "$dir/rollback"
   if [ "$reboot" = yes ]; then
-    : >"$dir/rebooted"
+    touch "$dir/rebooted"
     echo "the rollback failed; rebooting once into $old" >&2
     systemctl reboot
   fi
@@ -168,7 +173,8 @@ record() {
 #@section run-start
 
 run() {
-  : >"$dir/rollback-started"
+  # Not `: >file`, which ends the script when the file cannot be written.
+  touch "$dir/rollback-started"
   echo "rolling back trial $id to $old"
   systemctl stop @TRIAL_SERVICE@ || echo "could not stop the trial's worker" >&2
   # One call for each: a timer that is not loaded keeps systemd from stopping the other.
@@ -185,12 +191,27 @@ run() {
 #@section activate
   status=1
   retry=@RETRY@
+  log=$dir/rollback.log
   deadline=$(($(uptime_seconds) + retry))
   while :; do
-    "$switch" test >"$dir/rollback.log" 2>&1
-    status=$?
-    cat "$dir/rollback.log"
-    if ! locked_out "$dir/rollback.log"; then
+    held=no
+    if [ -n "$log" ]; then
+      "$switch" test >"$log" 2>&1
+      status=$?
+      cat "$log"
+      # A switch dies when it cannot write what it prints: run it again without the file.
+      if [ "$status" -ne 0 ] && ! echo >>"$log"; then
+        log=
+        continue
+      fi
+      locked_out "$log" && held=yes
+    else
+      output=$("$switch" test 2>&1)
+      status=$?
+      echo "$output"
+      case $output in *"Could not acquire lock"*) held=yes ;; esac
+    fi
+    if [ "$held" = no ]; then
       lock=acquired
       break
     fi
