@@ -218,10 +218,12 @@ pub struct Staged {
     pub system: String,
     /// What the system profile points at once it is committed: the parent of a specialisation.
     pub target: String,
-    /// What the loader starts by default meanwhile: the old system, or the new one under
-    /// `counting`.
+    /// What the loader starts by default meanwhile: the old system, which a failed boot trial goes
+    /// back to, or the new one under `counting`. Empty when belay could not make it a tested system,
+    /// so that nothing trusts it: not a restart, and not a rollback that wants to reboot.
     pub default: String,
-    /// What a failed boot trial falls back to: the system that booted when it was staged.
+    /// The system that booted when it was staged. Under `counting`, a failed boot trial goes back to
+    /// it when the loader's files do not say what starts next.
     pub previous: String,
     pub protection: Protection,
     /// The loader the one-time entry was armed in; the rollback script clears it there.
@@ -230,6 +232,14 @@ pub struct Staged {
     /// A one-time entry or boot counter is set for the next boot.
     pub armed: bool,
     pub staged_at: u64,
+}
+
+impl Staged {
+    /// Whether `system` waits for its boot trial behind a tested default. Without one it must be
+    /// staged anew.
+    pub fn holds(&self, system: &str) -> bool {
+        self.system == system && !self.default.is_empty()
+    }
 }
 
 /// `failed.json`: a system whose boot trial failed, and what the host fell back to.

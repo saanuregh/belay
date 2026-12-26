@@ -195,6 +195,22 @@ pub fn held_system(entry: &Path) -> Option<String> {
         .map(|system| system.to_string_lossy().into_owned())
 }
 
+/// The links of the system profile's generations, oldest first.
+pub fn generations() -> Result<Vec<PathBuf>, Error> {
+    let profiles = Path::new(PROFILE).parent().unwrap_or(Path::new("/"));
+    let mut links = Vec::new();
+    for entry in fs::read_dir(profiles).map_err(Error::io("list", profiles))? {
+        let entry = entry.map_err(Error::io("list", profiles))?;
+        let number = entry.file_name().to_str().and_then(|name| {
+            let number = name.strip_prefix("system-")?.strip_suffix("-link")?;
+            number.parse::<u64>().ok()
+        });
+        links.extend(number.map(|number| (number, entry.path())));
+    }
+    links.sort();
+    Ok(links.into_iter().map(|(_, link)| link).collect())
+}
+
 /// The system the system profile holds.
 pub fn profile_system() -> Option<String> {
     held_system(Path::new(PROFILE))

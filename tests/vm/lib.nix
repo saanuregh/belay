@@ -63,7 +63,8 @@ rec {
     };
 
   # A VM that boots through a real boot loader, with one check that passes while the system runs
-  # but fails after a boot into a system whose kernel parameters contain `belay-test-bad`. The
+  # but fails after a boot into a system whose kernel parameters contain `belay-test-bad`, and hangs
+  # after one with `belay-test-hang`. The
   # candidates differ from the machine and from each other in their kernel parameters, a boot
   # input.
   bootMachine =
@@ -96,7 +97,13 @@ rec {
         timeout = 60;
         stableSeconds = 2;
         bootCheck.timeout = 20;
-        checks.boot.script = "! grep -qw belay-test-bad /proc/cmdline";
+        checks.boot = {
+          script = ''
+            if grep -qw belay-test-hang /proc/cmdline; then sleep 1000; fi
+            ! grep -qw belay-test-bad /proc/cmdline
+          '';
+          timeout = 1000;
+        };
         # Never passes, and no boot or trial may care.
         checks.optional = {
           script = "exit 1";
@@ -119,6 +126,7 @@ rec {
       [
         "good"
         "bad"
+        "hang"
         "crash"
         "shimmed"
         "unarmed"
@@ -133,6 +141,11 @@ rec {
       environment.etc."belay-test-config".text = name;
     })
     // {
+      # The boot inputs of `good` with another configuration.
+      good-config = {
+        boot.kernelParams = [ "belay-test-good" ];
+        environment.etc."belay-test-config".text = "good-config";
+      };
       # A kernel that panics before it reaches the initrd's init, on every boot.
       panic.boot.kernelParams = [
         "belay-test-panic"

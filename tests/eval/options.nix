@@ -333,6 +333,7 @@ pkgs.runCommand "belay-options" { nativeBuildInputs = [ pkgs.jq ]; } ''
     and .failedUnits == "fail" and .rollbackFailure == "reboot" and .bootProtection == "auto"
     and .bootCheckTimeout == 300 and .shimConfirm == "self" and .restartTriggers == {}
     and .bootLoader.efiSysMountPoint == "/boot"
+    and (.bootLoader | has("configurationLimit"))
     and .checks == [{"name":"app","required":true,"unit":"app.service"},{"name":"site","required":false,"unit":"belay-check-site.service"},{"name":"wan","required":true,"unit":"belay-check-wan.service"}]
     and .hooks == {"beforeTrial":["belay-hook-beforeTrial-snapshot.service"],"afterConfirm":[],"afterRollback":[]}
     and .switchBefore == [{"name":"settings","command":["sync-settings","--ask"]}]

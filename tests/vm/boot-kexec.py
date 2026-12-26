@@ -36,18 +36,22 @@ with subtest("restart kexecs into it and the passing boot check commits it"):
     assert staged() is None
 
 with subtest("a failing boot check cold reboots into the untouched old default"):
+    # Confirmed since the boot, so the default is not the booted system.
+    confirmed = candidates["good-config"]
+    trial(confirmed)
+    assert booted() == good and systemd_boot_default() == confirmed
     bad = candidates["bad"]
     tree = sh(BOOT_TREE)
     trial(bad)
     start_restart()
     await_reboot()
     assert booted() == bad
-    assert profile() == good and sh(BOOT_TREE) == tree
+    assert profile() == confirmed and sh(BOOT_TREE) == tree
     await_reboot()
-    assert booted() == good, "the fallback did not boot the old default"
+    assert booted() == confirmed, "the fallback did not boot the old default"
     report = wait_for_boot_check()
-    assert profile() == good
-    assert systemd_boot_default() == good
+    assert profile() == confirmed
+    assert systemd_boot_default() == confirmed
     assert any(bad in warning for warning in report["boot"]["warnings"]), report
     assert staged() is None
 
@@ -58,9 +62,9 @@ with subtest(
     machine.succeed(f"nix-env -p {PROFILE} --set {shimmed}")
     machine.succeed(f"{shimmed}/bin/switch-to-configuration switch")
     assert staged()["system"] == shimmed, staged()
-    assert staged()["default"] == systemd_boot_default() == good, staged()
+    assert staged()["default"] == systemd_boot_default() == confirmed, staged()
     report = status()
-    assert report["boot_default"] == good, report
+    assert report["boot_default"] == confirmed, report
     printed = restart()
     assert any("kexec" in line for line in printed["boot"]["proof"]), printed
     assert booted() == shimmed

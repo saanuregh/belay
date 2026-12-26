@@ -23,7 +23,10 @@ pub use adapters::{
 use adapters::{arm, counted_entry, drop_exhausted_entry, entry_for};
 
 use crate::systemd;
-use crate::trial::{PROFILE, profile_points_at, profile_system, realpath, switch_command};
+use crate::trial::{
+    PROFILE, generations, held_system, profile_points_at, profile_system, real_switch, realpath,
+    switch_command,
+};
 
 const BOOTED: &str = "/run/booted-system";
 const EFI_VARS: &str = "/sys/firmware/efi/efivars";
@@ -122,7 +125,7 @@ pub fn staged() -> Option<Staged> {
 /// failed boot trial, or the one the system profile holds. A tool may point the profile at a system
 /// before it switches to it, so the loader's own files come first.
 pub fn boot_default() -> Option<String> {
-    if let Some(staged) = staged() {
+    if let Some(staged) = staged().filter(|staged| !staged.default.is_empty()) {
         return Some(staged.default);
     }
     let kind = BelayConfig::read(Path::new("/run/current-system"))
@@ -144,7 +147,7 @@ pub fn boot_default() -> Option<String> {
 /// read, the boot default falls back to `target`).
 pub fn boots_next(new: &str, target: &str) -> bool {
     if let Some(staged) = staged() {
-        return staged.system == new;
+        return staged.holds(new);
     }
     let kind = BelayConfig::read(Path::new("/run/current-system"))
         .map_or(LoaderKind::Other, |config| config.boot_loader.kind);
@@ -174,10 +177,10 @@ pub struct Kept {
 /// Keeps a system for the next boot. A confirmed system ([`Activated::Yes`]) without a boot input
 /// change, or any system without a deferring protection, becomes the boot default now
 /// (`counting` arms its tries this way). Otherwise it is staged: `kexec` touches nothing; a
-/// one-time entry points the profile at it, installs the booted system's loader so the default
-/// stays old, and arms the entry. When arming fails, it stays staged without the entry: the
-/// default stays old and a restart into it is not protected. The loader is read back afterwards;
-/// a mismatch is an error.
+/// one-time entry points the profile at it, installs the loader of the system to fall back to
+/// ([`fallback`]) so the default stays old, and arms the entry. When arming fails, it stays staged
+/// without the entry: the default stays old and a restart into it is not protected. The loader is
+/// read back afterwards; a mismatch is an error.
 pub fn keep(
     new: &str,
     target: &str,
@@ -205,20 +208,24 @@ pub fn keep(
         let record = if plan.resolved.protection == Protection::Kexec {
             staged(boot_default().unwrap_or_else(|| booted.clone()), false)
         } else {
-            match stage(new, target, &booted, kind, environment) {
+            let default = fallback(kind, new, &booted);
+            match stage(new, target, &default, kind, environment) {
                 Ok(proof) => {
                     report.armed = true;
                     report.proof = proof;
-                    staged(booted.clone(), true)
+                    staged(default, true)
                 }
                 Err(why) => {
                     if let Err(error) = clear(kind) {
                         eprintln!("belay-host: {error}");
                     }
-                    let default = default_system(kind)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| booted.clone());
+                    if let Err(wrong) = prove_default(kind, &default) {
+                        boot::write_record(STAGED_FILE, &staged(String::new(), false))?;
+                        return Err(Error::Command {
+                            command: format!("keep {new} for the next boot"),
+                            message: format!("{why}; {wrong}, so do not restart this host"),
+                        });
+                    }
                     report.warnings.push(format!(
                         "could not arm the one-time boot entry ({why}); {new} is staged without \
                          it, so the boot default stays {default} and a restart into {new} is not \
@@ -346,30 +353,76 @@ pub fn commit(
     }
 }
 
-/// Stages `new` behind the booted system and arms its one-time entry; the proof, or why not.
+/// The system that stays the boot default while `new` is staged, and that a failed boot trial goes
+/// back to: what the loader starts now, usually the last system confirmed, when its boot inputs are
+/// those of the booted system. Otherwise its kernel or initrd is untested here, and the booted
+/// system it is.
+pub fn fallback(kind: LoaderKind, new: &str, booted: &str) -> String {
+    let confirmed = || -> Result<Option<String>, Error> {
+        let Some(system) = default_system(kind)? else {
+            return Ok(None);
+        };
+        if system == new || !real_switch(&system).exists() {
+            return Ok(None);
+        }
+        let reasons = restart_reasons(Path::new(booted), Path::new(&system), &systemd::liveness)?;
+        Ok((!boot::boot_inputs_changed(&reasons)).then_some(system))
+    };
+    match confirmed() {
+        Ok(Some(system)) => system,
+        Ok(None) => booted.to_string(),
+        Err(error) => {
+            eprintln!("belay-host: {error}; the booted system stays the boot default");
+            booted.to_string()
+        }
+    }
+}
+
+/// Whether `system`, which the generations of `target` hold, is in the menu that its own installer
+/// writes for systemd-boot: the newest generations of the system profile, up to a limit.
+fn in_menu(system: &str, target: &str) -> Result<bool, Error> {
+    let limit = match BelayConfig::read(Path::new(system)) {
+        Ok(config) => config.boot_loader.configuration_limit,
+        Err(error) => {
+            eprintln!("belay-host: {error}; only the newest generation is sure to be in the menu");
+            Some(1)
+        }
+    };
+    let limit = limit.filter(|&limit| limit > 0).unwrap_or(usize::MAX);
+    Ok(generations()?
+        .iter()
+        .rev()
+        .take(limit)
+        .any(|link| held_system(link).as_deref() == Some(target)))
+}
+
+/// Stages `new` behind `default` and arms its one-time entry; the proof, or why not.
 fn stage(
     new: &str,
     target: &str,
-    booted: &str,
+    default: &str,
     kind: LoaderKind,
     environment: &[(String, String)],
 ) -> Result<Vec<String>, String> {
+    let default_target = profile_target(Path::new(default));
     set_profile(target).map_err(|e| e.to_string())?;
-    install(booted, environment).map_err(|e| e.to_string())?;
-    let default = default_system(kind).map_err(|e| e.to_string())?;
-    if default.as_deref() != Some(booted) {
-        return Err(format!(
-            "after installing {booted}'s boot loader, the default is {}",
-            default.as_deref().unwrap_or("unknown")
-        ));
+    if kind == LoaderKind::SystemdBoot
+        && !in_menu(default, &default_target).map_err(|e| e.to_string())?
+    {
+        // NixOS would make the newest generation the default instead, here the untested one, so
+        // `default` becomes the newest.
+        systemd::run("nix-env", &["--profile", PROFILE, "--set", &default_target])
+            .map_err(|e| e.to_string())?;
     }
+    install(default, environment).map_err(|e| e.to_string())?;
+    let proof = prove_default(kind, default)?;
     let entry = entry_for(kind, new)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("the boot loader has no entry for {new}"))?;
     arm(kind, &entry).map_err(|e| e.to_string())?;
     match armed(kind).map_err(|e| e.to_string())? {
         Some(armed) if armed == entry => Ok(vec![
-            format!("the boot loader starts {booted} by default"),
+            proof,
             format!("the next boot tries {new} once ({entry})"),
         ]),
         other => Err(format!(

@@ -295,12 +295,14 @@ pub fn pick_interactive(
 }
 
 /// Where a rollback goes: the generation `to`; else, when the running system is in no generation
-/// (`nixos-rebuild test`), the profile's own; else the newest one before the profile's that holds
+/// (`nixos-rebuild test`), or another system than the profile's is `staged` (the boot menu had no room
+/// for the old one, or `kexec` tries it), the profile's own; else the newest one before the profile's that holds
 /// another system. Two generations may hold the same system, and after a rollback the newest does.
 pub fn choose<'a>(
     all: &'a [Generation],
     current: Option<u64>,
     running: &str,
+    staged: Option<&str>,
     to: Option<u64>,
 ) -> Result<&'a Generation> {
     if let Some(to) = to {
@@ -320,7 +322,8 @@ pub fn choose<'a>(
         .iter()
         .find(|generation| Some(generation.number) == current)
         .ok_or_else(|| Error::refused("the system profile points at no generation"))?;
-    if !all.iter().any(|generation| generation.system == running) {
+    let staged_behind_profile = staged.is_some_and(|staged| staged != profile.system);
+    if staged_behind_profile || !all.iter().any(|generation| generation.system == running) {
         return Ok(profile);
     }
     all.iter()
@@ -379,7 +382,9 @@ mod tests {
 
     fn chosen(systems: &[(u64, &str)], current: u64, running: &str) -> u64 {
         let all = generations(systems);
-        choose(&all, Some(current), running, None).unwrap().number
+        choose(&all, Some(current), running, None, None)
+            .unwrap()
+            .number
     }
 
     #[test]
@@ -410,6 +415,20 @@ mod tests {
     }
 
     #[test]
+    fn a_staged_system_goes_back_to_the_old_one_the_profile_holds_again() {
+        // `c` runs, staged, and belay made `a` the newest generation to keep it in the boot menu.
+        let all = generations(&[(1, "a"), (2, "c"), (3, "a")]);
+        let target = choose(&all, Some(3), "c", Some("c"), None).unwrap();
+        assert_eq!(target.number, 3);
+        // Kept for the next boot only, so `a` still runs.
+        let target = choose(&all, Some(3), "a", Some("c"), None).unwrap();
+        assert_eq!(target.number, 3);
+        // As usual the profile holds the staged system.
+        let target = choose(&all, Some(2), "c", Some("c"), None).unwrap();
+        assert_eq!(target.number, 1);
+    }
+
+    #[test]
     fn a_profile_that_was_moved_back_looks_further_back_only() {
         assert_eq!(chosen(&[(1, "a"), (2, "b"), (3, "c")], 2, "b"), 1);
     }
@@ -417,8 +436,8 @@ mod tests {
     #[test]
     fn a_named_generation() {
         let all = generations(&[(1, "a"), (2, "b"), (3, "c")]);
-        assert_eq!(choose(&all, Some(3), "c", Some(1)).unwrap().number, 1);
-        let error = choose(&all, Some(3), "c", Some(9)).unwrap_err();
+        assert_eq!(choose(&all, Some(3), "c", None, Some(1)).unwrap().number, 1);
+        let error = choose(&all, Some(3), "c", None, Some(9)).unwrap_err();
         assert_eq!(error.exit, exit::USAGE);
         assert!(error.to_string().contains("1, 2, 3"), "{error}");
         assert!(error.hint.as_deref().unwrap().contains("belay generations"));
@@ -427,9 +446,9 @@ mod tests {
     #[test]
     fn nothing_to_go_back_to() {
         let all = generations(&[(4, "a"), (5, "a")]);
-        let error = choose(&all, Some(5), "a", None).unwrap_err();
+        let error = choose(&all, Some(5), "a", None, None).unwrap_err();
         assert_eq!(error.exit, exit::REFUSED);
-        assert!(choose(&all, None, "a", None).is_err());
+        assert!(choose(&all, None, "a", None, None).is_err());
     }
 
     #[test]
