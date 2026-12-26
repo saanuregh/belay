@@ -1,3 +1,4 @@
+# The belay command, with the engine beside it for switches of the machine it runs on.
 {
   lib,
   stdenv,
@@ -6,6 +7,8 @@
   pkg-config,
   sqlite,
   usage,
+  belay-host ? callPackage ./package-host.nix { },
+  callPackage,
 }:
 let
   workspace = lib.importTOML ../Cargo.toml;
@@ -24,6 +27,7 @@ rustPlatform.buildRustPackage {
   };
 
   cargoLock.lockFile = ../Cargo.lock;
+  cargoBuildFlags = [ "--package=belay" ];
 
   nativeBuildInputs = [
     installShellFiles
@@ -35,7 +39,11 @@ rustPlatform.buildRustPackage {
   # inside Nix, while non-Nix `cargo` builds stay self-contained via rusqlite's `bundled` feature.
   buildInputs = [ sqlite ];
 
-  postInstall = lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
+  postInstall = ''
+    ln -s ${belay-host}/bin/belay-host $out/bin/belay-host
+    install -Dm644 ${../LICENSE} ${../LICENSE-GPL-3.0} -t $out/share/doc/belay
+  ''
+  + lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
     installShellCompletion --cmd belay \
       --bash <($out/bin/belay completions bash) \
       --zsh <($out/bin/belay completions zsh) \
@@ -50,7 +58,12 @@ rustPlatform.buildRustPackage {
 
   meta = {
     description = "Safety-first deploys for NixOS hosts you can't afford to lose";
-    license = lib.licenses.gpl3Only;
+    # The command is GPL-3.0-only, with `rom` under the EUPL-1.2; the engine beside it is MIT.
+    license = [
+      lib.licenses.gpl3Only
+      lib.licenses.eupl12
+      lib.licenses.mit
+    ];
     mainProgram = "belay";
     platforms = lib.platforms.linux;
   };

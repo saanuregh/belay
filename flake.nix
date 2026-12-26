@@ -16,6 +16,7 @@
       forAllSystems = lib.genAttrs systems;
       overlay = final: _prev: {
         belay = final.callPackage ./nix/package.nix { };
+        belay-host = final.callPackage ./nix/package-host.nix { };
       };
       pkgsFor =
         system:
@@ -53,6 +54,8 @@
         {
           default = pkgs.belay;
           belay = pkgs.belay;
+          belay-host = pkgs.belay-host;
+          options-reference = import ./nix/options-reference.nix { inherit pkgs self; };
         }
       );
 
@@ -71,6 +74,11 @@
               pkgs.clippy
               pkgs.rustfmt
               pkgs.nixfmt
+              pkgs.ruff
+              pkgs.shellcheck
+              pkgs.python3
+              pkgs.jq
+              pkgs.cargo-audit
             ];
           };
         }
@@ -96,6 +104,8 @@
                 ./tests/fixtures
               ];
             };
+            cargoBuildFlags = [ ];
+            postInstall = "";
             nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.clippy ];
             buildPhase = ''
               runHook preBuild

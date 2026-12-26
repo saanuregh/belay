@@ -188,8 +188,17 @@ let
     "wrapper and belay.json are written into the toplevel" =
       lib.hasInfix "$out/bin/belay-host" enabled.system.systemBuilderCommands
       && lib.hasInfix "$out/belay.json" enabled.system.systemBuilderCommands;
-    "package is on the system path" =
-      builtins.elem enabled.belay.package enabled.environment.systemPackages;
+    "the command is on the system path, or the engine alone" =
+      builtins.elem enabled.belay.command.package enabled.environment.systemPackages
+      && (
+        let
+          without = eval (enabledWith {
+            command.enable = false;
+          });
+        in
+        builtins.elem without.belay.package without.environment.systemPackages
+        && !(builtins.elem without.belay.command.package without.environment.systemPackages)
+      );
     "deploy facts do not change the toplevel" =
       enabled.system.build.toplevel.drvPath == withDeploy.system.build.toplevel.drvPath;
     "deploy facts evaluate" =

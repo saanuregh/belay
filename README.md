@@ -163,8 +163,10 @@ The settings name programs that belay runs on your machine, so `belay --flake RE
 
 ### Installing the command
 
-Add `belay.packages.<system>.default` to your machine's packages. `belay` is a single
-self-contained binary with live Nix build graphs (`rom`) and structured package diffs (`dix`)
+`belay.enable` installs it. On a machine without that, such as a CI runner, add
+`belay.packages.<system>.default` to its packages. A host that is only deployed to can do without the
+command (`belay.command.enable = false`): an update of the command alone then gives it no new system.
+`belay` is a single self-contained binary with live Nix build graphs (`rom`) and structured package diffs (`dix`)
 compiled in — no separate tools are required. Dynamic bash, zsh, and fish completions and the
 `man belay` manual page are installed automatically; print or install completions for `bash`,
 `zsh`, `fish`, `nu`, `elvish`, or `powershell` with `belay completions <shell> [--install]`. To
