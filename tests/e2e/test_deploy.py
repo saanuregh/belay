@@ -3,8 +3,10 @@ order, waves, check messages, confirms and the JSON output."""
 
 import json
 import os
+import tempfile
 import time
 import unittest
+from pathlib import Path
 
 from harness import (
     ALL,
@@ -21,6 +23,7 @@ from harness import (
     inventory,
     is_engine,
     new,
+    on_terminal,
     rolled_back,
     settings,
     summary,
@@ -304,7 +307,7 @@ class CheckMessages(unittest.TestCase):
             "state": "passed",
             "message": "ok\x1b[2K\x1b[1A\x1b]0;title\x07 \x1b[32mdone",
         }
-        status = answer(75, trial=trial("canary", "awaiting-confirm", checks=[hostile]))
+        status = answer(0, trial=trial("canary", "awaiting-confirm", checks=[hostile]))
         run = belay(
             "deploy",
             "canary",
@@ -319,7 +322,7 @@ class CheckMessages(unittest.TestCase):
             "web-1",
             statuses=[
                 answer(
-                    75, trial=trial("web-1", "awaiting-confirm", checks=[WARNING_CHECK])
+                    0, trial=trial("web-1", "awaiting-confirm", checks=[WARNING_CHECK])
                 )
             ],
         )
@@ -353,9 +356,9 @@ class Waves(unittest.TestCase):
         failing = engine(
             "web-1",
             statuses=[
-                answer(75, trial=trial("web-1", "awaiting-confirm", seconds_left=45)),
-                answer(75, trial=trial("web-1", "awaiting-confirm", seconds_left=31)),
-                answer(75, trial=trial("web-1", "awaiting-confirm", seconds_left=20)),
+                answer(0, trial=trial("web-1", "awaiting-confirm", seconds_left=45)),
+                answer(0, trial=trial("web-1", "awaiting-confirm", seconds_left=31)),
+                answer(0, trial=trial("web-1", "awaiting-confirm", seconds_left=20)),
                 {
                     **answer(
                         1,
@@ -411,7 +414,7 @@ class Waves(unittest.TestCase):
         fake = engine(
             "web-1",
             statuses=[
-                answer(75, trial=trial("web-1", "awaiting-confirm", seconds_left=33)),
+                answer(0, trial=trial("web-1", "awaiting-confirm", seconds_left=33)),
                 rolled_back("web-1"),
             ],
         )
@@ -469,7 +472,7 @@ class Confirm(unittest.TestCase):
     def test_no_confirm_once_the_timer_ran_low_during_the_proofs(self):
         def awaiting(left):
             return answer(
-                75, trial=trial("canary", "awaiting-confirm", seconds_left=left)
+                0, trial=trial("canary", "awaiting-confirm", seconds_left=left)
             )
 
         fake = engine(
@@ -514,6 +517,57 @@ class Ask(unittest.TestCase):
         self.assertEqual(run.code, 3, run.err)
         self.assertIn("--ask", run.err)
         self.assertEqual(run.calls, [])
+
+    def test_what_was_approved_is_built(self):
+        def evaluations(run):
+            return len([argv for argv in run.nix("eval") if "drvPath" in argv[-1]])
+
+        yes = [("Proceed", "y")]
+        run = on_terminal("deploy", "canary", "--ask", answers=yes, fixture=deploying())
+        self.assertEqual(run.code, 0, run.out)
+        self.assertEqual(evaluations(run), 1)
+
+        # A hook may change the flake, so its system is evaluated again: here, to the same one.
+        run = on_terminal(
+            "deploy",
+            "canary",
+            "--ask",
+            answers=yes,
+            fixture=deploying(),
+            settings=settings(beforeBuild={"10": hook("build")}),
+        )
+        self.assertEqual(run.code, 0, run.out)
+        self.assertEqual(evaluations(run), 2)
+
+    def test_a_no_changes_nothing(self):
+        run = on_terminal(
+            "deploy", "canary", "--ask", answers=[("Proceed", "n")], fixture=deploying()
+        )
+        self.assertEqual(run.code, 3, run.out)
+        self.assertEqual(engine_calls(run), [])
+
+    def test_systems_a_hook_changed_are_approved_again(self):
+        # The hook gives the canary another system.
+        change = (
+            "import json, os; path = os.environ['STUB_TOPLEVELS'];"
+            "systems = json.load(open(path)); systems['canary'] = systems['web-1'];"
+            "json.dump(systems, open(path, 'w'))"
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            systems = Path(folder) / "toplevels.json"
+            systems.write_text(json.dumps(TOPLEVELS))
+            run = on_terminal(
+                "deploy",
+                "canary",
+                "--ask",
+                answers=[("Proceed", "y"), ("Deploy them?", "n")],
+                fixture=deploying(),
+                settings=settings(beforeBuild={"10": ["python3", "-c", change]}),
+                env={"STUB_TOPLEVELS": str(systems)},
+            )
+        self.assertEqual(run.code, 3, run.out)
+        self.assertEqual(engine_calls(run), [])
+        self.assertEqual(run.nix("build"), [])
 
     def test_ask_and_json_exclude_each_other(self):
         run = belay("deploy", "canary", "--ask", "--json")

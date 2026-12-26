@@ -22,7 +22,7 @@ def pending(host, address=None):
     """The fixture hosts, with a trial on `host` that awaits its confirm."""
     fixture = deploying()
     fixture[address or host]["engine"] = answer(
-        75, trial=trial(host, "awaiting-confirm")
+        0, trial=trial(host, "awaiting-confirm")
     )
     return fixture
 
