@@ -199,6 +199,17 @@ impl TrialDir {
         }
     }
 
+    /// Stops both rollback timers of a trial whose decision was claimed. A failure is only logged: a
+    /// timer that fires now finds the link and skips its rollback.
+    pub fn stop_timers(&self) {
+        if let Err(error) = systemd::stop(&[
+            &units::rollback_activation_timer(&self.id),
+            &units::rollback_confirm_timer(&self.id),
+        ]) {
+            eprintln!("belay-host: {error}");
+        }
+    }
+
     /// Waits until the trial settles ([`outcome::settled`]) and returns how it stands.
     pub fn wait(&self) -> Result<(TrialState, TrialFiles), Error> {
         loop {

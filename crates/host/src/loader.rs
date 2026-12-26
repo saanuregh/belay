@@ -432,9 +432,7 @@ fn list_in_menu(system: &str, target: &str, kind: LoaderKind) -> Result<(), Erro
 fn stage(unarmed: &Staged, environment: &[(String, String)]) -> Result<Vec<String>, String> {
     let (new, default, kind) = (&unarmed.system, &unarmed.default, unarmed.loader);
     let text = |error: Error| error.to_string();
-    let default_target = generation_target(default, &unarmed.target)
-        .map_err(text)?
-        .unwrap_or_else(|| default.clone());
+    let default_target = generation_target(default, &unarmed.target).map_err(text)?;
     set_profile(&unarmed.target).map_err(text)?;
     list_in_menu(default, &default_target, kind).map_err(text)?;
     install(default, environment).map_err(text)?;

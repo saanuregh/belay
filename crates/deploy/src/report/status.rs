@@ -429,8 +429,7 @@ fn detailed(
         lines.push(("failed units", wrap(&report.failed_units.join(", "))));
     }
     if open_trial(report).is_some() {
-        let host = [machine.host.as_str()];
-        let hosts = if machine.here { &[][..] } else { &host[..] };
+        let hosts: &[&str] = if machine.here { &[] } else { &[&machine.host] };
         lines.push(("to undo it", typed.rollback(hosts)));
     }
     lines

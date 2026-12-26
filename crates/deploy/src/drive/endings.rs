@@ -99,11 +99,16 @@ pub(super) fn rolled_back(
 
 /// `start --goal boot` ended without a clear answer. It runs no trial, so nothing would undo what it did.
 pub(super) fn boot_in_doubt(start: &Answer) -> Driven {
-    let lost = ssh::unreachable(&start.output);
-    let what = if lost {
-        "the connection broke while the new system was kept for the next boot"
+    let (what, look) = if ssh::unreachable(&start.output) {
+        (
+            "the connection broke while the new system was kept for the next boot",
+            Look::Silent { timer: false },
+        )
     } else {
-        "the engine could not keep the new system for the next boot"
+        (
+            "the engine could not keep the new system for the next boot",
+            Look::Status,
+        )
     };
     let mut details = vec![format!("{what} ({})", start.why())];
     details.extend(start.report.as_ref().map(words::state));
@@ -114,11 +119,7 @@ pub(super) fn boot_in_doubt(start: &Answer) -> Driven {
         start.report.clone(),
         details,
     )
-    .look(if lost {
-        Look::Silent { timer: false }
-    } else {
-        Look::Status
-    })
+    .look(look)
 }
 
 /// The new system runs, but the host did not keep it as asked; `what` when the engine does not say.
