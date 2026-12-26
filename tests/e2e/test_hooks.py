@@ -99,6 +99,7 @@ class Password(unittest.TestCase):
         started = time.monotonic()
         run = belay("deploy", "web-1", fixture=deploying(), settings=floods)
         self.assertEqual(run.code, 3, run.err)
+        self.assertIn("more than 65536 bytes", run.err)
         self.assertLess(time.monotonic() - started, 30)
         self.assertEqual(engine_calls(run, "start"), [])
 

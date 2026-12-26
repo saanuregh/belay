@@ -71,10 +71,13 @@ if host.get("asks") and "BatchMode=yes" in options:
 
 approved = os.path.join(os.environ.get("STUB_STATE", ""), address + ".approved")
 if host.get("holds") and not os.path.exists(approved):
-    print("# To authenticate, visit: https://login.example.net/a/1", file=sys.stderr, flush=True)
+    sys.stderr.write("# To authenticate, visit: https://login.example.net/a/1")
+    sys.stderr.flush()
     time.sleep(min(host["holds"], 4))
     limits = dict(option.split("=", 1) for option in options)
-    if host["holds"] > int(limits["ServerAliveInterval"]) * int(limits["ServerAliveCountMax"]):
+    if host["holds"] > int(limits["ServerAliveInterval"]) * int(
+        limits["ServerAliveCountMax"]
+    ):
         print(f"Connection to {address} port 22 timed out", file=sys.stderr)
         sys.exit(255)
     open(approved, "w").close()
@@ -85,7 +88,9 @@ if command[:2] == ["sh", "-c"] and command[2].startswith("printf 'uid="):
     if host.get("keys") is not None:
         print("trusted-public-keys=" + " ".join(host["keys"]))
     else:
-        print("trusted-public-keys-error=error: experimental Nix feature 'nix-command' is disabled")
+        print(
+            "trusted-public-keys-error=error: experimental Nix feature 'nix-command' is disabled"
+        )
     engine = host.get("engine")
     time.sleep((engine or {}).get("delay", 0))
     if folder:

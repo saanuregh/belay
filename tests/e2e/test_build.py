@@ -138,13 +138,24 @@ class Reach(unittest.TestCase):
         run = belay("plan", "--all", fixture=hosts(web_1={"holds": 60}))
         self.assertEqual(run.code, 0, run.err)
         self.assertIn("web-1 | # To authenticate, visit: https://", run.err)
-        self.assertIn("web-1 has not let belay in yet", run.err)
+        self.assertIn("web-1 has not answered yet", run.err)
         self.assertEqual(run.err.count("To authenticate"), 1)
         # Nobody approves it: one attempt says so.
         run = belay("plan", "web-1", fixture=hosts(web_1={"holds": 600}))
         self.assertEqual(run.code, 3, run.err)
         self.assertIn("the login was not finished in time", run.err)
         self.assertEqual(len([c for c in run.ssh() if c["address"] == "web-1"]), 1)
+        # Only the address where ssh may want to ask is tried again.
+        fixture = hosts()
+        gw = fixture["gw.tail.example.net"]
+        fixture["192.168.1.1"] = {**gw, "asks": True}
+        fixture["gw.tail.example.net"] = {**gw, "holds": 600}
+        run = belay("plan", "gw", fixture=fixture)
+        self.assertEqual(run.code, 0, run.err)
+        self.assertEqual(
+            [call["address"] for call in run.ssh()][:3],
+            ["gw.tail.example.net", "192.168.1.1", "192.168.1.1"],
+        )
 
     def test_a_plan_leaves_out_the_hosts_a_deploy_would_refuse(self):
         fixture = hosts(web_1={"unreachable": True})

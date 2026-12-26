@@ -1,8 +1,9 @@
 //! The system `ssh`: argv building (pure) and a runner that feeds stdin and captures output.
 //!
 //! Every call carries keepalives, so a session that a switch cuts (a VPN restarting under it)
-//! ends within seconds instead of hanging past a deadline. A fresh connection never joins or
-//! starts a multiplexed master, so it proves that a new login works.
+//! ends within seconds instead of hanging past a deadline; only a run's first login may take
+//! [`LOGIN_WAIT`]. A fresh connection never joins or starts a multiplexed master, so it proves that
+//! a new login works.
 
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -56,13 +57,22 @@ pub fn unreachable(output: &Output) -> bool {
 pub fn no_connection(stderr: &str) -> bool {
     [
         "Connection refused",
-        "timed out",
+        "Connection timed out",
         "No route to host",
         "Network is unreachable",
         "Could not resolve hostname",
     ]
     .iter()
     .any(|reason| stderr.contains(reason))
+        || stderr
+            .lines()
+            .any(|line| login_ran_out(line) || line.contains("Timeout, server "))
+}
+
+/// OpenSSH's words for a server that answered, and then did not finish the login. What the server itself
+/// wrote stands before them, on the same line when it has no end.
+fn login_ran_out(line: &str) -> bool {
+    line.contains("Connection to ") && line.ends_with(" timed out")
 }
 
 /// Why ssh could not log in, from its messages, without the address that the caller names.
@@ -72,10 +82,7 @@ pub fn reason(stderr: &str) -> String {
     let last = last.unwrap_or("ssh gave no reason");
     match last.strip_prefix("ssh: connect to host ") {
         Some(rest) => rest.split_once(": ").map_or(rest, |(_, why)| why),
-        // OpenSSH's words for a server that answered, and then did not finish the login.
-        None if last.starts_with("Connection to ") && last.ends_with(" timed out") => {
-            "the login was not finished in time"
-        }
+        None if login_ran_out(last) => "the login was not finished in time",
         None => last,
     }
     .to_string()

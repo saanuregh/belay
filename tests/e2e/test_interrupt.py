@@ -43,7 +43,7 @@ class Interrupt(unittest.TestCase):
         )
         self.assertEqual(run.code, 130, run.err)
         self.assertEqual(len(run.ssh()), 1)
-        self.assertNotIn("has not let belay in yet", run.err)
+        self.assertNotIn("has not answered yet", run.err)
 
     def test_an_interrupt_rolls_back_trials_in_flight(self):
         run = during(
@@ -155,6 +155,8 @@ class Interrupt(unittest.TestCase):
         )
         self.assertEqual(run.code, 130, run.err)
         self.assertEqual([c for c in run.calls if c["program"] == "hook"], [])
+        # Nothing about the host needs fixing.
+        self.assertEqual(ended(run)["canary"][0], "skipped")
 
     def test_ctrl_c_ends_a_build_on_a_host_and_is_no_failed_build(self):
         fixture = deploying()

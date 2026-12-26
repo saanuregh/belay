@@ -475,6 +475,8 @@ impl Lane<'_> {
                 copy.stderr.trim()
             )));
         }
+        // A program that starts after belay was told to stop is not told again.
+        interrupt::check()?;
         let output = ssh::run_until_stopped(
             &reached.target,
             Connection::Shared,

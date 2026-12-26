@@ -30,8 +30,8 @@ pub enum Stderr<'a> {
     /// The operator's terminal line by line as it comes, without escape sequences, and with this name
     /// before each line when several write at once. It is captured too.
     Forward(Option<&'a str>),
-    /// This function, line by line as it comes, without escape sequences. It is captured too.
-    To(&'a (dyn Fn(&str) + Sync)),
+    /// This function, as it comes. It is captured too.
+    To(&'a (dyn Fn(&[u8]) + Sync)),
     Capture,
 }
 
@@ -245,14 +245,23 @@ pub fn capture_within(
         feed(scope, input, stdin, label);
         let errors = scope.spawn(|| -> std::io::Result<String> {
             let mut text = String::new();
-            if let Some(mut pipe) = err {
+            let Some(mut pipe) = err else {
+                return Ok(text);
+            };
+            if let Stderr::To(listen) = stderr {
+                let mut bytes = Vec::new();
+                drain(&mut pipe, &ended, |chunk| {
+                    listen(chunk);
+                    bytes.extend_from_slice(chunk);
+                })?;
+                text = ui::plain_text(&String::from_utf8_lossy(&bytes));
+            } else {
                 drain_lines(&mut pipe, &ended, |line| {
                     let line = ui::plain_text(line);
                     match stderr {
                         Stderr::Forward(Some(name)) => errln!("{name} | {line}"),
                         Stderr::Forward(None) => errln!("{line}"),
-                        Stderr::To(listen) => listen(&line),
-                        Stderr::Inherit | Stderr::Capture => {}
+                        Stderr::Inherit | Stderr::To(_) | Stderr::Capture => {}
                     }
                     text.push_str(&line);
                     text.push('\n');

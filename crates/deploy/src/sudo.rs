@@ -337,6 +337,13 @@ pub fn run_password_command(mut command: Command, label: &str, hosts: &[String])
     let (status, _) = waited.map_err(|source| {
         failed(format!("waiting for the password command `{label}` failed")).with_source(source)
     })?;
+    // First: a command whose output is not read to its end fails because of that.
+    let output = output.map_err(|source| {
+        failed(format!(
+            "reading the password command `{label}`'s output failed"
+        ))
+        .with_source(source)
+    })?;
     if !status.success() {
         return Err(failed(format!(
             "the password command `{label}` failed ({status})"
@@ -353,12 +360,7 @@ pub fn run_password_command(mut command: Command, label: &str, hosts: &[String])
         }
         Err(panic) => std::panic::resume_unwind(panic),
     }
-    output.map_err(|source| {
-        failed(format!(
-            "reading the password command `{label}`'s output failed"
-        ))
-        .with_source(source)
-    })
+    Ok(output)
 }
 
 /// Reads `host=password` lines (split at the first `=`) for the `wanted` hosts. Warnings name a
