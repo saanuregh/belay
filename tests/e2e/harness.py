@@ -286,6 +286,11 @@ def table(text):
     return [line.split() for line in text.splitlines()]
 
 
+def plan_rows(run):
+    [line] = run.out.splitlines()
+    return {row["host"]: row for row in json.loads(line)["hosts"]}
+
+
 def summary(run):
     """The deploy's summary table by host: host, build, trial, restart, runs, boots."""
     rows = table(run.out)
