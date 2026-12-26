@@ -9,11 +9,13 @@ use std::process::Command;
 
 use belay_host::Error;
 use belay_host::config::{BelayConfig, RollbackFailure};
+use belay_host::outcome;
 use belay_host::script::{self, TimerKind, UNIT_DIR};
 use belay_host::state::{STATE_VERSION, TrialState};
 use belay_protocol::{Phase, ResultKind, units};
 
-use super::{StartOptions, TrialDir, profile_points_at, real_switch};
+use super::profile::{generation_target, profile_points_at};
+use super::{StartOptions, TrialDir, real_switch};
 use crate::{Failure, loader, systemd, worker};
 
 const GC_ROOTS: &str = "/nix/var/nix/gcroots/auto";
@@ -33,17 +35,28 @@ pub(super) struct Arm<'a> {
 /// host is as it was, so a failure is a refusal.
 pub(super) fn arm(arm: Arm) -> Result<TrialDir, Failure> {
     let dir = new_trial(&arm).map_err(Failure::before_change)?;
-    let armed = arm_into(&dir, &arm)
-        .map_err(Failure::before_change)
-        // A worker that started after all may have changed the host: not a refusal.
-        .and_then(|()| start_worker(&dir, &arm).map_err(Failure::Error));
-    match armed {
-        Ok(()) => Ok(dir),
-        Err(error) => {
-            cleanup(&dir);
-            Err(error)
-        }
+    if let Err(error) = arm_into(&dir, &arm) {
+        cleanup(&dir);
+        return Err(Failure::before_change(error));
     }
+    let Err(error) = start_worker(&dir, &arm) else {
+        return Ok(dir);
+    };
+    let id = &dir.id;
+    let worker = systemd::show(&units::trial_service(id), &outcome::UNIT_PROPERTIES);
+    if worker.is_ok_and(|properties| outcome::unit_unknown(&properties)) {
+        cleanup(&dir);
+        return Err(Failure::before_change(error));
+    }
+    // The reply was lost, not the request: the worker may be activating the new system, and only the
+    // rollback brings the host back from there. The timer does it when this start fails too.
+    eprintln!(
+        "belay-host: {error}; the worker of trial {id} may have started, so it is rolled back"
+    );
+    if let Err(error) = systemd::start_no_block(&units::rollback_service(id)) {
+        eprintln!("belay-host: {error}; the activation timer rolls it back");
+    }
+    Ok(dir)
 }
 
 /// Checks what the rollback needs, and makes the trial's directory in place of earlier trials'.
@@ -99,6 +112,12 @@ fn arm_into(dir: &TrialDir, arm: &Arm) -> Result<(), Error> {
         old_switch: real_switch(&arm.old).to_string_lossy().into_owned(),
         tools: old_tools(&arm.old),
         restore_profile: state.profile_had_new,
+        old_target: state
+            .profile_had_new
+            .then(|| generation_target(&arm.old, &arm.target))
+            .transpose()?
+            .flatten()
+            .unwrap_or_else(|| arm.old.clone()),
         menu_limit: state
             .profile_had_new
             .then(|| loader::menu_limit(&arm.old, arm.config.boot_loader.kind))

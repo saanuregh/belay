@@ -211,7 +211,8 @@ pub fn confirm_unit_args(state: &TrialState, wait: bool) -> Vec<String> {
 }
 
 /// Ends a trial before anything was activated, or with nothing to undo: claims the decision so
-/// no timer rolls back, and records the refusal.
+/// no timer rolls back, and records the refusal. When the claim fails, the timer still runs and
+/// rolls back.
 fn refuse(
     dir: &TrialDir,
     mut state: TrialState,
@@ -219,16 +220,19 @@ fn refuse(
     output: String,
 ) -> Result<i32, Error> {
     let id = &state.id;
-    systemd::stop(&[
-        &units::rollback_activation_timer(id),
-        &units::rollback_confirm_timer(id),
-    ])?;
     if let Some(held) = dir.claim(DecisionLink::RollingBack)? {
         eprintln!(
             "belay-host: the trial was already decided ({}); not recording the refusal",
             crate::name(&held)
         );
         return Ok(0);
+    }
+    // A timer that fires now finds the link and skips its rollback.
+    if let Err(error) = systemd::stop(&[
+        &units::rollback_activation_timer(id),
+        &units::rollback_confirm_timer(id),
+    ]) {
+        eprintln!("belay-host: {error}");
     }
     eprintln!("belay-host: refused: {output}");
     state.message = Some("nothing was activated".into());
@@ -271,17 +275,18 @@ fn refuse(
 }
 
 /// One round of these checks. A oneshot check is started again and its output kept; while it runs,
-/// the file `running` names its unit. One that still runs after `limit` is pending.
+/// the file `running` names its unit. One that still runs at `deadline`, one time for all of them, is
+/// pending.
 pub fn sample(
     checks: &[CheckConfig],
     running: Option<&Path>,
-    limit: Option<Duration>,
+    deadline: Option<Instant>,
 ) -> (Vec<CheckSample>, BTreeMap<String, String>) {
     let mut samples = Vec::new();
     let mut outputs = BTreeMap::new();
     for check in checks {
         let mut output = String::new();
-        let sampled = sample_one(check, running, limit, &mut output);
+        let sampled = sample_one(check, running, deadline, &mut output);
         samples.push(sampled.unwrap_or_else(|message| CheckSample {
             name: check.name.clone(),
             unit: check.unit.clone(),
@@ -310,7 +315,7 @@ impl Drop for RunningCheckGuard<'_> {
 fn sample_one(
     check: &CheckConfig,
     running: Option<&Path>,
-    limit: Option<Duration>,
+    deadline: Option<Instant>,
     output: &mut String,
 ) -> Result<CheckSample, String> {
     let unit = check.unit.as_str();
@@ -325,7 +330,7 @@ fn sample_one(
         }
         let _guard = RunningCheckGuard(running);
         let cursor = systemd::journal_cursor();
-        ended = systemd::start_and_wait(unit, limit).map_err(|e| e.to_string())?;
+        ended = systemd::start_and_wait(unit, deadline).map_err(|e| e.to_string())?;
         if let Some(cursor) = cursor {
             *output = systemd::journal_since(unit, &cursor);
         }

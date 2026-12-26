@@ -73,6 +73,8 @@ generation_number() {
 
 # Points the system profile back at the newest generation that holds the old system.
 restore_profile() {
+  # The old system, or the parent whose specialisation it is: a generation holds the parent.
+  old_target=@OLD_TARGET@
   # How many of the newest generations the old system's boot menu lists; 0 for all.
   menu_limit=@MENU_LIMIT@
   best=
@@ -81,14 +83,14 @@ restore_profile() {
   for link in /nix/var/nix/profiles/system-*-link; do
     generation_number "$link" || continue
     [ "$number" -gt "$newest_number" ] && newest_number=$number
-    [ "$(held_system "$link")" = "$old" ] || continue
+    [ "$(held_system "$link")" = "$old_target" ] || continue
     if [ "$number" -gt "$best_number" ]; then
       best=$link
       best_number=$number
     fi
   done
   if [ -z "$best" ]; then
-    echo "no generation of the system profile holds $old; the profile stays" >&2
+    echo "no generation of the system profile holds $old_target; the profile stays" >&2
     return 1
   fi
   newer=0
@@ -100,7 +102,7 @@ restore_profile() {
     # one. So the old system becomes the newest, by a link such as nix-env makes.
     link=/nix/var/nix/profiles/system-$((newest_number + 1))-link
     if ! ln -sT "$(readlink "$best")" "$link"; then
-      echo "cannot make $old the newest generation, which the boot menu needs; the profile stays" >&2
+      echo "cannot make $old_target the newest generation, which the boot menu needs; the profile stays" >&2
       return 1
     fi
     best=$link
@@ -146,6 +148,11 @@ clear_oneshot() {
 }
 #@section record-start
 
+# Puts the record in place only when all of it was written: a part reads as a rollback that failed.
+write_record() {
+  printf '%s\n' "$1" >"$dir/rollback.tmp" && mv "$dir/rollback.tmp" "$dir/rollback"
+}
+
 record() {
   [ -e "$dir/rollback" ] && return 0
   # What `claim` could not record then may fit now.
@@ -184,7 +191,7 @@ record() {
       ;;
   esac
 #@section write-record
-  {
+  text=$(
     echo "exit=$1"
     echo "lock=$lock"
     echo "hooks=$hooks"
@@ -192,8 +199,17 @@ record() {
     systemctl list-units --state=failed --plain --no-legend --full | cut -d ' ' -f 1 |
       while IFS= read -r unit; do [ -n "$unit" ] && echo "failed=$unit"; done
     echo "reboot=$reboot"
-  } >"$dir/rollback.tmp"
-  mv "$dir/rollback.tmp" "$dir/rollback"
+  )
+  if ! write_record "$text"; then
+    # /run is full. The journal has the log, and the record matters more than the checks' output.
+    rm -f "$dir/rollback.log" "$dir/check-output.json" "$dir/check-output.json.tmp"
+    if ! write_record "$text"; then
+      echo "cannot record how the rollback of trial $id ended:" >&2
+      echo "$text" >&2
+      # So that `stop-post` does not take this rollback for a killed one, and run the hooks again.
+      rm -f "$dir/rollback.tmp" "$dir/rollback-started"
+    fi
+  fi
   if [ "$reboot" = yes ]; then
     touch "$dir/rebooted"
     echo "the rollback failed; rebooting once into $old" >&2

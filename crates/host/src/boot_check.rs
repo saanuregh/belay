@@ -138,13 +138,7 @@ fn judge(config: &BelayConfig) -> (bool, Vec<CheckSample>) {
     let mut window = None;
     loop {
         let round = Instant::now();
-        let checks = required
-            .chunks(1)
-            .flat_map(|check| {
-                let left = deadline.saturating_duration_since(Instant::now());
-                worker::sample(check, None, Some(left)).0
-            })
-            .collect();
+        let (checks, _) = worker::sample(&required, None, Some(deadline));
         let observations = Observations {
             activation: Activation::Exited(0),
             checks,
@@ -352,7 +346,7 @@ pub fn restart() -> Result<(Report, i32), Failure> {
                 proof.push(loader::prove_default(kind, &staged.default).map_err(fail)?);
                 // Arms the entry again unless it is armed for the staged system; a restart that
                 // cannot arm it is not protected, so it is refused.
-                let line = loader::rearm(kind, &staged.system).map_err(|error| {
+                let line = loader::rearm(kind, &staged.system, &staged.default).map_err(|error| {
                     Failure::RefusedWith(
                         Box::new(report.clone()),
                         format!(

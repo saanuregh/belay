@@ -1,5 +1,8 @@
 # Continues trial.py: how checks and failed units decide a trial.
 # ruff: noqa: F821
+import time
+
+
 def states(report):
     return {check["name"]: check["state"] for check in report["checks"]}
 
@@ -27,6 +30,7 @@ with subtest("checks that are not required do not decide, but `check` reports th
     assert states(report) == {
         "crash": "failed",
         "hang": "passed",
+        "hang-too": "passed",
         "kiosk": "passed",
         "recheck": "passed",
         "site": "pending",
@@ -37,6 +41,19 @@ with subtest("checks that are not required do not decide, but `check` reports th
     status, report = call(optional, "check")
     assert states(report)["site"] == "passed", report
     machine.succeed("rm /run/belay-test/site-ready")
+
+with subtest("checks that hang share one timeout, so they hold up a trial only once"):
+    machine.succeed("touch /run/belay-test/check-hangs")
+    began = time.monotonic()
+    status, report = call(optional, "check")
+    took = time.monotonic() - began
+    machine.succeed("rm /run/belay-test/check-hangs")
+    assert states(report)["hang"] == states(report)["hang-too"] == "pending", report
+    # `bootCheck.timeout` is 20.
+    assert 20 <= took < 35, took
+    machine.wait_until_succeeds(
+        "systemctl show -P ActiveState belay-check-hang.service | grep -qx inactive"
+    )
 
 with subtest("a running check blocks no restart, and a trial waits for it"):
     machine.succeed("touch /run/belay-test/check-hangs")

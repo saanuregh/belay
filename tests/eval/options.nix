@@ -188,6 +188,14 @@ let
     "wrapper and belay.json are written into the toplevel" =
       lib.hasInfix "$out/bin/belay-host" enabled.system.systemBuilderCommands
       && lib.hasInfix "$out/belay.json" enabled.system.systemBuilderCommands;
+    "a belay.package that has the command too is the command" =
+      let
+        whole = pkgs.runCommand "whole" { meta.mainProgram = "belay"; } "";
+        config = eval (enabledWith {
+          package = whole;
+        });
+      in
+      config.belay.command.package == whole;
     "the command is on the system path, or the engine alone" =
       builtins.elem enabled.belay.command.package enabled.environment.systemPackages
       && (
@@ -322,6 +330,35 @@ let
         boot.initrd.secrets."/etc/key" = null;
       }
     ];
+    "warns of a systemd-boot menu that cannot hold a new system beside the old one" =
+      let
+        warned =
+          systemdBoot: protection:
+          lib.any (lib.hasInfix "configurationLimit = 1")
+            (eval [
+              {
+                belay = {
+                  enable = true;
+                  boot = { inherit protection; };
+                };
+                boot.loader = {
+                  grub.enable = false;
+                  efi.canTouchEfiVariables = true;
+                  systemd-boot = {
+                    enable = true;
+                    configurationLimit = 1;
+                  }
+                  // systemdBoot;
+                };
+              }
+            ]).warnings;
+      in
+      warned { } "auto"
+      && warned { } "oneshot"
+      && !(warned { } "none")
+      && !(warned { bootCounting.enable = true; } "auto")
+      && !(warned { configurationLimit = 2; } "auto")
+      && !(warned { configurationLimit = null; } "auto");
     "accepts grub-reboot on plain GRUB" =
       !(refuses (enabledWith {
         boot.protection = "grub-reboot";

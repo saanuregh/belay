@@ -60,6 +60,92 @@ with subtest("a confirm that was killed ends every wait and can be finished"):
     assert current() == base and profile() == base, (current(), profile())
     no_pending()
 
+
+def call_in_time(system, *arguments):
+    """`call`, but it fails when the engine waits for ever."""
+    status, output = machine.execute(f"timeout 90 {belay(system, *arguments)}")
+    assert status != 124, f"{arguments} did not return"
+    return status, json.loads(output)
+
+
+def small_run_belay():
+    """A small file system in place of /run/belay, which a test can fill or make read-only."""
+    machine.sleep(1)
+    machine.succeed("mount -t tmpfs -o size=256k,mode=755 none /run/belay")
+
+
+def end_small_run_belay():
+    no_pending()
+    machine.succeed("umount /run/belay", "systemctl reset-failed 'belay-*'")
+    assert current() == base and profile() == base, (current(), profile())
+
+
+with subtest("a refusal that cannot be recorded ends every wait"):
+    small_run_belay()
+    machine.succeed("touch /run/belay-test/fail-hook /run/belay-test/fill")
+    status, report = call_in_time(good, "start", "--confirm", "self", "--wait")
+    assert status == 4 and report["trial"]["phase"] == "rolled-back", (status, report)
+    assert "without a record" in report["trial"]["message"], report
+    status, report = call_in_time(good, "rollback")
+    assert status == 4, (status, report)
+    machine.succeed("rm /run/belay-test/fail-hook /run/belay-test/fill")
+    end_small_run_belay()
+
+with subtest("a rollback makes room for its record"):
+    small_run_belay()
+    start(good, "--confirm", "remote")
+    settle(good, 0, "awaiting-confirm")
+    machine.succeed("cat /dev/zero >/run/belay/fill || true")
+    status, report = call_in_time(good, "rollback")
+    assert status == 1 and report["trial"]["rollback"]["clean"], (status, report)
+    end_small_run_belay()
+
+with subtest("a rollback that can write nothing settles the trial"):
+    small_run_belay()
+    start(good, "--confirm", "remote")
+    settle(good, 0, "awaiting-confirm")
+    machine.wait_until_succeeds("mount -o remount,ro /run/belay")
+    status, report = call_in_time(good, "rollback")
+    assert status == 4 and report["trial"]["phase"] == "rolled-back", (status, report)
+    assert report["trial"]["rollback"]["clean"] is False, report
+    status, report = call_in_time(good, "status", "--wait")
+    assert status == 4, (status, report)
+    end_small_run_belay()
+
+with subtest("a worker that started though systemd-run failed is rolled back"):
+    machine.sleep(1)
+    # The engine of `slow` with a systemd-run that loses the reply once the activation runs.
+    systemd_run = machine.succeed("readlink -f $(command -v systemd-run)").strip()
+    machine.succeed(
+        "mkdir /root/lost",
+        f"sed 's|^exec |PATH=/root/lost:$PATH\\n&|' {slow}/bin/belay-host >/root/lost/belay-host",
+        f"printf '#!/bin/sh\\n{systemd_run} \"$@\"\\nsleep 8\\nexit 1\\n' >/root/lost/systemd-run",
+        "chmod +x /root/lost/*",
+    )
+    status, output = machine.execute(
+        "/root/lost/belay-host start --confirm remote --json"
+    )
+    assert status == 0 and json.loads(output)["result"] == "started", (status, output)
+    report = settle(slow, 1, "rolled-back")
+    assert report["trial"]["rollback"]["clean"], report
+    assert current() == base, current()
+    wait_until_settled()
+    # A worker that certainly did not start leaves nothing to roll back.
+    machine.succeed("printf '#!/bin/sh\\nexit 1\\n' >/root/lost/systemd-run")
+    status, output = machine.execute("/root/lost/belay-host start --confirm remote")
+    assert status == 3, (status, output)
+    no_pending()
+    machine.succeed('test -z "$(find /run/belay -mindepth 1 -type d)"')
+
+with subtest("a rollback to a specialisation points the profile back at its parent"):
+    machine.succeed(f"{slow_hook}/bin/switch-to-configuration test")
+    machine.succeed(f"nix-env -p /nix/var/nix/profiles/system --set {unhealthy}")
+    status, report = call(unhealthy, "start", "--confirm", "self", "--wait")
+    assert status == 1 and report["trial"]["rollback"]["clean"], (status, report)
+    assert current() == slow_hook and profile() == base, (current(), profile())
+    wait_until_settled()
+    machine.succeed(f"{base}/bin/switch-to-configuration test")
+
 with subtest("an isolate ends the worker but not the timer, which still rolls back"):
     machine.sleep(1)
     trial = start(good, "--confirm", "remote", "--timeout", "60")

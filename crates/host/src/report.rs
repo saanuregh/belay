@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use belay_host::Error;
 use belay_host::boot::{self, STAGED_FILE, Staged};
@@ -135,13 +135,7 @@ pub fn status(wait: bool) -> Result<(Report, i32), Failure> {
     let Some(dir) = TrialDir::latest()? else {
         return Ok((host(ResultKind::Ok)?, exit::OK));
     };
-    let (state, files) = if wait {
-        dir.wait()?
-    } else {
-        let state = dir.state()?;
-        let files = dir.standing(&state)?;
-        (state, files)
-    };
+    let (state, files) = if wait { dir.wait()? } else { dir.standing()? };
     let mut report = trial(&dir, &state, &files)?;
     report.result = ResultKind::Ok;
     let code = if wait {
@@ -176,9 +170,9 @@ pub fn check() -> Result<(Report, i32, Vec<String>), Failure> {
         return Ok((report, code, Vec::new()));
     }
     let config = BelayConfig::read(Path::new("/run/current-system"))?;
-    // A trial waits for the lock, so a check that hangs must not hold it for good.
-    let limit = Duration::from_secs(config.boot_check_timeout);
-    let (samples, outputs) = worker::sample(&config.checks, None, Some(limit));
+    // A trial waits for the lock, so checks that hang must not hold it for good.
+    let deadline = Instant::now() + Duration::from_secs(config.boot_check_timeout);
+    let (samples, outputs) = worker::sample(&config.checks, None, Some(deadline));
     let mut lines = Vec::new();
     let (mut failed, mut pending) = (false, false);
     for sample in &samples {

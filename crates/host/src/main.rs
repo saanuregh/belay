@@ -464,7 +464,7 @@ fn rollback_trouble(rollback: &RollbackReport) -> String {
                 .to_string()
         }
         Some(code) => format!("the old system's activation exited with status {code}"),
-        None => "the old system's activation did not finish".to_string(),
+        None => "the old system's activation did not finish, or left no record".to_string(),
     };
     if !rollback.failed_units.is_empty() {
         let units = rollback.failed_units.join(", ");
@@ -533,7 +533,7 @@ mod tests {
         rollback.exit = None;
         assert_eq!(
             rollback_trouble(&rollback),
-            "the old system's activation did not finish"
+            "the old system's activation did not finish, or left no record"
         );
     }
 

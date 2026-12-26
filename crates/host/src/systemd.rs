@@ -123,14 +123,13 @@ pub fn failed_units() -> Result<Vec<String>, Error> {
         .collect())
 }
 
-/// Starts a unit and waits for its job, for up to `limit`; the unit runs on after that. Returns
-/// whether the job ended in time; how it ended is for the unit's properties to say.
-pub fn start_and_wait(unit: &str, limit: Option<Duration>) -> Result<bool, Error> {
+/// Starts a unit and waits for its job, at most until `deadline`; the unit runs on after that.
+/// Returns whether the job ended in time; how it ended is for the unit's properties to say.
+pub fn start_and_wait(unit: &str, deadline: Option<Instant>) -> Result<bool, Error> {
     let failed = |source: std::io::Error| Error::Command {
         command: format!("systemctl start {unit}"),
         message: format!("cannot run: {source}"),
     };
-    let since = Instant::now();
     let mut client = Command::new("systemctl")
         .args(["start", "--", unit])
         .stdin(Stdio::null())
@@ -139,7 +138,7 @@ pub fn start_and_wait(unit: &str, limit: Option<Duration>) -> Result<bool, Error
         .spawn()
         .map_err(failed)?;
     while client.try_wait().map_err(failed)?.is_none() {
-        if limit.is_some_and(|limit| since.elapsed() >= limit) {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             client.kill().map_err(failed)?;
             client.wait().map_err(failed)?;
             return Ok(false);
