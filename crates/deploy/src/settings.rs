@@ -112,7 +112,7 @@ pub fn read(source: &Source) -> Result<Option<Declared>> {
     let argv = eval_command(source, &system);
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
-    let step = Step::start("reading belaySettings");
+    let step = (!source.may_ask()).then(|| Step::start("reading belaySettings"));
     let output = child::capture(command, "nix eval", None, progress::nix_stderr())?;
     drop(step);
     if !output.success() {

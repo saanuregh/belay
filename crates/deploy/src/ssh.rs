@@ -236,6 +236,10 @@ pub fn stream(
     sink: &(dyn Fn(Stream, &[u8]) + Sync),
     stop: Option<&AtomicBool>,
 ) -> Result<Option<i32>> {
+    let limits = Limits {
+        stop,
+        ..Limits::default()
+    };
     let mut child = command(target, connection, remote)
         .stdin(child::stdin_for(stdin))
         .stdout(Stdio::piped())
@@ -256,10 +260,6 @@ pub fn stream(
             Some(mut pipe) => child::drain(&mut pipe, &ended, |bytes| sink(Stream::Stdout, bytes)),
             None => Ok(()),
         });
-        let limits = Limits {
-            stop,
-            ..Limits::default()
-        };
         let waited = child::wait(&mut child, limits);
         ended.store(true, Ordering::Release);
         let read = child::joined(read);

@@ -16,7 +16,7 @@ use crate::{interrupt, parallel};
 pub struct Contacts {
     pub found: Vec<Result<(Target, Probe)>>,
     /// How many of them may be talked to at once: only one when a login asked for something, because
-    /// the next call may ask again and two questions would share the terminal.
+    /// the next call may ask again, and two questions, or one and a live row, would share the terminal.
     pub at_once: usize,
 }
 
@@ -24,12 +24,6 @@ pub struct Contacts {
 /// tried again one by one, so that it can ask for a passphrase or a new host key.
 pub fn contact_all(hosts: &[Host], addresses: &BTreeMap<String, String>) -> Contacts {
     let address = |host: &Host| addresses.get(&host.name).map(String::as_str);
-    if let [host] = hosts {
-        return Contacts {
-            found: vec![contact(host, address(host))],
-            at_once: 1,
-        };
-    }
     let contacting = contacting(hosts);
     let unattended = parallel::map(hosts.iter().collect(), parallel::HOSTS, |host| {
         let contacted = try_contact(host, address(host), Connection::Unattended);
@@ -62,7 +56,7 @@ pub fn contacting(hosts: &[Host]) -> HostsStep {
 /// Logs in to one host over a fresh connection and runs the probe: the login's uid, its Nix
 /// trust, and the current engine's status. Changes nothing. With `address` only there; otherwise
 /// at the host's addresses in order, going on to the next only when SSH cannot connect.
-pub fn contact(host: &Host, address: Option<&str>) -> Result<(Target, Probe)> {
+fn contact(host: &Host, address: Option<&str>) -> Result<(Target, Probe)> {
     match try_contact(host, address, Connection::Fresh)? {
         Contact::Answered(target, probe) => Ok((target, *probe)),
         Contact::Silent { .. } => Err(unreachable(host, address, None)),

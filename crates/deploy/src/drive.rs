@@ -250,12 +250,7 @@ impl Trial<'_> {
             };
             answered = Instant::now();
             let Some(trial) = report.trial.as_ref().filter(|trial| trial.id == id) else {
-                let details = vec![
-                    format!("trial {id} is gone from the host"),
-                    words::state(&report),
-                ];
-                return Driven::new(Outcome::NeedsHuman, "needs-human", Some(report), details)
-                    .look(Look::Status);
+                return endings::gone(id, report);
             };
             if let Some(left) = trial.seconds_left {
                 deadline = rollback_at(Some(left));
@@ -354,6 +349,7 @@ impl Trial<'_> {
                 // Seen twice: the confirm is not on its way any more.
                 (_, Some(Phase::AwaitingConfirm)) if still_waiting => return Err(why),
                 (_, Some(Phase::AwaitingConfirm)) => still_waiting = true,
+                (Some(report), None) => return Ok(endings::gone(id, report)),
                 _ => {}
             }
             if Instant::now() > until || !interrupt::sleep(POLL) {

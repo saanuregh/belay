@@ -173,6 +173,15 @@ class Confirm(unittest.TestCase):
         self.assertEqual(run.code, 3, run.err)
         self.assertIn("not confirmed", run.err)
 
+    def test_a_host_that_forgot_the_trial_is_not_silent(self):
+        fixture = pending("web-1")
+        fake = fixture["web-1"]["trial"]
+        fake["confirm"] = {"exit": 255, "stderr": "Connection reset"}
+        fake["status"]["confirm"] = [answer(0, boot_id="b2")]
+        run = belay("confirm", "web-1", fixture=fixture)
+        self.assertEqual(run.code, 4, run.err)
+        self.assertIn("is gone from the host", run.out)
+
     def test_nothing_to_confirm_is_refused(self):
         fixture = deploying()
         fixture["web-1"]["engine"] = answer(0)

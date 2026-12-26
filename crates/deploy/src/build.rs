@@ -123,9 +123,11 @@ pub fn evaluate_known(source: &Source, names: &[String]) -> Known {
     } else {
         progress::nix_stderr()
     };
-    let step = Step::start(match names {
-        [name] => format!("evaluating {name}"),
-        several => format!("evaluating {} systems", several.len()),
+    let step = (!source.may_ask()).then(|| {
+        Step::start(match names {
+            [name] => format!("evaluating {name}"),
+            several => format!("evaluating {} systems", several.len()),
+        })
     });
     let results = parallel::map(chunks, EVALUATIONS, |names| {
         (names, evaluate_together(source, names, stderr))

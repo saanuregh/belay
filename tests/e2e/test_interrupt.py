@@ -122,6 +122,26 @@ class Interrupt(unittest.TestCase):
         self.assertEqual(points, ["afterHost", "afterRun"], run.err)
         self.assertNotIn("signal", run.err)
 
+    def test_no_hook_before_a_change_starts_after_sigterm(self):
+        run = during(
+            "deploy",
+            "canary",
+            when=lambda calls: any("copy" in call["argv"] for call in calls),
+            act=lambda process: (
+                time.sleep(1),
+                process.send_signal(signal.SIGTERM),
+            ),
+            fixture=deploying(),
+            settings=settings(
+                beforeActivate={
+                    "10": ["sh", "-c", "trap 'exit 0' TERM; sleep 30 & wait"],
+                    "20": hook("next"),
+                }
+            ),
+        )
+        self.assertEqual(run.code, 130, run.err)
+        self.assertEqual([c for c in run.calls if c["program"] == "hook"], [])
+
     def test_ctrl_c_ends_a_build_on_a_host_and_is_no_failed_build(self):
         fixture = deploying()
         fixture["gw.tail.example.net"]["build_delay"] = 30

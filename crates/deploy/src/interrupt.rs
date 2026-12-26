@@ -76,6 +76,18 @@ pub fn only_ctrl_c() -> Result<()> {
     Ok(())
 }
 
+/// Whether Ctrl-Z does nothing, or stops belay as usual.
+pub fn ignore_ctrl_z(on: bool) {
+    let handler = if on {
+        SigHandler::SigIgn
+    } else {
+        SigHandler::SigDfl
+    };
+    let action = SigAction::new(handler, SaFlags::empty(), SigSet::empty());
+    // SAFETY: neither the default handler nor an ignored signal has preconditions.
+    let _ = unsafe { sigaction(Signal::SIGTSTP, &action) };
+}
+
 pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }

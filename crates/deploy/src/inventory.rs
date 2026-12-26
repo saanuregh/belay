@@ -32,6 +32,13 @@ pub enum Source {
     File { path: String, attr: String },
 }
 
+impl Source {
+    /// Whether fetching it may ask for a passphrase or a host key, which a live row would draw over.
+    pub fn may_ask(&self) -> bool {
+        matches!(self, Source::Flake(reference) | Source::Commit(reference) if reference.contains("ssh"))
+    }
+}
+
 impl fmt::Display for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -292,7 +299,7 @@ pub fn evaluate(source: &Source, names: Option<&[String]>) -> Result<Inventory> 
     let argv = eval_command(source, names);
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
-    let step = Step::start("evaluating the hosts");
+    let step = (!source.may_ask()).then(|| Step::start("evaluating the hosts"));
     let output = child::capture(command, "nix eval", None, progress::nix_stderr())?;
     drop(step);
     if !output.success() {

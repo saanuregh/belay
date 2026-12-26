@@ -28,6 +28,7 @@ use tempfile::TempDir;
 use crate::child::{self, Limits};
 use crate::error::{Error, Result};
 use crate::exec;
+use crate::interrupt;
 use crate::inventory::Host;
 use crate::programs::Programs;
 use crate::session::Session;
@@ -144,7 +145,7 @@ impl Runner<'_> {
         let input = self.input(point, host, new, outcome).to_string();
         let on = host.map_or_else(String::new, |host| format!(" for {}", host.name));
         for (name, hook) in point.hooks(self.hooks) {
-            let run = || self.run_one(name, &hook.command, &input);
+            let run = || self.run_one(point, name, &hook.command, &input);
             let ran = match self.snapshot {
                 Some(snapshot) if point == Point::BeforeBuild => {
                     snapshot.around(&hook.may_change, run)
@@ -164,11 +165,15 @@ impl Runner<'_> {
         Ok(())
     }
 
-    fn run_one(&self, name: &str, argv: &[String], input: &str) -> Result<()> {
+    fn run_one(&self, point: Point, name: &str, argv: &[String], input: &str) -> Result<()> {
         let _turn = self
             .one_at_a_time
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // Another host's hook may have had its turn when belay was told to stop.
+        if point.stops() {
+            interrupt::check()?;
+        }
         let _pause = crate::ui::progress::PauseGuard::acquire();
         let (program, arguments) = argv
             .split_first()
@@ -195,6 +200,7 @@ impl Runner<'_> {
                 Ok(())
             });
         }
+        let limits = Limits::default();
         let mut child = command.spawn().map_err(|source| {
             Error::failed(format!("cannot run `{program}`")).with_source(source)
         })?;
@@ -218,7 +224,7 @@ impl Runner<'_> {
             });
             scope.spawn(|| prefix_lines(&label, stderr, &ended));
             scope.spawn(|| prefix_lines(&label, stdout, &ended));
-            let status = child::wait(&mut child, Limits::default());
+            let status = child::wait(&mut child, limits);
             ended.store(true, Ordering::Release);
             // A process the hook left behind may hold the session open; stop serving it.
             if let Ok(socket) = &shutdown {

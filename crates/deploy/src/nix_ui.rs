@@ -39,6 +39,7 @@ pub fn use_live_monitor(color: ColorMode) -> bool {
 /// its build dependency graph live on stderr through `rom` while capturing stdout.
 pub fn run_monitored_nix(mut command: Command, color: ColorMode) -> Result<child::Output> {
     let _pause = PauseGuard::acquire();
+    let limits = Limits::default();
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -51,7 +52,7 @@ pub fn run_monitored_nix(mut command: Command, color: ColorMode) -> Result<child
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(64);
 
     let (waited, stdout_res) = std::thread::scope(|scope| {
-        let waited = scope.spawn(move || child::wait(&mut child, Limits::default()));
+        let waited = scope.spawn(move || child::wait(&mut child, limits));
         let out_handle = scope.spawn(move || -> io::Result<Vec<u8>> {
             let mut buf = Vec::new();
             if let Some(mut out) = child_stdout.take() {

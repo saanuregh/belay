@@ -5,6 +5,7 @@ use std::io::Write;
 use console::Term;
 
 use super::{print_out, progress};
+use crate::interrupt;
 
 /// Lines are cut at the edge here, because a wrapped one would take more rows than were counted.
 const ENTER: &str = "\x1b[?1049h\x1b[?25l\x1b[?7l";
@@ -19,6 +20,8 @@ pub struct Screen {
 impl Screen {
     pub fn enter() -> Screen {
         progress::silence(true);
+        // Ctrl-Z would leave the shell on this screen.
+        interrupt::ignore_ctrl_z(true);
         show(ENTER);
         Screen {
             leave: String::new(),
@@ -42,6 +45,7 @@ impl Drop for Screen {
     fn drop(&mut self) {
         show(&format!("{LEAVE}{}", self.leave));
         progress::silence(false);
+        interrupt::ignore_ctrl_z(false);
     }
 }
 
@@ -51,15 +55,18 @@ fn show(text: &str) {
     let _ = std::io::stdout().flush();
 }
 
-/// `text` over the frame before it, without clearing the screen first, which would flash. Lines that do
-/// not fit are cut, because a line more would scroll.
+/// `text` over the frame before it, without clearing the screen first, which would flash. Each line is
+/// cleared before it is written, because the cursor stays on the last character of a full one. Lines
+/// that do not fit are left out, because a line more would scroll.
 fn frame(text: &str, height: usize) -> String {
-    let lines: Vec<String> = text
-        .lines()
-        .take(height.max(1))
-        .map(|line| format!("{line}\x1b[K"))
+    let lines: Vec<&str> = text.lines().take(height.max(1)).collect();
+    let (last, others) = lines.split_last().unwrap_or((&"", &[]));
+    let others: String = others
+        .iter()
+        .map(|line| format!("\x1b[2K{line}\r\n"))
         .collect();
-    format!("\x1b[H{}\x1b[J", lines.join("\r\n"))
+    // The last one also clears what is below it.
+    format!("\x1b[H{others}\x1b[J{last}")
 }
 
 #[cfg(test)]
@@ -68,7 +75,7 @@ mod tests {
 
     #[test]
     fn a_frame_covers_the_one_before_and_never_scrolls() {
-        assert_eq!(frame("a\nb\n", 5), "\x1b[Ha\x1b[K\r\nb\x1b[K\x1b[J");
-        assert_eq!(frame("a\nb\nc\n", 2), "\x1b[Ha\x1b[K\r\nb\x1b[K\x1b[J");
+        assert_eq!(frame("a\nb\n", 5), "\x1b[H\x1b[2Ka\r\n\x1b[Jb");
+        assert_eq!(frame("a\nb\nc\n", 2), "\x1b[H\x1b[2Ka\r\n\x1b[Jb");
     }
 }

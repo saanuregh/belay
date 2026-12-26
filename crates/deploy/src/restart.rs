@@ -1,11 +1,15 @@
 //! Restarts a new system owes. The host's `restart.when` decides, overridden by `--restart`;
-//! `auto` refuses a restart nothing protects unless the host chose `boot.protection = "none"`.
+//! `auto` refuses a restart nothing protects unless the host chose `boot.protection = "none"`. One that
+//! boots with the kernel and initrd of a boot before needs no protection.
 //! A restart waits for the host to answer with a new boot ID, then for its boot check, and fails
 //! when the host came back on another system than the new one.
 
 use std::time::{Duration, Instant};
 
-use belay_protocol::{BootCheckState, BootReport, Protection, Reason, Report, RestartReport, exit};
+use belay_protocol::{
+    BootCheckReport, BootCheckState, BootReport, CheckReport, CheckStatus, Protection, Reason,
+    Report, RestartReport, exit,
+};
 
 use crate::drive::POLL;
 use crate::engine;
@@ -103,8 +107,8 @@ pub fn protection_words(boot: Option<&BootReport>) -> String {
             "not protected, as `belay.boot.protection` asks".to_string()
         }
         None if falls_back(boot) => "a failed boot goes back to the old system".to_string(),
-        None => "the new system is the boot default already, so a failed boot does not go back"
-            .to_string(),
+        // Nothing is staged, because the new system changes nothing that a boot needs.
+        None => "it boots with a kernel and initrd that this host has booted before".to_string(),
     }
 }
 
@@ -237,7 +241,11 @@ pub fn restart(
                 format!(
                     "the host did not answer with a new boot within {} s; {}",
                     host.deploy.restart.timeout,
-                    protection_words(before.boot.as_ref())
+                    if falls_back(before.boot.as_ref()) {
+                        "a failed boot goes back to the old system by itself"
+                    } else {
+                        "belay cannot tell whether it goes back to the old system"
+                    }
                 ),
             );
         }
@@ -261,16 +269,15 @@ pub fn restart(
                 return Restarted::Done(report);
             }
             Some(BootCheckState::Failed) => {
-                return Restarted::NeedsHuman(
-                    Some(report),
-                    if falls_back(before.boot.as_ref()) {
-                        "the boot check failed after the restart; the host goes back to the old \
+                let why = if report.boot_check.as_ref().is_some_and(all_passed) {
+                    "the new system passed its boot check but could not be made the boot default"
+                } else if falls_back(before.boot.as_ref()) {
+                    "the boot check failed after the restart; the host goes back to the old \
                          system by itself if its boot loader can"
-                    } else {
-                        "the boot check failed after the restart"
-                    }
-                    .to_string(),
-                );
+                } else {
+                    "the boot check failed after the restart"
+                };
+                return Restarted::NeedsHuman(Some(report), why.to_string());
             }
             Some(BootCheckState::Skipped) => {
                 return Restarted::NeedsHuman(
@@ -299,6 +306,12 @@ pub fn restart(
             report = next;
         }
     }
+}
+
+/// The engine calls a boot check failed also when keeping the system failed after it.
+fn all_passed(check: &BootCheckReport) -> bool {
+    let passed = |check: &CheckReport| check.state == CheckStatus::Passed;
+    !check.checks.is_empty() && check.checks.iter().all(passed)
 }
 
 /// The system the restart should boot: the one staged for the next boot; else the new system

@@ -15,6 +15,8 @@ use std::io::IsTerminal;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use belay_protocol::exit;
+
 use crate::build::{self, Toplevel};
 use crate::cli::{DeployOptions, Global};
 use crate::drive::{Driven, Trial};
@@ -23,7 +25,7 @@ use crate::hooks::{self, HookHost, Point, RunDir, Runner};
 use crate::interrupt;
 use crate::inventory::{self, BuildOn, Selection};
 use crate::parallel;
-use crate::reach::{self, Reached};
+use crate::reach::{self, Reached, Side};
 use crate::report::ending::{self, Ending};
 use crate::report::next::Typed;
 use crate::report::{self, HostOutcome, Outcome, RestartStep};
@@ -259,7 +261,7 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
         let toplevels = approve::systems(global, pinned.as_ref(), approved, hooks_ran, &mut runs);
         build_all(global, toplevels, at_once, &mut runs);
     }
-    let block = RunBlock::start(runs.len(), started);
+    let block = RunBlock::start(runs.len(), started, at_once > 1);
     let width = runs.iter().map(|host| host.name().len()).max().unwrap_or(0);
     for host in &mut runs {
         host.job = block.add(host.name(), width);
@@ -315,11 +317,17 @@ fn build_all(
                 host.build = report::word(&BuildOn::from(built.side));
                 host.new = Some(built.toplevel);
             }
-            Some(Err(_)) if interrupt::interrupted() => host.untouched(
-                Outcome::Skipped,
-                "skipped",
-                "the run was interrupted".to_string(),
-            ),
+            Some(Err(error)) if interrupt::interrupted() => {
+                if error.exit != exit::INTERRUPTED {
+                    errln!("belay: {}: {error}", host.name());
+                }
+                let builds_on = match host.reached.build.side {
+                    Side::Local => "",
+                    Side::Target => " (the host may go on building)",
+                };
+                let why = format!("the run was interrupted{builds_on}");
+                host.untouched(Outcome::Skipped, "skipped", why);
+            }
             Some(Err(error)) => {
                 errln!("belay: {}: {error}", host.name());
                 host.build = report::word(&BuildOn::from(host.reached.build.side));

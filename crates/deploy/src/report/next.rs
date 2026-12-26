@@ -28,8 +28,11 @@ impl Typed {
                 Some((name, value)) => (name, Some(value.to_string())),
                 None => (word.as_str(), None),
             };
+            // A value that looks like an option only counts in one word with its own.
+            let joined = value.as_ref().is_some_and(|value| value.starts_with('-'));
             let mut take = || value.clone().or_else(|| words.next().cloned());
             match name {
+                "--flake" | "--file" | "--attr" if joined => typed.source.push(word.clone()),
                 "--flake" | "--file" | "--attr" => {
                     typed.source.push(name.to_string());
                     typed.source.extend(take());
@@ -61,7 +64,6 @@ impl Typed {
         quote(&line)
     }
 
-    /// Without `hosts` for the machine belay runs on.
     pub fn status(&self, hosts: &[&str]) -> String {
         self.belay("status", hosts, &["-v"], &[])
     }
@@ -78,6 +80,11 @@ impl Typed {
 
     pub fn confirm(&self, host: &str) -> String {
         self.belay("confirm", &[host], &[], &[])
+    }
+
+    /// Without `hosts` for the machine belay runs on.
+    pub fn rollback(&self, hosts: &[&str]) -> String {
+        self.belay("rollback", hosts, &[], &[])
     }
 
     pub fn deploy(&self, hosts: &[&str]) -> String {

@@ -134,3 +134,12 @@ pub(super) fn not_kept_cleanly(report: Report, what: String) -> Driven {
     ];
     Driven::new(Outcome::NeedsHuman, "needs-human", Some(report), details).look(Look::Status)
 }
+
+/// The host answers, but not about the trial, for example because it restarted.
+pub(super) fn gone(id: &str, report: Report) -> Driven {
+    let details = vec![
+        format!("trial {id} is gone from the host"),
+        words::state(&report),
+    ];
+    Driven::new(Outcome::NeedsHuman, "needs-human", Some(report), details).look(Look::Status)
+}

@@ -11,8 +11,9 @@ use crate::cli::Global;
 use crate::drive::{Trial, rollback_at, words};
 use crate::engine;
 use crate::error::{Error, Result};
+use crate::interrupt;
 use crate::inventory::{self, Host, Selection, Selector};
-use crate::reach::{self, Probe};
+use crate::reach::{self, Contacts, Probe};
 use crate::report::Outcome;
 use crate::report::next::Typed;
 use crate::root;
@@ -39,11 +40,31 @@ fn one(global: &Global, name: &str) -> Result<Host> {
     Ok(selected(global, &selection)?.remove(0))
 }
 
+/// A host that answered and has an engine.
+struct Contacted {
+    /// Where and what answered.
+    found: (Target, Probe),
+    report: Report,
+    /// Whether its login asked something, and so may ask again.
+    asks: bool,
+}
+
 /// Reaches `host`, at `address` when given, and requires its engine.
-fn contact(host: &Host, address: Option<&str>) -> Result<((Target, Probe), Report)> {
-    let contacted = reach::contact(host, address)?;
-    let report = engine_of(host, &contacted.1)?;
-    Ok((contacted, report))
+fn contact(host: &Host, address: Option<&str>) -> Result<Contacted> {
+    let addresses = address
+        .map(|address| (host.name.clone(), address.to_string()))
+        .into_iter()
+        .collect();
+    let Contacts { mut found, at_once } =
+        reach::contact_all(std::slice::from_ref(host), &addresses);
+    interrupt::check()?;
+    let found = found.remove(0)?;
+    let report = engine_of(host, &found.1)?;
+    Ok(Contacted {
+        found,
+        report,
+        asks: at_once == 1,
+    })
 }
 
 /// The engine's report of a host that answered.
@@ -73,7 +94,11 @@ fn owner(report: &Report) -> &str {
 /// decides.
 pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32> {
     let host = one(global, name)?;
-    let (contacted, report) = contact(&host, address)?;
+    let Contacted {
+        found: contacted,
+        report,
+        asks,
+    } = contact(&host, address)?;
     let Some(trial) = engine::open_trial(&report) else {
         return Err(Error::refused(format!("{name} has no trial to confirm")));
     };
@@ -92,7 +117,7 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
     let runs_checks = !host.deploy.checks.is_empty();
     let (session, setup) =
         root::session(global, &on_demand, runs_checks, &[(name, &contacted)], 1)?;
-    let job = HostJob::alone(name, "confirming");
+    let job = HostJob::alone(name, "confirming", !asks);
     let driver = Trial {
         session: &session,
         programs: &setup.programs,
@@ -144,7 +169,11 @@ pub fn confirm(global: &Global, name: &str, address: Option<&str>) -> Result<i32
 pub fn rollback(global: &Global, name: &str) -> Result<i32> {
     let host = one(global, name)?;
     let on_demand = OnDemand::new(&global.source);
-    let (contacted, report) = contact(&host, None)?;
+    let Contacted {
+        found: contacted,
+        report,
+        ..
+    } = contact(&host, None)?;
     let (session, _) = root::session(global, &on_demand, false, &[(name, &contacted)], 1)?;
     let answer = engine::call(
         &session,

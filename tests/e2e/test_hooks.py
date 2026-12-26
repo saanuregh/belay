@@ -90,6 +90,19 @@ class Hooks(unittest.TestCase):
         self.assertEqual(len(engine_calls(run, "confirm")), 2)
 
 
+class Password(unittest.TestCase):
+    def test_a_password_command_that_prints_too_much_is_refused(self):
+        floods = {
+            "hooks": {},
+            "sudo": {"passwordCommand": ["head", "-c", "400000", "/dev/zero"]},
+        }
+        started = time.monotonic()
+        run = belay("deploy", "web-1", fixture=deploying(), settings=floods)
+        self.assertEqual(run.code, 3, run.err)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(engine_calls(run, "start"), [])
+
+
 class Session(unittest.TestCase):
     def test_exec_sudo_from_a_hook_goes_through_the_session(self):
         chosen = settings(
