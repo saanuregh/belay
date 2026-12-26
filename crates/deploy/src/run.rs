@@ -6,24 +6,24 @@
 //! `--keep-going`. Ctrl-C tells every trial in flight to roll back, skips what has not started,
 //! and ends the run with 130.
 
+mod approve;
+mod restarts;
+
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::build;
+use crate::build::{self, Toplevel};
 use crate::cli::{DeployOptions, Global};
 use crate::drive::{Driven, Trial};
-use crate::engine;
 use crate::error::{Error, Result};
 use crate::hooks::{self, HookHost, Point, RunDir, Runner};
 use crate::interrupt;
 use crate::inventory::{self, BuildOn, Selection};
-use crate::nix_ui;
 use crate::parallel;
 use crate::reach::{self, Reached};
 use crate::report::{self, HostOutcome, Outcome, RestartStep};
-use crate::restart::{self, Plan, Restarted};
 use crate::session::Session;
-use crate::settle;
 use crate::setup::Setup;
 use crate::snapshot::{self, Pinned, Snapshot};
 use crate::source::Flake;
@@ -201,9 +201,16 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
     }
     let out_palette = Palette::stdout(global.color);
     let err_palette = Palette::stderr(global.color);
-    if options.ask {
-        confirm_plan(global, out_palette, pinned.as_ref(), &reached)?;
-    }
+    let approved = if options.ask {
+        Some(approve::confirm_plan(
+            global,
+            out_palette,
+            pinned.as_ref(),
+            &reached,
+        )?)
+    } else {
+        None
+    };
     let logins: Vec<Login> = reached.iter().map(Reached::login).collect();
     let credentials = sudo::collect(
         &logins,
@@ -236,7 +243,9 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
         }
     }
     if !interrupt::interrupted() {
-        build_all(global, pinned.as_ref(), at_once, &mut runs);
+        let hooks_ran = !settings.hooks.before_build.is_empty();
+        let toplevels = approve::systems(global, pinned.as_ref(), approved, hooks_ran, &mut runs);
+        build_all(global, toplevels, at_once, &mut runs);
     }
     let mut progress_session = SessionGuard::start(global.color, global.json);
     drive_waves(global, options, &session, &runner, &mut runs);
@@ -271,30 +280,13 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
     Ok(code)
 }
 
-/// Previews the rollout plan and asks the operator to confirm before building or activating.
-fn confirm_plan(
+/// Builds and copies every host still in the run; returns when all copies are done.
+fn build_all(
     global: &Global,
-    palette: Palette,
-    pinned: Option<&Pinned>,
-    reached: &[Reached],
-) -> Result<()> {
-    let names: Vec<String> = reached.iter().map(|r| r.host.name.clone()).collect();
-    let source = pinned.map_or_else(|| Ok(global.source.clone()), Pinned::source);
-    let toplevels = build::known_or_say(source, &names);
-    interrupt::check()?;
-    let rows = report::plan_rows(reached, &toplevels);
-    ui::print_out(&report::render_plan_styled(&rows, palette));
-    nix_ui::print_plan_diffs(reached, &toplevels, global.verbose > 0, false, palette);
-    if !terminal::confirm("Proceed with deploy?", None, Palette::stderr(global.color)) {
-        interrupt::check()?;
-        return Err(Error::refused("deploy cancelled; nothing changed"));
-    }
-    Ok(())
-}
-
-/// Evaluates, builds and copies every host still in the run, from the `pinned` commit or else the
-/// source as it is now; returns when all copies are done.
-fn build_all(global: &Global, pinned: Option<&Pinned>, at_once: usize, runs: &mut [HostRun]) {
+    toplevels: BTreeMap<String, Result<Toplevel>>,
+    at_once: usize,
+    runs: &mut [HostRun],
+) {
     let building: Vec<Reached> = runs
         .iter()
         .filter(|host| host.settled.is_none())
@@ -303,18 +295,7 @@ fn build_all(global: &Global, pinned: Option<&Pinned>, at_once: usize, runs: &mu
     if building.is_empty() {
         return;
     }
-    let names: Vec<String> = building.iter().map(|host| host.host.name.clone()).collect();
-    let source = pinned.map_or_else(|| Ok(global.source.clone()), Pinned::source);
-    let mut results = match source {
-        Ok(source) => {
-            let toplevels = build::evaluate(&source, &names);
-            build::build_and_copy(&building, toplevels, at_once, global.color)
-        }
-        Err(error) => names
-            .iter()
-            .map(|name| (name.clone(), Err(Error::failed(error.to_string()))))
-            .collect(),
-    };
+    let mut results = build::build_and_copy(&building, toplevels, at_once, global.color);
     for host in runs.iter_mut().filter(|host| host.settled.is_none()) {
         match results.remove(host.name()) {
             Some(Ok(built)) => {
@@ -382,7 +363,7 @@ fn drive_waves(
             drive_wave(options, session, runner, hosts, &wave_job);
             let mut lost: Option<String> = None;
             for host in hosts.iter_mut() {
-                restart_host(global, options, session, host, lost.as_deref());
+                restarts::restart_host(global, options, session, host, lost.as_deref());
                 if host.restart == RestartStep::Failed && !options.keep_going {
                     lost = lost.or_else(|| Some(host.name().to_string()));
                 }
@@ -390,7 +371,7 @@ fn drive_waves(
             // From one moment for the whole wave: the hosts' services start side by side.
             let since = Instant::now();
             for host in hosts.iter_mut() {
-                settle_host(session, host, since);
+                restarts::settle_host(session, host, since);
                 finish_host_job(host);
             }
             wave_job.finish(hosts.iter().any(HostRun::failed));
@@ -486,116 +467,4 @@ fn activate(options: &DeployOptions, session: &Session, runner: &Runner, host: &
         progress: &host.job,
     };
     host.settled = Some(trial.drive(options.goal));
-}
-
-/// Handles the restart a kept host owes, after its wave settled. `lost` is a host of the wave that did
-/// not come back from its own.
-fn restart_host(
-    global: &Global,
-    options: &DeployOptions,
-    session: &Session,
-    host: &mut HostRun,
-    lost: Option<&str>,
-) {
-    let Some(settled) = host.settled.as_mut() else {
-        return;
-    };
-    let Some(report) = settled.report.clone() else {
-        return;
-    };
-    if settled.outcome != Outcome::Done {
-        return;
-    }
-    let config = &host.reached.host;
-    let when = options.restart.unwrap_or(config.deploy.restart.when);
-    let decision = match restart::plan(when, &report) {
-        Plan::NotNeeded => None,
-        Plan::Owed(why) => Some(Err(why)),
-        Plan::Ask | Plan::Restart if interrupt::interrupted() => {
-            Some(Err("interrupted".to_string()))
-        }
-        Plan::Ask | Plan::Restart if let Some(lost) = lost => {
-            Some(Err(format!("{lost} did not come back from its restart")))
-        }
-        Plan::Ask if global.non_interactive => {
-            Some(Err("not asked with --non-interactive".to_string()))
-        }
-        Plan::Ask if restart::ask(config, &report, Palette::stderr(global.color)) => Some(Ok(())),
-        Plan::Ask => Some(Err("not restarted now".to_string())),
-        Plan::Restart => Some(Ok(())),
-    };
-    let owed = |settled: &mut Driven, why: &str| {
-        let reasons = report
-            .restart
-            .as_ref()
-            .map(restart::why)
-            .unwrap_or_default();
-        settled.outcome = Outcome::RestartOwed;
-        add_message(
-            settled,
-            &format!(
-                "restart needed ({reasons}): {why}; restart with `belay restart {}`",
-                config.name
-            ),
-        );
-    };
-    host.restart = match decision {
-        None => RestartStep::None,
-        Some(Err(why)) => {
-            owed(settled, &why);
-            RestartStep::Owed
-        }
-        Some(Ok(())) => {
-            let system = host.new.as_deref().unwrap_or(engine::CURRENT);
-            match restart::restart(session, config, system, &report, &host.job) {
-                Restarted::Done(after) => {
-                    settled.report = Some(after);
-                    RestartStep::Done
-                }
-                Restarted::Refused(why) => {
-                    owed(settled, &why);
-                    RestartStep::Owed
-                }
-                Restarted::NeedsHuman(after, why) => {
-                    settled.outcome = Outcome::NeedsHuman;
-                    settled.report = after;
-                    add_message(
-                        settled,
-                        &format!("{why}; see `belay status {}`", config.name),
-                    );
-                    RestartStep::Failed
-                }
-                Restarted::Interrupted(why) => {
-                    settled.outcome = Outcome::Interrupted;
-                    settled.report = None;
-                    add_message(
-                        settled,
-                        &format!("{why}; see `belay status {}`", config.name),
-                    );
-                    RestartStep::Interrupted
-                }
-            }
-        }
-    };
-}
-
-/// Waits for the checks that do not decide, on a host where this run activated or booted the new
-/// system.
-fn settle_host(session: &Session, host: &mut HostRun, since: Instant) {
-    let restarted = host.restart == RestartStep::Done;
-    let Some(settled) = host.settled.as_mut() else {
-        return;
-    };
-    let runs_new = matches!(settled.outcome, Outcome::Done | Outcome::RestartOwed)
-        && (settled.trial == "kept" || restarted);
-    if runs_new && let Some(warning) = settle::wait(session, &host.reached.host, since, &host.job) {
-        add_message(settled, &warning);
-    }
-}
-
-fn add_message(settled: &mut Driven, text: &str) {
-    settled.message = Some(match settled.message.take() {
-        Some(message) => format!("{message}; {text}"),
-        None => text.to_string(),
-    });
 }

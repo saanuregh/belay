@@ -10,10 +10,15 @@ import contextlib
 import fcntl
 import json
 import os
+import pty
+import re
+import select
 import shutil
 import signal
+import struct
 import subprocess
 import tempfile
+import termios
 import time
 from pathlib import Path
 
@@ -49,7 +54,7 @@ def awaiting_confirm():
         "new": "/nix/store/n",
         "seconds_left": 120,
     }
-    return {"exit": 75, "report": report(trial=trial)}
+    return {"exit": 0, "report": report(trial=trial)}
 
 
 def hosts(**changes):
@@ -287,6 +292,50 @@ def during(*args, when, act, timeout=60, stderr=subprocess.PIPE, **options):
     return Run(process, calls)
 
 
+def on_terminal(*args, answers=(), size=(40, 120), timeout=60, **options):
+    """Runs belay on a terminal of its own. `answers` are (text, keys): the keys are typed once the text
+    is on the screen, one pair after the other. `out` is all that was drawn, `raw` with its escape
+    sequences."""
+    with prepared(**options) as (environment, log):
+        environment = {**environment, "TERM": "xterm-256color"}
+        folder = repository(log)
+        child, terminal = pty.fork()
+        if child == 0:
+            os.chdir(folder)
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", *size, 0, 0))
+            os.execve(BELAY, [BELAY, *args], environment)
+        raw, seen, answers = b"", 0, list(answers)
+        deadline = time.monotonic() + timeout
+        while True:
+            ready, _, _ = select.select([terminal], [], [], 0.2)
+            if ready:
+                try:
+                    chunk = os.read(terminal, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                raw += chunk
+            if answers and answers[0][0].encode() in raw[seen:]:
+                # A prompt draws its text before it reads keys.
+                time.sleep(0.3)
+                seen = len(raw)
+                os.write(terminal, answers.pop(0)[1].encode())
+            if time.monotonic() > deadline:
+                os.kill(child, signal.SIGKILL)
+                break
+        _, status = os.waitpid(child, 0)
+        os.close(terminal)
+        calls = calls_in(log)
+    text = raw.decode(errors="replace").replace("\r\n", "\n")
+    run = Run(subprocess.CompletedProcess([], 0), calls)
+    run.code, run.raw, run.err = os.waitstatus_to_exitcode(status), text, ""
+    run.out = re.sub(
+        r"\x1b(\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\))", "", text
+    )
+    return run
+
+
 def ctrl_c(process):
     """The terminal's Ctrl-C reaches every process of the foreground group."""
     os.killpg(process.pid, signal.SIGINT)
@@ -308,6 +357,8 @@ def summary(run):
     return {row[0]: row for row in rows[header + 1 :]}
 
 
+# The phases in which the engine's `status` exits 0: nothing goes on by itself.
+SETTLED = ("awaiting-confirm", "confirmed", "rolled-back")
 TRIAL_ID = "20261221T120000Z"
 
 
@@ -340,7 +391,7 @@ def engine(host, statuses=("awaiting-confirm",), restart=None, boot=None, **extr
     def status(phase):
         if isinstance(phase, dict):
             return phase
-        code = 0 if phase in ("confirmed", "rolled-back") else 75
+        code = 0 if phase in SETTLED else 75
         return answer(code, trial=trial(host, phase))
 
     kept = {"running": new(host), "boot_default": new(host)}

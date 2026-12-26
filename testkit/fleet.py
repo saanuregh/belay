@@ -201,7 +201,7 @@ class Engine:
             if (self.folder / "unhealthy").exists():
                 return self.rollback()
             trial["phase"] = "awaiting-confirm"
-        settled = not trial or trial["phase"] in ("confirmed", "rolled-back")
+        settled = not trial or trial["phase"] != "activating"
         return self.answer(0 if settled else 75)
 
     def start(self, system):
