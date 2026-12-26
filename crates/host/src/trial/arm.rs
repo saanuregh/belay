@@ -121,10 +121,8 @@ fn arm_into(dir: &TrialDir, arm: &Arm) -> Result<(), Error> {
             .profile_had_new
             .then(|| loader::menu_limit(&arm.old, arm.config.boot_loader.kind))
             .flatten(),
-        // The old system waits, staged, for the boot that tries it: its `boot` would make its
-        // untried kernel the default.
-        old_staged: arm.old != loader::booted()
-            && loader::staged().is_some_and(|staged| staged.system == arm.old),
+        leave_loader: state.profile_had_new
+            && loader::rollback_leaves_loader(&arm.old, &arm.new, arm.config.boot_loader.kind),
         reboot_on_failure: arm.config.rollback_failure == RollbackFailure::Reboot,
         install_bootloader: arm
             .environment

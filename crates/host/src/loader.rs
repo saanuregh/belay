@@ -7,25 +7,26 @@ use std::path::Path;
 
 use belay_host::Error;
 use belay_host::boot::{
-    self, FAILED_FILE, FailedBoot, LoaderFacts, LoaderKind, PLAN_FILE, Plan, Resolved, STAGED_FILE,
-    Staged, files,
+    self, FAILED_FILE, FailedBoot, LoaderFacts, LoaderKind, PLAN_FILE, Plan, Resolved, Staged,
+    files,
 };
 use belay_host::config::{BelayConfig, BootLoader};
 use belay_host::restart::restart_reasons;
 use belay_protocol::{BootReport, Protection};
 
 mod adapters;
+mod staged;
 
 pub use adapters::{
     armed, clear, default_system, exhausted_entry, given_up, load_kexec, prove_default, rearm,
 };
+pub use staged::{remove_staged, staged, write_staged};
 
 use adapters::{counted_entry, drop_exhausted_entry};
 
 use crate::systemd;
 use crate::trial::profile::{
-    PROFILE, generation_target, generations, held_system, parent_of, profile_points_at,
-    profile_system,
+    PROFILE, generation_target, newest_systems, parent_of, profile_points_at, profile_system,
 };
 use crate::trial::{real_switch, realpath, switch_command};
 
@@ -91,6 +92,7 @@ fn facts(new: &str, loader: &BootLoader) -> LoaderFacts {
             && (lockdown.is_empty() || lockdown.contains("[none]")),
         initrd_secrets: new.join("append-initrd-secrets").exists(),
         watchdog_or_panic: watchdog || params.split_whitespace().any(|p| p.starts_with("panic=")),
+        menu_limit: loader.configuration_limit,
         booted_engine: Path::new(BOOTED).join("belay.json").exists(),
     }
 }
@@ -114,11 +116,6 @@ fn grub_plain_partition() -> bool {
     let sys = Path::new("/sys/class/block").join(name);
     let stacked = fs::read_dir(sys.join("slaves")).is_ok_and(|mut d| d.next().is_some());
     !name.starts_with("md") && !sys.join("dm").exists() && !stacked
-}
-
-/// The staged record: a system waiting for the boot that tries it.
-pub fn staged() -> Option<Staged> {
-    boot::read_record(STAGED_FILE).ok().flatten()
 }
 
 /// The system the boot loader starts by default: the old one while a system is staged; else what the
@@ -222,7 +219,7 @@ pub fn keep(
                         eprintln!("belay-host: {error}");
                     }
                     if let Err(wrong) = prove_default(kind, &default) {
-                        boot::write_record(STAGED_FILE, &staged(String::new(), false))?;
+                        write_staged(&staged(String::new(), false))?;
                         return Err(Error::Command {
                             command: format!("keep {new} for the next boot"),
                             message: format!("{why}; {wrong}, so do not restart this host"),
@@ -237,8 +234,16 @@ pub fn keep(
                 }
             }
         };
-        boot::write_record(STAGED_FILE, &record)?;
+        write_staged(&record)?;
         return finish(new, report, true);
+    }
+    let mut previous = booted;
+    if plan.resolved.protection == Protection::Counting {
+        // systemd-boot goes back to another entry of the menu, so a tested system must stay there.
+        previous = fallback(kind, new, &previous);
+        let previous_target = generation_target(&previous, target)?;
+        set_profile(target)?;
+        list_in_menu(&[&previous_target, target], new, kind)?;
     }
     report.proof = commit(new, target, kind, environment)?;
     if changes_boot && report.protection == Protection::Counting {
@@ -250,19 +255,16 @@ pub fn keep(
                 .proof
                 .push(format!("boot entry {name} counts its tries"));
         }
-        boot::write_record(
-            STAGED_FILE,
-            &Staged {
-                system: new.to_string(),
-                target: target.to_string(),
-                default: new.to_string(),
-                previous: booted,
-                protection: Protection::Counting,
-                loader: kind,
-                armed: report.armed,
-                staged_at: systemd::unix_seconds(),
-            },
-        )?;
+        write_staged(&Staged {
+            system: new.to_string(),
+            target: target.to_string(),
+            default: new.to_string(),
+            previous,
+            protection: Protection::Counting,
+            loader: kind,
+            armed: report.armed,
+            staged_at: systemd::unix_seconds(),
+        })?;
     }
     finish(new, report, changes_boot)
 }
@@ -327,7 +329,8 @@ pub fn tell_kept(new: &str, kept: &Kept) {
 
 /// Makes `new` the boot default now: profile, room in the menu, its `boot`, readback. Clears what an
 /// earlier stage left, since this commit supersedes it, and gives a system that used up its tries new
-/// ones.
+/// ones. When the loader starts another system, a staged record without a default keeps a restart
+/// from starting it.
 pub fn commit(
     new: &str,
     target: &str,
@@ -341,22 +344,64 @@ pub fn commit(
     if kind == LoaderKind::SystemdBoot {
         drop_exhausted_entry(new)?;
     }
-    // A profile in `system-profiles` has generations, and so room in the menu, of its own.
-    if profile_system().as_deref() == Some(target) {
-        list_in_menu(new, target, kind)?;
-    }
+    list_in_menu(&[target], new, kind)?;
     install(new, environment)?;
-    boot::remove_record(STAGED_FILE)?;
     boot::remove_record(FAILED_FILE)?;
-    match default_system(kind)? {
+    let proof = match default_system(kind)? {
         Some(default) if default == new => {
-            Ok(vec![format!("the boot loader starts {new} by default")])
+            vec![format!("the boot loader starts {new} by default")]
         }
-        Some(default) => Err(Error::Command {
-            command: format!("{new}/bin/switch-to-configuration boot"),
-            message: format!("the boot loader starts {default} by default, not {new}"),
-        }),
-        None => Ok(Vec::new()),
+        Some(default) => {
+            write_staged(&Staged {
+                system: new.to_string(),
+                target: target.to_string(),
+                default: String::new(),
+                previous: booted(),
+                protection: Protection::None,
+                loader: kind,
+                armed: false,
+                staged_at: systemd::unix_seconds(),
+            })?;
+            return Err(Error::Command {
+                command: format!("{new}/bin/switch-to-configuration boot"),
+                message: format!(
+                    "the boot loader starts {default} by default, not {new}, so do not restart \
+                     this host"
+                ),
+            });
+        }
+        None => Vec::new(),
+    };
+    remove_staged()?;
+    Ok(proof)
+}
+
+/// Whether a restart into `system` boots what the booted system proved to work here: the same kernel,
+/// initrd and other boot inputs.
+fn tested(system: &str, booted: &str) -> Result<bool, Error> {
+    let reasons = restart_reasons(Path::new(booted), Path::new(system), &systemd::liveness)?;
+    Ok(!boot::boot_inputs_changed(&reasons))
+}
+
+/// Whether the rollback to `old` restores the profile but does not run the `boot` of `old`, which
+/// would make its untested kernel the default. The trial itself never touches the loader, so that is
+/// needed only after a tool made `new` the default before it switched. `kind` is the loader of `new`.
+pub fn rollback_leaves_loader(old: &str, new: &str, kind: LoaderKind) -> bool {
+    let booted = booted();
+    if old == booted {
+        return false;
+    }
+    let staged = staged().is_some_and(|staged| staged.system == old);
+    let untested = || {
+        !tested(old, &booted).unwrap_or_else(|error| {
+            eprintln!("belay-host: {error}; the rollback takes {old} for untested");
+            false
+        })
+    };
+    match default_system(kind) {
+        Ok(Some(default)) if default == new => false,
+        Ok(Some(_)) => staged || untested(),
+        _ => staged,
     }
 }
 
@@ -372,8 +417,7 @@ pub fn fallback(kind: LoaderKind, new: &str, booted: &str) -> String {
         if system == new || !real_switch(&system).exists() {
             return Ok(None);
         }
-        let reasons = restart_reasons(Path::new(booted), Path::new(&system), &systemd::liveness)?;
-        Ok((!boot::boot_inputs_changed(&reasons)).then_some(system))
+        Ok(tested(&system, booted)?.then_some(system))
     };
     match confirmed() {
         Ok(Some(system)) => system,
@@ -386,9 +430,15 @@ pub fn fallback(kind: LoaderKind, new: &str, booted: &str) -> String {
 }
 
 /// How many of the newest generations of the system profile the menu lists when `system` installs
-/// its own systemd-boot; `None` when it lists all, or for another boot loader. `kind` is the loader of
-/// a system whose own settings do not say.
+/// its own systemd-boot; `None` when it lists all that exist, or for another boot loader. `kind` is the
+/// loader of a system whose own settings do not say.
 pub fn menu_limit(system: &str, kind: LoaderKind) -> Option<usize> {
+    listed_generations(system, kind).filter(|&limit| limit != usize::MAX)
+}
+
+/// [`menu_limit`], but `usize::MAX` when systemd-boot lists all; `None` for another boot loader, which
+/// gives the system it should start an entry of its own.
+fn listed_generations(system: &str, kind: LoaderKind) -> Option<usize> {
     let (kind, limit) = match BelayConfig::read(Path::new(system)) {
         Ok(config) if config.boot_loader.kind != LoaderKind::Other => (
             config.boot_loader.kind,
@@ -404,23 +454,23 @@ pub fn menu_limit(system: &str, kind: LoaderKind) -> Option<usize> {
             (kind, Some(1))
         }
     };
-    limit.filter(|&limit| limit > 0 && kind == LoaderKind::SystemdBoot)
+    let limit = limit.filter(|&limit| limit > 0).unwrap_or(usize::MAX);
+    (kind == LoaderKind::SystemdBoot).then_some(limit)
 }
 
-/// Makes room for `system`, which the generations of `target` hold, in the menu that its own installer
-/// writes: NixOS makes the newest generation the default instead of one that it does not list, and
-/// that one may be untested. So `target` becomes the newest generation when the menu would lack it.
-fn list_in_menu(system: &str, target: &str, kind: LoaderKind) -> Result<(), Error> {
-    let Some(limit) = menu_limit(system, kind) else {
+/// Makes sure that the menu that `installer` writes lists all `targets`: unless it does, each becomes
+/// the newest generation in turn, and the profile points at the last. NixOS makes the newest generation
+/// the default when its menu lacks the system it should start, and that one may be untested. Without a
+/// limit too, because a garbage collection may have deleted a generation.
+fn list_in_menu(targets: &[&str], installer: &str, kind: LoaderKind) -> Result<(), Error> {
+    let Some(limit) = listed_generations(installer, kind) else {
         return Ok(());
     };
-    let listed = generations()?
-        .iter()
-        .rev()
-        .take(limit)
-        .any(|link| held_system(link).as_deref() == Some(target));
-    if !listed {
-        systemd::run("nix-env", &["--profile", PROFILE, "--set", target])?;
+    let listed = newest_systems(limit)?;
+    if !targets.iter().all(|target| listed.contains(*target)) {
+        for target in targets {
+            set_generation(target)?;
+        }
     }
     Ok(())
 }
@@ -434,21 +484,30 @@ fn stage(unarmed: &Staged, environment: &[(String, String)]) -> Result<Vec<Strin
     let text = |error: Error| error.to_string();
     let default_target = generation_target(default, &unarmed.target).map_err(text)?;
     set_profile(&unarmed.target).map_err(text)?;
-    list_in_menu(default, &default_target, kind).map_err(text)?;
+    let both = [default_target.as_str(), unarmed.target.as_str()];
+    // With room for one system, it is the default.
+    let one = menu_limit(default, kind) == Some(1);
+    let listed = if one { &both[..1] } else { &both };
+    list_in_menu(listed, default, kind).map_err(text)?;
     install(default, environment).map_err(text)?;
     let proof = prove_default(kind, default)?;
     // An entry that an earlier stage armed starts a system this record does not name.
     clear(kind).map_err(text)?;
-    boot::write_record(STAGED_FILE, unarmed).map_err(text)?;
+    write_staged(unarmed).map_err(text)?;
     let armed = rearm(kind, new, default).map_err(text)?;
     Ok(vec![proof, armed])
 }
 
 fn set_profile(target: &str) -> Result<(), Error> {
     if !profile_points_at(target) {
-        systemd::run("nix-env", &["--profile", PROFILE, "--set", target])?;
+        set_generation(target)?;
     }
     Ok(())
+}
+
+/// Points the profile at `target` in a new generation, or in the newest one when that holds it.
+fn set_generation(target: &str) -> Result<(), Error> {
+    systemd::run("nix-env", &["--profile", PROFILE, "--set", target]).map(drop)
 }
 
 /// Runs a system's real `switch-to-configuration boot`, which makes it the loader's default.

@@ -15,7 +15,7 @@ id=@ID@
 dir=@DIR@
 old=@OLD@
 switch=@SWITCH@
-old_staged=@OLD_STAGED@
+leave_loader=@LEAVE_LOADER@
 lock=unknown
 boot=ok
 #@section claim
@@ -185,6 +185,8 @@ record() {
         fi
       elif [ "$(held_system /nix/var/nix/profiles/system)" != "$old" ]; then
         echo "the rollback failed, and the system profile does not hold $old; not rebooting" >&2
+      elif [ "$boot" = failed ] || [ "$leave_loader" = yes ]; then
+        echo "the rollback failed, and the boot loader may start another system than $old; not rebooting" >&2
       else
         reboot=yes
       fi
@@ -270,17 +272,20 @@ run() {
   done
 #@section restore-and-boot
 #@ Only when the profile is restored. @INSTALL@ is the caller's NIXOS_INSTALL_BOOTLOADER, if any.
-#@ An old system that is staged for the next boot and never booted keeps the loader as its stage
-#@ left it: its `boot` would make its untried kernel the default.
+#@ An old system whose kernel never booted here leaves the loader alone, which starts another system:
+#@ its `boot` would make its untried kernel the default.
   if [ "$lock" = acquired ]; then
     if restore_profile; then
-      if [ "$old_staged" = yes ]; then
-        echo "$old is staged for the next boot; the boot loader stays as its stage left it"
+      if [ "$leave_loader" = yes ]; then
+        echo "$old is not known to boot here; the boot loader keeps its default"
       else
+        # A rollback killed from here on does not know what the boot loader starts.
+        touch "$dir/boot-started"
         @INSTALL@"$switch" boot || {
           boot=failed
           echo "the old system's boot failed; the boot default may still be the new system" >&2
         }
+        rm -f "$dir/boot-started"
       fi
     else
       boot=failed
@@ -297,6 +302,7 @@ run() {
 stop_post() {
   [ -e "$dir/rollback-started" ] || exit 0
   [ -e "$dir/rollback" ] && exit 0
+  [ -e "$dir/boot-started" ] && boot=failed
   record "${EXIT_STATUS:-killed}"
 }
 

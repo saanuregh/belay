@@ -146,9 +146,10 @@ pub struct Rollback {
     pub menu_limit: Option<usize>,
     /// `rollbackFailure = "reboot"`.
     pub reboot_on_failure: bool,
-    /// The old system is staged for the next boot and never booted: the profile is restored, but
-    /// its `boot` is not run, so the loader keeps the stage (the old default, the one-time entry).
-    pub old_staged: bool,
+    /// The old system's kernel or initrd never booted here, and the loader starts another system:
+    /// the profile is restored, but the old system's `boot` is not run, because it would make them
+    /// the default.
+    pub leave_loader: bool,
     /// `NIXOS_INSTALL_BOOTLOADER` as the caller set it, for the old system's `boot`.
     pub install_bootloader: Option<String>,
     pub hooks: Vec<Transient>,
@@ -239,7 +240,10 @@ pub fn rollback_script(rollback: &Rollback) -> String {
             ("DIR", &quote(&format!("{RUN_DIR}/{id}"))),
             ("OLD", &quote(&rollback.old)),
             ("SWITCH", &quote(&rollback.old_switch)),
-            ("OLD_STAGED", if rollback.old_staged { "yes" } else { "no" }),
+            (
+                "LEAVE_LOADER",
+                if rollback.leave_loader { "yes" } else { "no" },
+            ),
         ],
     );
     script.push_str(&part("claim"));

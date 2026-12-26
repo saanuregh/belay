@@ -356,7 +356,12 @@ let
       warned { } "auto"
       && warned { } "oneshot"
       && !(warned { } "none")
-      && !(warned { bootCounting.enable = true; } "auto")
+      && warned { bootCounting.enable = true; } "auto"
+      && warned { bootCounting.enable = true; } "counting"
+      && !(warned {
+        bootCounting.enable = true;
+        configurationLimit = 2;
+      } "auto")
       && !(warned { configurationLimit = 2; } "auto")
       && !(warned { configurationLimit = null; } "auto");
     "accepts grub-reboot on plain GRUB" =
