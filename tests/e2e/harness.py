@@ -137,6 +137,16 @@ def reads_settings(call):
     return any("belaySettings" in word for word in argv) or "--out-link" in argv
 
 
+# What `nix flake metadata` says about a flake on GitHub.
+REMOTE = json.dumps(
+    {
+        "url": "github:o/r/abc",
+        "resolved": {"type": "github", "owner": "o", "repo": "r"},
+        "revision": "abc",
+    }
+)
+
+
 class Run:
     def __init__(self, process, calls):
         self.code = process.returncode

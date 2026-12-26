@@ -1,6 +1,5 @@
 """End-to-end tests of the settings and which flake belay uses, against the stubs (harness.py)."""
 
-import json
 import os
 import subprocess
 import unittest
@@ -8,6 +7,7 @@ from pathlib import Path
 
 from harness import (
     BELAY,
+    REMOTE,
     awaiting_confirm,
     belay,
     calls_in,
@@ -15,15 +15,6 @@ from harness import (
     inventory,
     prepared,
     repository,
-)
-
-# What `nix flake metadata` says about a flake on GitHub.
-REMOTE = json.dumps(
-    {
-        "url": "github:o/r/abc",
-        "resolved": {"type": "github", "owner": "o", "repo": "r"},
-        "revision": "abc",
-    }
 )
 
 

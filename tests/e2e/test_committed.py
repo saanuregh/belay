@@ -7,6 +7,7 @@ import unittest
 
 from harness import (
     BELAY,
+    REMOTE,
     Run,
     belay,
     calls_in,
@@ -16,7 +17,6 @@ from harness import (
     repository,
     summary,
 )
-from test import REMOTE
 
 
 def shell(script):
