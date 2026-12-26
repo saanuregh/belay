@@ -16,6 +16,7 @@ from harness import (
     ended,
     engine,
     engine_calls,
+    hook,
     is_engine,
     rolled_back,
     settings,
@@ -103,6 +104,41 @@ class Interrupt(unittest.TestCase):
         )
         self.assertEqual(run.code, 130, run.err)
         self.assertEqual(engine_calls(run, "start"), [])
+
+    def test_the_hooks_after_a_terminated_run_still_run_to_their_end(self):
+        run = during(
+            "deploy",
+            "canary",
+            when=seen("status"),
+            act=lambda process: process.send_signal(signal.SIGTERM),
+            fixture=deploying(canary=ACTIVATING),
+            settings=settings(
+                afterHost={"10": hook("window", "--sleep", "1")},
+                afterRun={"10": hook("end", "--sleep", "1")},
+            ),
+        )
+        self.assertEqual(run.code, 130, run.err)
+        points = [call["point"] for call in run.calls if call["program"] == "hook"]
+        self.assertEqual(points, ["afterHost", "afterRun"], run.err)
+        self.assertNotIn("signal", run.err)
+
+    def test_ctrl_c_ends_a_build_on_a_host_and_is_no_failed_build(self):
+        fixture = deploying()
+        fixture["gw.tail.example.net"]["build_delay"] = 30
+        started = time.monotonic()
+        run = during(
+            "deploy",
+            "gw",
+            when=lambda calls: any(
+                call["program"] == "ssh" and "build" in call["command"]
+                for call in calls
+            ),
+            act=ctrl_c,
+            fixture=fixture,
+        )
+        self.assertEqual(run.code, 130, run.err)
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual(ended(run)["gw"].word, "skipped", run.out)
 
     def test_a_closed_terminal_rolls_back_and_leaves_no_files(self):
         with tempfile.TemporaryDirectory() as folder:

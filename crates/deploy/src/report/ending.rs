@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use itertools::Itertools;
 
+use super::next::Typed;
 use super::{HostOutcome, Outcome, RestartStep};
-use crate::ssh::quote;
 use crate::ui::{self, Palette};
 
 /// How a host ended, in the one word that belay uses for it everywhere, from the best to the worst.
@@ -87,18 +87,20 @@ pub enum Look {
 }
 
 impl Look {
-    pub fn command(&self, hosts: &[&str]) -> String {
-        let hosts = hosts.join(" ");
+    pub fn command(&self, typed: &Typed, hosts: &[&str]) -> String {
         match self {
-            Look::Status => format!("belay status {hosts} -v"),
-            Look::Journal(unit) => {
-                format!("belay exec {hosts} --sudo -- journalctl -b -u {unit} -n 50")
-            }
-            Look::Silent { timer: true } => format!(
-                "wait for its timer, then: belay status {hosts} -v; still silent: use its console"
-            ),
-            Look::Silent { timer: false } => {
-                format!("belay status {hosts} -v; still silent: use its console")
+            Look::Status => typed.status(hosts),
+            Look::Journal(unit) => typed.journal(hosts, unit),
+            Look::Silent { timer } => {
+                let first = if *timer {
+                    "wait for its timer, then: "
+                } else {
+                    ""
+                };
+                format!(
+                    "{first}{}; still silent: use its console",
+                    typed.status(hosts)
+                )
             }
         }
     }
@@ -116,8 +118,8 @@ pub fn counts(outcomes: &[HostOutcome]) -> String {
 }
 
 /// What to run next, most urgent first, each with when to run it. `typed` are the options of this
-/// deploy, to repeat.
-pub fn next_steps(outcomes: &[HostOutcome], typed: &[String]) -> Vec<(&'static str, String)> {
+/// deploy.
+pub fn next_steps(outcomes: &[HostOutcome], typed: &Typed) -> Vec<(&'static str, String)> {
     let ended = |wanted: &[Ending]| -> Vec<&str> {
         outcomes
             .iter()
@@ -125,16 +127,10 @@ pub fn next_steps(outcomes: &[HostOutcome], typed: &[String]) -> Vec<(&'static s
             .map(|outcome| outcome.host.as_str())
             .collect()
     };
-    let deploy = |hosts: &[&str]| {
-        let mut words = vec!["belay".to_string(), "deploy".to_string()];
-        words.extend(hosts.iter().map(|host| host.to_string()));
-        words.extend(typed.iter().cloned());
-        quote(&words)
-    };
     let mut steps = Vec::new();
     let broken = ended(&[Ending::NeedsHuman]);
     if !broken.is_empty() {
-        steps.push(("now", Look::Status.command(&broken)));
+        steps.push(("now", typed.status(&broken)));
     }
     let failed = ended(&[Ending::BuildFailed, Ending::RolledBack, Ending::Refused]);
     let undecided = ended(&[Ending::Interrupted]);
@@ -146,13 +142,13 @@ pub fn next_steps(outcomes: &[HostOutcome], typed: &[String]) -> Vec<(&'static s
         Ending::Skipped,
     ]);
     if !failed.is_empty() {
-        steps.push(("after the fix", deploy(&again)));
+        steps.push(("after the fix", typed.deploy(&again)));
     } else if !undecided.is_empty() || (broken.is_empty() && !again.is_empty()) {
-        steps.push(("to go on", deploy(&again)));
+        steps.push(("to go on", typed.deploy(&again)));
     }
     let waiting = ended(&[Ending::RestartNeeded]);
     if !waiting.is_empty() {
-        steps.push(("when ready", format!("belay restart {}", waiting.join(" "))));
+        steps.push(("when ready", typed.restart(&waiting)));
     }
     steps
 }
@@ -161,7 +157,7 @@ pub fn next_steps(outcomes: &[HostOutcome], typed: &[String]) -> Vec<(&'static s
 pub fn render(
     outcomes: &[HostOutcome],
     took: Duration,
-    typed: &[String],
+    typed: &Typed,
     width: usize,
     palette: Palette,
 ) -> String {
@@ -205,7 +201,7 @@ pub fn render(
             let names: Vec<&str> = hosts.iter().map(|outcome| outcome.host.as_str()).collect();
             out.push_str(&format!(
                 "    look: {}\n",
-                palette.bold(&look.command(&names))
+                palette.bold(&look.command(typed, &names))
             ));
         }
     }
@@ -247,7 +243,7 @@ pub fn log_line(outcome: &HostOutcome) -> String {
 }
 
 /// The last line of a log.
-pub fn log_summary(outcomes: &[HostOutcome], took: Duration, typed: &[String]) -> String {
+pub fn log_summary(outcomes: &[HostOutcome], took: Duration, typed: &Typed) -> String {
     let mut parts = vec![counts(outcomes), ui::format_duration(took)];
     parts.extend(
         next_steps(outcomes, typed)
@@ -255,35 +251,6 @@ pub fn log_summary(outcomes: &[HostOutcome], took: Duration, typed: &[String]) -
             .map(|(when, command)| format!("{when}: {command}")),
     );
     format!("summary: {}", parts.join("; "))
-}
-
-/// The options of a `belay deploy` command line that a next one should repeat: not which hosts it
-/// names, nor how it asks or prints.
-pub fn repeated_options(arguments: &[String]) -> Vec<String> {
-    const WITH_VALUE: [&str; 8] = [
-        "--flake",
-        "--file",
-        "--attr",
-        "--goal",
-        "--restart",
-        "--parallel",
-        "--build-on",
-        "--address",
-    ];
-    let mut repeated = Vec::new();
-    let mut words = arguments.iter();
-    while let Some(word) = words.next() {
-        let name = word.split_once('=').map_or(word.as_str(), |(name, _)| name);
-        if WITH_VALUE.contains(&name) {
-            repeated.push(word.clone());
-            if name == word {
-                repeated.extend(words.next().cloned());
-            }
-        } else if word == "--keep-going" || word == "--non-interactive" {
-            repeated.push(word.clone());
-        }
-    }
-    repeated
 }
 
 #[cfg(test)]

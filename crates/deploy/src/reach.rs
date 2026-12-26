@@ -210,7 +210,8 @@ pub fn reach_all(
 ) -> Result<Reach> {
     let Contacts { found, at_once } = contact_all(hosts, addresses);
     let contacted: Vec<_> = hosts.iter().zip(found).collect();
-    let _step = Step::start("reading the hosts' Nix trust");
+    // A login that may ask something needs the terminal to itself.
+    let _step = (at_once > 1).then(|| Step::start("reading the hosts' Nix trust"));
     let results = parallel::map(contacted, at_once, |(host, found)| {
         let wanted = build_on.unwrap_or(host.deploy.build_on);
         found.and_then(|contacted| reach(host, contacted, wanted, operator))

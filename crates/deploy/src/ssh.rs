@@ -180,9 +180,7 @@ pub fn run(
     stdin: Option<&[u8]>,
     stderr: Stderr,
 ) -> Result<Output> {
-    let argv = argv(target, connection, remote);
-    let mut command = Command::new(&argv[0]);
-    command.args(&argv[1..]);
+    let mut command = command(target, connection, remote);
     // SAFETY: only `signal`, which is async-signal-safe, runs between fork and exec.
     unsafe {
         command.pre_exec(|| {
@@ -197,8 +195,26 @@ pub fn run(
     let limits = Limits {
         until: None,
         stops_with_belay: false,
+        ..Limits::default()
     };
     child::capture_within(command, "ssh", stdin, stderr, limits)
+}
+
+/// [`run`] for a command that changes nothing on the host, such as a build: Ctrl-C ends it.
+pub fn run_until_stopped(
+    target: &Target,
+    connection: Connection,
+    remote: &[String],
+    stderr: Stderr,
+) -> Result<Output> {
+    child::capture(command(target, connection, remote), "ssh", None, stderr)
+}
+
+fn command(target: &Target, connection: Connection, remote: &[String]) -> Command {
+    let argv = argv(target, connection, remote);
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]);
+    command
 }
 
 /// Which of a command's outputs a chunk came from.
@@ -210,17 +226,17 @@ pub enum Stream {
 
 /// Runs one remote command, handing its output to `sink` as it arrives. Returns its exit status,
 /// [`UNREACHABLE`] when ssh could not connect, or `None` when a signal ended it. Unlike [`run`],
-/// the terminal's Ctrl-C ends it: `belay exec` streams commands the operator may want to stop.
+/// the terminal's Ctrl-C ends it: `belay exec` streams commands the operator may want to stop. So does
+/// `stop`, once it is set.
 pub fn stream(
     target: &Target,
     connection: Connection,
     remote: &[String],
     stdin: Option<&[u8]>,
     sink: &(dyn Fn(Stream, &[u8]) + Sync),
+    stop: Option<&AtomicBool>,
 ) -> Result<Option<i32>> {
-    let argv = argv(target, connection, remote);
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
+    let mut child = command(target, connection, remote)
         .stdin(child::stdin_for(stdin))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -240,7 +256,11 @@ pub fn stream(
             Some(mut pipe) => child::drain(&mut pipe, &ended, |bytes| sink(Stream::Stdout, bytes)),
             None => Ok(()),
         });
-        let waited = child::wait(&mut child, Limits::default());
+        let limits = Limits {
+            stop,
+            ..Limits::default()
+        };
+        let waited = child::wait(&mut child, limits);
         ended.store(true, Ordering::Release);
         let read = child::joined(read);
         (waited, read.and(child::joined(errors)))

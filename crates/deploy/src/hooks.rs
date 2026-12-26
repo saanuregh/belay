@@ -33,7 +33,7 @@ use crate::programs::Programs;
 use crate::session::Session;
 use crate::settings::{Hook, Hooks};
 use crate::snapshot::Snapshot;
-use crate::ui::errln;
+use crate::ui::{self, errln};
 
 /// The environment variable that names the run's private directory.
 pub const RUN_DIR_ENV: &str = "BELAY_RUN_DIR";
@@ -207,7 +207,7 @@ impl Runner<'_> {
         let label = format!("[{name}]");
         let (status, _) = std::thread::scope(|scope| {
             let session = self.session;
-            scope.spawn(move || exec::serve(session, ours));
+            scope.spawn(|| exec::serve(session, ours, &ended));
             scope.spawn(move || {
                 if let Some(mut stdin) = stdin
                     && let Err(error) = stdin.write_all(input.as_bytes())
@@ -240,7 +240,9 @@ impl Runner<'_> {
 /// Copies a hook's output to stderr, line by line after its `label`, until the hook `ended`.
 fn prefix_lines(label: &str, pipe: Option<impl Read + AsFd>, ended: &AtomicBool) {
     let Some(mut pipe) = pipe else { return };
-    if let Err(error) = child::drain_lines(&mut pipe, ended, |line| errln!("{label} {line}")) {
+    if let Err(error) = child::drain_lines(&mut pipe, ended, |line| {
+        errln!("{label} {}", ui::plain_text(line));
+    }) {
         errln!("belay: reading the output of the hook {label} failed: {error}");
     }
 }

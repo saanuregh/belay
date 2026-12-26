@@ -6,6 +6,7 @@ use belay_protocol::{
 use itertools::Itertools;
 use serde_json::json;
 
+use super::next::Typed;
 use super::word;
 use crate::drive::words;
 use crate::engine::{open_trial, restart_owed};
@@ -89,13 +90,19 @@ impl Condition {
 
 /// The table; then with `details` what it leaves out of each machine that was read; on a terminal also
 /// the counts and what to run next.
-pub fn render(machines: &[Status], details: bool, palette: Palette) -> String {
+pub fn render(machines: &[Status], details: bool, typed: &Typed, palette: Palette) -> String {
     let all: Vec<&Status> = machines.iter().collect();
-    render_some(machines, &all, details, palette)
+    render_some(machines, &all, details, typed, palette)
 }
 
 /// The rows and details of the `shown` machines, and what to say about all of them.
-fn render_some(machines: &[Status], shown: &[&Status], details: bool, palette: Palette) -> String {
+fn render_some(
+    machines: &[Status],
+    shown: &[&Status],
+    details: bool,
+    typed: &Typed,
+    palette: Palette,
+) -> String {
     let rows: Vec<Vec<String>> = shown.iter().map(|machine| row(machine, palette)).collect();
     let host = if palette.styled { "  host" } else { "host" };
     let mut text = ui::table(
@@ -119,7 +126,7 @@ fn render_some(machines: &[Status], shown: &[&Status], details: bool, palette: P
         if machines.len() > 1 {
             text.push_str(&format!("{}\n", counts(machines)));
         }
-        for (when, command) in next_steps(machines, details) {
+        for (when, command) in next_steps(machines, details, typed) {
             text.push_str(&format!("{when}: {}\n", palette.bold(&command)));
         }
         if text.ends_with("\n\n") {
@@ -133,13 +140,14 @@ fn render_some(machines: &[Status], shown: &[&Status], details: bool, palette: P
 pub fn render_within(
     machines: &[Status],
     details: bool,
+    typed: &Typed,
     palette: Palette,
     height: usize,
 ) -> String {
     let mut shown: Vec<&Status> = machines.iter().collect();
     loop {
         let hidden = machines.len() - shown.len();
-        let mut text = render_some(machines, &shown, details, palette);
+        let mut text = render_some(machines, &shown, details, typed, palette);
         if hidden > 0 {
             text.push_str(&format!("… {hidden} ok machines not shown\n"));
         }
@@ -166,7 +174,7 @@ fn counts(machines: &[Status]) -> String {
 }
 
 /// What to run next, each with when to run it.
-fn next_steps(machines: &[Status], details: bool) -> Vec<(&'static str, String)> {
+fn next_steps(machines: &[Status], details: bool, typed: &Typed) -> Vec<(&'static str, String)> {
     let mut steps = Vec::new();
     let hosts = |wanted: &dyn Fn(&Report) -> bool| -> Vec<&Status> {
         machines
@@ -174,24 +182,26 @@ fn next_steps(machines: &[Status], details: bool) -> Vec<(&'static str, String)>
             .filter(|machine| matches!(&machine.found, Found::Report(report) if wanted(report)))
             .collect()
     };
-    let names = |machines: &[&Status]| machines.iter().map(|on| on.host.as_str()).join(" ");
+    fn names<'a>(machines: &[&'a Status]) -> Vec<&'a str> {
+        machines.iter().map(|on| on.host.as_str()).collect()
+    }
     let attention: Vec<&Status> = machines
         .iter()
         .filter(|machine| Condition::of(machine) == Condition::NeedsAttention)
         .collect();
     if !attention.is_empty() && !details {
-        steps.push(("look", format!("belay status {} -v", names(&attention))));
+        steps.push(("look", typed.status(&names(&attention))));
     }
     for machine in hosts(&awaits_confirm) {
         if !machine.here {
-            steps.push(("to keep it", format!("belay confirm {}", machine.host)));
+            steps.push(("to keep it", typed.confirm(&machine.host)));
         }
     }
     let owed = hosts(&|report| open_trial(report).is_none() && restart_owed(report).is_some());
     let (here, others): (Vec<&Status>, Vec<&Status>) =
         owed.into_iter().partition(|machine| machine.here);
     if !others.is_empty() {
-        steps.push(("when ready", format!("belay restart {}", names(&others))));
+        steps.push(("when ready", typed.restart(&names(&others))));
     }
     if !here.is_empty() {
         steps.push(("when ready", "systemctl reboot".to_string()));

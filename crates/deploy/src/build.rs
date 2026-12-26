@@ -228,7 +228,7 @@ pub fn check_built(stdout: &str, toplevel: &Toplevel, host: &str) -> Result<()> 
     Err(Error::failed(format!(
         "building {host} did not print {}; it printed: {}",
         toplevel.out,
-        stdout.trim()
+        ui::plain_text(stdout.trim())
     )))
 }
 
@@ -274,7 +274,7 @@ pub fn build_and_copy(
     std::thread::scope(|scope| {
         let local = scope.spawn(|| lane.local(&local));
         // Nix draws its own progress for the local lane.
-        let step = alone_on_target.then(|| {
+        let step = (alone_on_target && at_once > 1).then(|| {
             let names = target.iter().map(|reached| reached.host.name.clone());
             HostsStep::start("building on the hosts", "still building", names)
         });
@@ -406,11 +406,15 @@ impl Lane<'_> {
         is_built: impl Fn(&str) -> Result<()> + Sync,
     ) -> BTreeMap<String, Result<Built>> {
         let names = hosts.iter().map(|reached| reached.host.name.clone());
-        let step = HostsStep::start("copying systems", "still copying", names);
+        // A login that may ask something needs the terminal to itself.
+        let step =
+            (self.at_once > 1).then(|| HostsStep::start("copying systems", "still copying", names));
         parallel::map(hosts.to_vec(), self.at_once, |reached| {
             let name = &reached.host.name;
             let copied = is_built(name).and_then(|()| self.copy(reached));
-            step.done(name);
+            if let Some(step) = &step {
+                step.done(name);
+            }
             (name.clone(), copied)
         })
         .into_iter()
@@ -469,11 +473,10 @@ impl Lane<'_> {
                 copy.stderr.trim()
             )));
         }
-        let output = ssh::run(
+        let output = ssh::run_until_stopped(
             &reached.target,
             Connection::Shared,
             &remote_build_command(&toplevel.drv),
-            None,
             Stderr::Forward((self.at_once > 1).then_some(name)),
         )?;
         if !output.success() {

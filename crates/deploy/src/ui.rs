@@ -50,6 +50,7 @@ impl Palette {
     }
 
     /// Also for live rows, which exist only where styling does.
+    #[cfg(test)]
     pub const fn styled() -> Palette {
         Palette { styled: true }
     }

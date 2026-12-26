@@ -55,6 +55,7 @@ fn a_row_per_machine() {
                 machine("web-2", Found::Unreachable("Connection timed out".into())),
             ],
             false,
+            &Typed::default(),
             Palette::plain()
         ),
         "\
@@ -130,6 +131,7 @@ fn an_unprotected_boot_is_noted_only_while_a_restart_is_needed() {
     let details = render(
         &[machine("gw", report(json!({"boot": boot(&[why])})))],
         true,
+        &Typed::default(),
         Palette::plain(),
     );
     assert!(details.contains(why), "{details}");
@@ -156,6 +158,7 @@ fn details_follow_the_table_for_each_machine_that_was_read() {
             machine("web-1", Found::NoEngine),
         ],
         true,
+        &Typed::default(),
         Palette::plain(),
     );
     let (_, details) = text.split_once("\n\n").unwrap();
@@ -197,7 +200,7 @@ fn a_json_line_has_the_report_or_why_there_is_none() {
 }
 
 fn on_a_terminal(machines: &[Status]) -> String {
-    let text = render(machines, false, Palette::styled());
+    let text = render(machines, false, &Typed::default(), Palette::styled());
     console::strip_ansi_codes(&text).into_owned()
 }
 
@@ -247,7 +250,7 @@ fn a_screen_too_low_hides_the_machines_that_are_ok_first() {
         "gw",
         Found::Unreachable("Connection timed out".into()),
     ));
-    let text = render_within(&machines, false, Palette::styled(), 9);
+    let text = render_within(&machines, false, &Typed::default(), Palette::styled(), 9);
     assert_eq!(text.lines().count(), 9, "{text}");
     assert!(text.contains("gw"), "{text}");
     assert!(text.contains("10 machines: 9 ok, 1 unreachable"), "{text}");

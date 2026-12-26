@@ -158,6 +158,21 @@ class Confirm(unittest.TestCase):
         self.assertEqual(run.code, 0, run.err)
         self.assertEqual({c["address"] for c in run.ssh()}, {"192.168.1.1"})
 
+    def test_a_confirm_without_an_answer_is_looked_into(self):
+        def confirm(*after):
+            fixture = pending("web-1")
+            fake = fixture["web-1"]["trial"]
+            fake["confirm"] = {"exit": 255, "stderr": "Connection reset"}
+            fake["status"]["confirm"] = list(after)
+            return belay("confirm", "web-1", fixture=fixture)
+
+        run = confirm(answer(0, trial=trial("web-1", "confirmed", seconds_left=None)))
+        self.assertEqual(run.code, 0, run.err)
+        self.assertIn("web-1: kept", run.out)
+        run = confirm(answer(0, trial=trial("web-1", "awaiting-confirm")))
+        self.assertEqual(run.code, 3, run.err)
+        self.assertIn("not confirmed", run.err)
+
     def test_nothing_to_confirm_is_refused(self):
         fixture = deploying()
         fixture["web-1"]["engine"] = answer(0)
@@ -273,6 +288,16 @@ class Check(unittest.TestCase):
         self.assertEqual(line["host"], "web-1")
         self.assertEqual(line["exit"], 0)
         self.assertEqual(line["checks"][0]["name"], "web")
+
+    def test_a_check_without_a_report_has_its_json_line(self):
+        fixture = deploying()
+        fixture["web-1"]["engine"] = answer(0)
+        fixture["web-1"]["trial"]["check"] = {"exit": 1, "stderr": "sudo: no"}
+        run = belay("check", "web-1", "--json", fixture=fixture)
+        self.assertEqual(run.code, 4, run.err)
+        [line] = [json.loads(line) for line in run.out.splitlines()]
+        self.assertEqual((line["type"], line["host"]), ("check", "web-1"))
+        self.assertIn("no report", line["error"])
 
     def test_refuses_host_without_engine(self):
         run = belay("check", "web-1", fixture=deploying())

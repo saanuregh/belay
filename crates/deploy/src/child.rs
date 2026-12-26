@@ -61,30 +61,35 @@ impl Output {
 
 /// What may end a program before it ends itself.
 #[derive(Debug, Clone, Copy)]
-pub struct Limits {
+pub struct Limits<'a> {
     /// Killed at this moment.
     pub until: Option<Instant>,
     /// Whether SIGTERM or a closed terminal, which reach belay alone, are passed on. A step on a host
     /// runs to its end instead, so belay knows what to undo.
     pub stops_with_belay: bool,
+    /// Told to stop once this is set.
+    pub stop: Option<&'a AtomicBool>,
 }
 
-impl Default for Limits {
+impl Default for Limits<'_> {
     fn default() -> Self {
         Limits {
             until: None,
             stops_with_belay: true,
+            stop: None,
         }
     }
 }
 
 /// Waits for `child` to end, within `limits`. The flag says that it was killed at the time limit.
 pub fn wait(child: &mut Child, limits: Limits) -> std::io::Result<(ExitStatus, bool)> {
-    if limits.until.is_none() && !limits.stops_with_belay {
+    if limits.until.is_none() && !limits.stops_with_belay && limits.stop.is_none() {
         return Ok((child.wait()?, false));
     }
     let mut pause = Duration::from_millis(1);
     let mut told = false;
+    // What starts after the signal is part of ending well, such as a hook that cleans up.
+    let was_terminated = interrupt::terminated();
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok((status, false));
@@ -93,7 +98,9 @@ pub fn wait(child: &mut Child, limits: Limits) -> std::io::Result<(ExitStatus, b
             child.kill()?;
             return Ok((child.wait()?, true));
         }
-        if limits.stops_with_belay && !told && interrupt::terminated() {
+        let stopped = limits.stop.is_some_and(|stop| stop.load(Ordering::Acquire))
+            || (limits.stops_with_belay && !was_terminated && interrupt::terminated());
+        if stopped && !told {
             told = true;
             if let Ok(pid) = i32::try_from(child.id()) {
                 // It may have ended by now.
@@ -105,40 +112,64 @@ pub fn wait(child: &mut Child, limits: Limits) -> std::io::Result<(ExitStatus, b
     }
 }
 
-/// Hands what `pipe` carries to `sink` until it closes, or until `ended` says that the program is gone
-/// and nothing is left to read.
+/// Hands what [`UntilEnded`] reads from `pipe` to `sink`.
 pub fn drain(
     pipe: &mut (impl Read + AsFd),
     ended: &AtomicBool,
     mut sink: impl FnMut(&[u8]),
 ) -> std::io::Result<()> {
-    let wait = PollTimeout::try_from(LOOK).unwrap_or(PollTimeout::ZERO);
     let mut buffer = [0u8; 8192];
-    let mut give_up = None;
+    let mut pipe = UntilEnded::new(pipe, ended);
     loop {
-        // Read before the poll: then all the program wrote is in the pipe by now.
-        if ended.load(Ordering::Acquire) {
-            let give_up = *give_up.get_or_insert_with(|| Instant::now() + LEFTOVERS);
-            if Instant::now() >= give_up {
-                return Ok(());
-            }
+        match pipe.read(&mut buffer)? {
+            0 => return Ok(()),
+            count => sink(&buffer[..count]),
         }
-        let ready = match poll(&mut [PollFd::new(pipe.as_fd(), PollFlags::POLLIN)], wait) {
-            Ok(ready) => ready > 0,
-            Err(nix::errno::Errno::EINTR) => continue,
-            Err(error) => return Err(error.into()),
-        };
-        if !ready {
-            if give_up.is_some() {
-                return Ok(());
-            }
-            continue;
+    }
+}
+
+/// A program's output, which is over once the pipe closes, or once `ended` says that the program is gone
+/// and nothing is left to read.
+pub struct UntilEnded<'a, P> {
+    pipe: &'a mut P,
+    ended: &'a AtomicBool,
+    give_up: Option<Instant>,
+}
+
+impl<'a, P: Read + AsFd> UntilEnded<'a, P> {
+    pub fn new(pipe: &'a mut P, ended: &'a AtomicBool) -> Self {
+        UntilEnded {
+            pipe,
+            ended,
+            give_up: None,
         }
-        match pipe.read(&mut buffer) {
-            Ok(0) => return Ok(()),
-            Ok(count) => sink(&buffer[..count]),
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
+    }
+}
+
+impl<P: Read + AsFd> Read for UntilEnded<'_, P> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let wait = PollTimeout::try_from(LOOK).unwrap_or(PollTimeout::ZERO);
+        loop {
+            // Read before the poll: then all the program wrote is in the pipe by now.
+            if self.ended.load(Ordering::Acquire) {
+                let give_up = *self
+                    .give_up
+                    .get_or_insert_with(|| Instant::now() + LEFTOVERS);
+                if Instant::now() >= give_up {
+                    return Ok(0);
+                }
+            }
+            let looked_at = &mut [PollFd::new(self.pipe.as_fd(), PollFlags::POLLIN)];
+            match poll(looked_at, wait) {
+                Ok(0) if self.give_up.is_some() => return Ok(0),
+                Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
+                Ok(_) => {}
+                Err(error) => return Err(error.into()),
+            }
+            match self.pipe.read(buffer) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                done => return done,
+            }
         }
     }
 }

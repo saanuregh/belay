@@ -4,6 +4,7 @@ use std::fs::OpenOptions;
 use std::io::{IsTerminal, Read, Write};
 
 use demand::{DemandOption, MultiSelect};
+use nix::sys::termios::{FlushArg, tcflush};
 
 use crate::error::{Error, Result};
 use crate::interrupt;
@@ -22,6 +23,8 @@ pub fn yes(question: &str) -> bool {
     let Ok(mut tty) = OpenOptions::new().read(true).write(true).open("/dev/tty") else {
         return false;
     };
+    // What was typed before the question does not answer it.
+    let _ = tcflush(&tty, FlushArg::TCIFLUSH);
     let asked = tty
         .write_all(format!("{question} [y/N] ").as_bytes())
         .and_then(|()| tty.flush());

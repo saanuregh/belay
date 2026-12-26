@@ -130,6 +130,19 @@ class Session(unittest.TestCase):
             self.assertNotIn("pw-web-1", json.dumps(call.get("argv")))
             self.assertNotIn("pw-web-1", json.dumps(call.get("env")))
 
+    def test_an_exec_that_outlives_its_hook_does_not_hold_the_deploy(self):
+        leaves = "$STUB_BELAY exec web-1 -- hang 60 >/dev/null 2>&1 & sleep 1"
+        started = time.monotonic()
+        run = belay(
+            "deploy",
+            "web-1",
+            fixture=deploying(),
+            settings=settings(beforeActivate={"10": ["sh", "-c", leaves]}),
+        )
+        self.assertEqual(run.code, 0, run.err)
+        self.assertIn(["hang", "60"], [call["command"] for call in run.ssh()])
+        self.assertLess(time.monotonic() - started, 30)
+
     def test_execs_started_at_once_from_one_hook_get_their_own_answers(self):
         chosen = settings(
             beforeActivate={

@@ -11,6 +11,7 @@ mod restarts;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -24,9 +25,9 @@ use crate::inventory::{self, BuildOn, Selection};
 use crate::parallel;
 use crate::reach::{self, Reached};
 use crate::report::ending::{self, Ending};
+use crate::report::next::Typed;
 use crate::report::{self, HostOutcome, Outcome, RestartStep};
 use crate::session::Session;
-use crate::settings::own_arguments;
 use crate::setup::Setup;
 use crate::snapshot::{self, Pinned, Snapshot};
 use crate::source::Flake;
@@ -47,6 +48,8 @@ struct HostRun {
     settled: Option<Driven>,
     restart: RestartStep,
     job: HostJob,
+    /// Whether its live row says how it ended.
+    row_ended: bool,
 }
 
 impl HostRun {
@@ -78,9 +81,12 @@ impl HostRun {
         let settled = self.settled.as_ref();
         let outcome = settled.map_or(Outcome::Skipped, |settled| settled.outcome);
         let report = settled.and_then(|settled| settled.report.as_ref());
+        let before = self.reached.engine.as_ref();
         let old = report
             .and_then(|report| Some(report.trial.as_ref()?.old.clone()))
-            .or_else(|| Some(self.reached.engine.as_ref()?.running.clone()));
+            .or_else(|| Some(before?.running.clone()))
+            // No engine before, and no trial: what runs is what ran.
+            .or_else(|| Some(report?.running.clone()));
         let name = |path: &str| {
             if Some(path) == self.new.as_deref() {
                 "new"
@@ -96,13 +102,15 @@ impl HostRun {
         let runs = match report {
             Some(report) => name(&report.running),
             None if in_doubt => "unknown",
-            None => "old",
+            None => before.map_or("old", |before| name(&before.running)),
         };
         let boots = match report.and_then(|report| report.boot_default.as_deref()) {
             Some(path) => name(path),
             None if in_doubt => "unknown",
             None if kept => "-",
-            None => "old",
+            None => before
+                .and_then(|before| before.boot_default.as_deref())
+                .map_or("old", name),
         };
         HostOutcome {
             host: self.name().to_string(),
@@ -116,8 +124,10 @@ impl HostRun {
             boots: boots.to_string(),
             new: self.new.clone(),
             message: settled.and_then(|settled| {
+                let typed = Typed::now();
                 let look = settled.look.as_ref();
-                let look = look.map(|look| format!("look: {}", look.command(&[self.name()])));
+                let look =
+                    look.map(|look| format!("look: {}", look.command(&typed, &[self.name()])));
                 let parts: Vec<String> = settled.details.iter().cloned().chain(look).collect();
                 (!parts.is_empty()).then(|| parts.join("; "))
             }),
@@ -232,6 +242,7 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
             settled: None,
             restart: RestartStep::Untried,
             job: HostJob::default(),
+            row_ended: false,
         })
         .collect();
     for host in &mut runs {
@@ -262,7 +273,7 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
 
     let outcomes: Vec<HostOutcome> = runs.iter().map(HostRun::outcome).collect();
     let code = report::exit_code(&outcomes, interrupt::interrupted());
-    let typed = ending::repeated_options(&own_arguments());
+    let typed = Typed::now();
     if global.json {
         ui::println_out(&report::summary_json(&outcomes, code));
     } else if out_palette.styled {
@@ -304,6 +315,11 @@ fn build_all(
                 host.build = report::word(&BuildOn::from(built.side));
                 host.new = Some(built.toplevel);
             }
+            Some(Err(_)) if interrupt::interrupted() => host.untouched(
+                Outcome::Skipped,
+                "skipped",
+                "the run was interrupted".to_string(),
+            ),
             Some(Err(error)) => {
                 errln!("belay: {}: {error}", host.name());
                 host.build = report::word(&BuildOn::from(host.reached.build.side));
@@ -367,7 +383,7 @@ fn drive_waves(
             let outcome = host.outcome();
             if global.json {
                 ui::println_out(&report::host_json(&outcome));
-            } else if !out_palette.styled {
+            } else if !out_palette.styled || !std::io::stdout().is_terminal() {
                 let _pause = PauseGuard::acquire();
                 ui::println_out(&ending::log_line(&outcome));
             }
@@ -387,7 +403,10 @@ fn drive_waves(
     }
 }
 
-fn finish_host_job(host: &HostRun) {
+fn finish_host_job(host: &mut HostRun) {
+    if std::mem::replace(&mut host.row_ended, true) {
+        return;
+    }
     let outcome = host.outcome();
     let cause = outcome.details.first().map(String::as_str);
     host.job.end(Ending::of(&outcome), cause);

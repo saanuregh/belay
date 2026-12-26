@@ -4,6 +4,7 @@
 //! On any failure the deployer does nothing and lets the host's timer roll the trial back; it
 //! sends `rollback` only when the run is interrupted.
 
+mod endings;
 mod from_here;
 pub mod words;
 
@@ -11,7 +12,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant, SystemTime};
 
-use belay_protocol::{CheckReport, CheckStatus, Phase, RefusalReason, Report, ResultKind, exit};
+use belay_protocol::{CheckReport, CheckStatus, Phase, Report, ResultKind, exit};
 
 use crate::child::Stderr;
 use crate::cli::DeployGoal;
@@ -148,7 +149,7 @@ impl Trial<'_> {
                 }
                 // `--goal boot` activates nothing: the new system is staged or committed for the
                 // next boot.
-                None if goal == DeployGoal::Boot => self.for_next_boot(report.clone()),
+                None if goal == DeployGoal::Boot => endings::for_next_boot(report.clone()),
                 None => self.broken_start("the engine started no trial", start.report),
             },
             (Some(exit::NEEDS_REBOOT), _) if goal == DeployGoal::Switch => {
@@ -172,6 +173,7 @@ impl Trial<'_> {
                     vec![why, "nothing changed".to_string()],
                 )
             }
+            _ if goal == DeployGoal::Boot => endings::boot_in_doubt(&start),
             _ if ssh::unreachable(&start.output) => self.silent(
                 &format!(
                     "the connection broke while its trial started ({})",
@@ -269,10 +271,10 @@ impl Trial<'_> {
             }
             match trial.phase {
                 Phase::Confirmed => {
-                    return self.kept(report);
+                    return endings::kept(report);
                 }
                 Phase::RolledBack => {
-                    return self.rolled_back(report, failure, &not_passing);
+                    return endings::rolled_back(report, failure, &not_passing);
                 }
                 Phase::AwaitingConfirm if !giving_up => {
                     if trial.seconds_left.is_some_and(|left| left < CONFIRM_MARGIN) {
@@ -323,6 +325,40 @@ impl Trial<'_> {
                 _ => " (not passing yet)",
             };
             self.say(&format!("check {}{yet}: {}", check.name, message.trim()));
+        }
+    }
+
+    /// [`Trial::try_confirm`] once. A confirm without an answer is looked into, because the host may have
+    /// kept the system all the same.
+    pub fn confirm_once(&self, id: &str, deadline: Instant) -> Result<Driven, String> {
+        let why = match self.try_confirm(id, deadline) {
+            Err(why) if self.confirm_sent.get() => why,
+            answered => return answered,
+        };
+        let until = Instant::now() + CONTACT_GRACE;
+        let mut still_waiting = false;
+        loop {
+            let report = self
+                .call(Connection::Fresh, &["status"], false)
+                .and_then(|answer| answer.report);
+            let phase = report
+                .as_ref()
+                .and_then(|report| report.trial.as_ref())
+                .filter(|trial| trial.id == id)
+                .map(|trial| trial.phase);
+            match (report, phase) {
+                (Some(report), Some(Phase::Confirmed)) => return Ok(endings::kept(report)),
+                (Some(report), Some(Phase::RolledBack)) => {
+                    return Ok(endings::rolled_back(report, Some(why), &[]));
+                }
+                // Seen twice: the confirm is not on its way any more.
+                (_, Some(Phase::AwaitingConfirm)) if still_waiting => return Err(why),
+                (_, Some(Phase::AwaitingConfirm)) => still_waiting = true,
+                _ => {}
+            }
+            if Instant::now() > until || !interrupt::sleep(POLL) {
+                return Ok(self.silent(&why, None));
+            }
         }
     }
 
@@ -382,9 +418,9 @@ impl Trial<'_> {
         };
         let failed = confirm.why();
         match (confirm.code(), confirm.report) {
-            (Some(exit::OK), Some(report)) => Ok(self.kept(report)),
-            (Some(exit::FAILED), Some(report)) => Ok(self.rolled_back(report, None, &[])),
-            (Some(exit::NEEDS_HUMAN), Some(report)) => Ok(not_kept_cleanly(
+            (Some(exit::OK), Some(report)) => Ok(endings::kept(report)),
+            (Some(exit::FAILED), Some(report)) => Ok(endings::rolled_back(report, None, &[])),
+            (Some(exit::NEEDS_HUMAN), Some(report)) => Ok(endings::not_kept_cleanly(
                 report,
                 "the confirm did not finish cleanly".to_string(),
             )),
@@ -394,97 +430,6 @@ impl Trial<'_> {
             }
             _ => Err(format!("`confirm` failed ({failed})")),
         }
-    }
-
-    /// The trial is confirmed. A confirm whose keep failed (the new system runs but is not the
-    /// boot default) needs a human, with the engine's message.
-    fn kept(&self, report: Report) -> Driven {
-        let trial = report.trial.as_ref();
-        if let Some(code) = trial
-            .and_then(|trial| trial.confirm_exit)
-            .filter(|code| *code != exit::OK)
-        {
-            return not_kept_cleanly(report, format!("the confirm ended with exit status {code}"));
-        }
-        let mut details: Vec<String> = trial
-            .and_then(|trial| trial.message.clone())
-            .into_iter()
-            .collect();
-        // What a check says although it passes is a warning.
-        details.extend(
-            trial
-                .iter()
-                .flat_map(|trial| &trial.checks)
-                .filter_map(|check| {
-                    Some(format!(
-                        "check {}: {}",
-                        check.name,
-                        check.message.as_deref()?.trim()
-                    ))
-                }),
-        );
-        Driven::new(Outcome::Done, "kept", Some(report), details)
-    }
-
-    /// The new system waits for the next boot: kept by `--goal boot`, or by a trial whose
-    /// switch found that it takes effect only after a reboot. The engine reports the restart it
-    /// owes; the restart policy decides next.
-    fn for_next_boot(&self, report: Report) -> Driven {
-        Driven::new(Outcome::Done, "staged", Some(report), Vec::new())
-    }
-
-    /// `not_passing` are the checks that had not passed in the last report that named any.
-    fn rolled_back(
-        &self,
-        report: Report,
-        failure: Option<String>,
-        not_passing: &[CheckReport],
-    ) -> Driven {
-        if let Some(refusal) = &report.refusal {
-            if refusal.reason == RefusalReason::InitInterface {
-                return self.for_next_boot(report);
-            }
-            let details = vec![words::refused(refusal), "nothing changed".to_string()];
-            return Driven::new(Outcome::Refused, "refused", Some(report), details);
-        }
-        let trial = report.trial.as_ref();
-        let checks = match trial.map(words::pending_checks) {
-            Some(now) if !now.is_empty() => now,
-            _ => not_passing.to_vec(),
-        };
-        let from_here = failure.is_some();
-        let mut causes: Vec<String> = failure.into_iter().collect();
-        causes.extend(checks.iter().map(words::failed_check));
-        // The engine's words, unless they only name the checks again.
-        causes.extend(
-            trial
-                .and_then(|trial| trial.message.clone())
-                .filter(|message| !checks.iter().any(|check| message.contains(&check.name))),
-        );
-        if causes.is_empty() {
-            causes.push("the trial failed".to_string());
-        }
-        let look = match (checks.first(), trial) {
-            (Some(check), _) => Look::Journal(check.unit.clone()),
-            (None, Some(trial)) if !from_here => {
-                Look::Journal(belay_protocol::units::trial_service(&trial.id))
-            }
-            _ => Look::Status,
-        };
-        let state = format!(
-            "{}; data changed during the trial stays",
-            words::state(&report)
-        );
-        let rollback = trial.and_then(|trial| trial.rollback.as_ref());
-        if rollback.is_some_and(|rollback| rollback.clean) {
-            causes.push(state);
-            return Driven::new(Outcome::RolledBack, "rolled-back", Some(report), causes)
-                .look(look);
-        }
-        let mut details = vec![words::unclean(rollback)];
-        details.push(format!("it was rolled back because: {}", causes.join("; ")));
-        details.push(state);
-        Driven::new(Outcome::NeedsHuman, "needs-human", Some(report), details).look(Look::Status)
     }
 
     /// Tells the host to roll the trial back because the run was interrupted.
@@ -541,20 +486,6 @@ impl Trial<'_> {
             .look(Look::Status),
         }
     }
-}
-
-/// The new system runs, but the host did not keep it as asked; `what` when the engine does not say.
-fn not_kept_cleanly(report: Report, what: String) -> Driven {
-    let why = report
-        .trial
-        .as_ref()
-        .and_then(|trial| trial.message.clone())
-        .unwrap_or(what);
-    let details = vec![
-        why,
-        format!("{}; no timer undoes this", words::state(&report)),
-    ];
-    Driven::new(Outcome::NeedsHuman, "needs-human", Some(report), details).look(Look::Status)
 }
 
 /// When the host's timer rolls a trial back; ten minutes from now when the engine does not say.
