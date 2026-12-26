@@ -64,6 +64,10 @@ fn timers_hold_a_fixed_deadline_and_start_the_one_rollback_service() {
     assert!(text.contains("\nAccuracySec=1s\n"), "{text}");
     assert!(text.contains("\nRemainAfterElapse=no\n"), "{text}");
     assert!(text.contains("\nUnit=belay-rollback-T.service\n"), "{text}");
+    assert!(
+        text.contains("\nIgnoreOnIsolate=yes\n\n[Timer]\n"),
+        "{text}"
+    );
 }
 
 fn rollback() -> Rollback {
@@ -73,6 +77,7 @@ fn rollback() -> Rollback {
         old_switch: "/nix/store/old/bin/switch-to-configuration".into(),
         tools: "/nix/store/old/sw/bin".into(),
         restore_profile: false,
+        menu_limit: None,
         old_staged: false,
         reboot_on_failure: true,
         install_bootloader: None,
@@ -85,6 +90,7 @@ fn rollback() -> Rollback {
 fn the_rollback_service_runs_the_old_systems_shell_on_the_script() {
     let text = rollback_service(&rollback());
     for line in [
+        "IgnoreOnIsolate=yes",
         "Type=oneshot",
         "RemainAfterExit=yes",
         "Environment=NIXOS_NO_CHECK=1",
@@ -167,7 +173,7 @@ fn the_rollback_script_reads_the_staged_record_belay_host_writes() {
             "-c",
             &format!(
                 "{}\nstaged_field default \"$1\"; staged_field loader \"$1\"; \
-                 clear_oneshot extlinux && echo cleared",
+                 staged_field absent \"$1\"; clear_oneshot extlinux && echo cleared",
                 part("clear-oneshot")
             ),
             "sh",
@@ -187,6 +193,74 @@ fn the_rollback_script_reads_the_staged_record_belay_host_writes() {
         .status()
         .expect("run sh");
     assert!(!unknown.success());
+}
+
+#[test]
+fn the_rollback_script_checks_that_grub_has_no_one_time_entry_left() {
+    let env = std::env::temp_dir().join(format!("belay-grubenv-{}", std::process::id()));
+    // A `grub-editenv` whose `unset` does nothing, so the file says what is left.
+    let script = format!(
+        "grub-editenv() {{ [ \"$2\" != list ] || cat \"$1\"; }}\n{}\nclear_oneshot grub",
+        part("clear-oneshot").replace("/boot/grub/grubenv", &env.display().to_string()),
+    );
+    let cleared = |left: &str| {
+        std::fs::write(&env, left).unwrap();
+        let status = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .status();
+        status.expect("run sh").success()
+    };
+    assert!(cleared(""));
+    assert!(cleared("saved_entry=0\nnext_entry=\nmy_next_entry=2\n"));
+    assert!(!cleared("next_entry=NixOS\nsaved_entry=0\n"));
+    assert!(!cleared("saved_entry=0\nnext_entry=1>2\n"));
+    std::fs::remove_file(&env).unwrap();
+}
+
+#[test]
+fn a_restored_profile_puts_the_old_system_where_its_boot_menu_lists_it() {
+    let scratch = std::env::temp_dir().join(format!("belay-profile-{}", std::process::id()));
+    let profiles = scratch.join("profiles");
+    let link = |name: &str| {
+        let target = std::fs::read_link(profiles.join(name)).ok()?;
+        Some(target.file_name()?.to_string_lossy().into_owned())
+    };
+    // Two generations are newer than the old system's.
+    for (limit, holds_old) in [
+        (None, "system-9-link"),
+        (Some(3), "system-9-link"),
+        (Some(2), "system-12-link"),
+        (Some(1), "system-12-link"),
+    ] {
+        std::fs::create_dir_all(&profiles).unwrap();
+        for (generation, system) in [(8, "old"), (9, "old"), (10, "other"), (11, "new")] {
+            let store = scratch.join(system);
+            std::fs::create_dir_all(&store).unwrap();
+            std::fs::write(store.join("nixos-version"), "").unwrap();
+            let link = profiles.join(format!("system-{generation}-link"));
+            std::os::unix::fs::symlink(store, link).unwrap();
+        }
+        std::os::unix::fs::symlink("system-11-link", profiles.join("system")).unwrap();
+        let limit = limit.unwrap_or(0).to_string();
+        let script = format!(
+            "set -u\nid=T\nold={}\n{}{}restore_profile",
+            scratch.join("old").display(),
+            part("held-system"),
+            fill(&part("restore-profile"), &[("MENU_LIMIT", &limit)])
+                .replace("/nix/var/nix/profiles", &profiles.display().to_string()),
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .expect("run sh");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(link("system").as_deref(), Some(holds_old), "limit {limit}");
+        assert_eq!(link(holds_old).as_deref(), Some("old"), "limit {limit}");
+        assert_eq!(std::fs::read_dir(&profiles).unwrap().count(), {
+            if holds_old == "system-9-link" { 5 } else { 6 }
+        });
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
 }
 
 #[test]

@@ -110,7 +110,7 @@ pub fn default_system(kind: LoaderKind) -> Result<Option<String>, Error> {
 }
 
 /// The one-time entry identifier that starts `system`, outside the default entry.
-pub(super) fn entry_for(kind: LoaderKind, system: &str) -> Result<Option<String>, Error> {
+fn entry_for(kind: LoaderKind, system: &str) -> Result<Option<String>, Error> {
     let starts = |found: &Option<String>| found.as_deref() == Some(system);
     Ok(match kind {
         LoaderKind::SystemdBoot => systemd_boot_entries()?
@@ -145,7 +145,7 @@ fn tool(name: &str) -> String {
     }
 }
 
-pub(super) fn arm(kind: LoaderKind, entry: &str) -> Result<(), Error> {
+fn arm(kind: LoaderKind, entry: &str) -> Result<(), Error> {
     match kind {
         LoaderKind::SystemdBoot | LoaderKind::Limine => {
             systemd::run("bootctl", &["set-oneshot", entry]).map(drop)
@@ -277,7 +277,10 @@ pub fn rearm(kind: LoaderKind, system: &str) -> Result<String, Error> {
         Some(armed) if armed == entry => Ok(format!("the next boot tries {system} once ({entry})")),
         other => Err(Error::Command {
             command: "arm".into(),
-            message: format!("the one-time entry reads back as {other:?}, not {entry}"),
+            message: format!(
+                "the one-time entry reads back as {}, not {entry}",
+                other.as_deref().unwrap_or("not set")
+            ),
         }),
     }
 }

@@ -111,6 +111,8 @@ pub enum TimerKind {
 /// `OnBootSec=` holds the deadline, because systemd counts `OnActiveSec=` anew after every
 /// daemon-reload, which each switch does. In a container `OnBootSec=` counts from the container's
 /// start, so there it is too late, and `OnActiveSec=` still fires; the earlier one wins.
+///
+/// `systemctl isolate` stops what its target does not need, but not this timer.
 pub fn timer(id: &str, kind: TimerKind, now: Duration, seconds: u64) -> String {
     let what = match kind {
         TimerKind::Activation => "activation takes too long",
@@ -118,7 +120,7 @@ pub fn timer(id: &str, kind: TimerKind, now: Duration, seconds: u64) -> String {
     };
     let deadline = now.as_secs() + 1 + seconds;
     format!(
-        "[Unit]\nDescription=belay: roll back trial {id} when {what}\n\n\
+        "[Unit]\nDescription=belay: roll back trial {id} when {what}\nIgnoreOnIsolate=yes\n\n\
          [Timer]\nOnBootSec={deadline}\nOnActiveSec={seconds}\nAccuracySec=1s\nRemainAfterElapse=no\n\
          Unit={}\n",
         belay_protocol::units::rollback_service(id)
@@ -137,6 +139,8 @@ pub struct Rollback {
     /// The system profile pointed at the new system when the trial started, so a tool had set
     /// it: point it back and make the old system the boot default again.
     pub restore_profile: bool,
+    /// How many of the newest generations the old system's boot menu lists, when not all.
+    pub menu_limit: Option<usize>,
     /// `rollbackFailure = "reboot"`.
     pub reboot_on_failure: bool,
     /// The old system is staged for the next boot and never booted: the profile is restored, but
@@ -162,7 +166,7 @@ pub fn rollback_service(rollback: &Rollback) -> String {
     let stop_timeout = hook_seconds(&rollback.hooks) + 120;
     let start_timeout = LOCK_RETRY_SECONDS + rollback.activation_timeout + stop_timeout;
     format!(
-        "[Unit]\nDescription=belay: roll back trial {id} to the old system\n\n\
+        "[Unit]\nDescription=belay: roll back trial {id} to the old system\nIgnoreOnIsolate=yes\n\n\
          [Service]\nType=oneshot\nRemainAfterExit=yes\nEnvironment=NIXOS_NO_CHECK=1\n\
          TimeoutStartSec={start_timeout}\nTimeoutStopSec={stop_timeout}\n\
          ExecCondition={sh} claim\nExecStart={sh} run\nExecStopPost={sh} stop-post\n",
@@ -242,7 +246,8 @@ pub fn rollback_script(rollback: &Rollback) -> String {
         script.push_str(&part("held-system"));
     }
     if rollback.restore_profile {
-        script.push_str(&part("restore-profile"));
+        let limit = rollback.menu_limit.unwrap_or(0).to_string();
+        script.push_str(&fill(&part("restore-profile"), &[("MENU_LIMIT", &limit)]));
     }
     if rollback.reboot_on_failure {
         script.push_str(&part("clear-oneshot"));

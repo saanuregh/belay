@@ -29,24 +29,15 @@ pub(super) struct Arm<'a> {
     pub(super) options: &'a StartOptions,
 }
 
-/// Records the trial, arms the activation timer, and only then starts the worker.
+/// Records the trial, arms the activation timer, and only then starts the worker. Until then the
+/// host is as it was, so a failure is a refusal.
 pub(super) fn arm(arm: Arm) -> Result<TrialDir, Failure> {
-    let old_tools = format!("{}/sw/bin", arm.old);
-    for tool in ["sh", "systemctl", "systemd-run"] {
-        let path = Path::new(&old_tools).join(tool);
-        if !path.exists() {
-            return Err(Error::Invalid {
-                path,
-                message: "missing; the rollback needs the old system's tools".into(),
-            }
-            .into());
-        }
-    }
-    // Validate rollback hook unit files before pruning earlier trials or creating any runtime state.
-    worker::hooks(&arm.new, &arm.config.hooks.after_rollback, "validate")?;
-    prune()?;
-    let dir = new_trial_dir()?;
-    match arm_into(&dir, &arm, old_tools) {
+    let dir = new_trial(&arm).map_err(Failure::before_change)?;
+    let armed = arm_into(&dir, &arm)
+        .map_err(Failure::before_change)
+        // A worker that started after all may have changed the host: not a refusal.
+        .and_then(|()| start_worker(&dir, &arm).map_err(Failure::Error));
+    match armed {
         Ok(()) => Ok(dir),
         Err(error) => {
             cleanup(&dir);
@@ -55,7 +46,25 @@ pub(super) fn arm(arm: Arm) -> Result<TrialDir, Failure> {
     }
 }
 
-fn arm_into(dir: &TrialDir, arm: &Arm, old_tools: String) -> Result<(), Failure> {
+/// Checks what the rollback needs, and makes the trial's directory in place of earlier trials'.
+fn new_trial(arm: &Arm) -> Result<TrialDir, Error> {
+    let old_tools = old_tools(&arm.old);
+    for tool in ["sh", "systemctl", "systemd-run"] {
+        let path = Path::new(&old_tools).join(tool);
+        if !path.exists() {
+            return Err(Error::Invalid {
+                path,
+                message: "missing; the rollback needs the old system's tools".into(),
+            });
+        }
+    }
+    // Validate rollback hook unit files before pruning earlier trials or creating any runtime state.
+    worker::hooks(&arm.new, &arm.config.hooks.after_rollback, "validate")?;
+    prune()?;
+    new_trial_dir()
+}
+
+fn arm_into(dir: &TrialDir, arm: &Arm) -> Result<(), Error> {
     let id = dir.id.clone();
     let state = TrialState {
         state_version: STATE_VERSION,
@@ -88,8 +97,12 @@ fn arm_into(dir: &TrialDir, arm: &Arm, old_tools: String) -> Result<(), Failure>
         id: id.clone(),
         old: arm.old.clone(),
         old_switch: real_switch(&arm.old).to_string_lossy().into_owned(),
-        tools: old_tools,
+        tools: old_tools(&arm.old),
         restore_profile: state.profile_had_new,
+        menu_limit: state
+            .profile_had_new
+            .then(|| loader::menu_limit(&arm.old, arm.config.boot_loader.kind))
+            .flatten(),
         // The old system waits, staged, for the boot that tries it: its `boot` would make its
         // untried kernel the default.
         old_staged: arm.old != loader::booted()
@@ -119,14 +132,22 @@ fn arm_into(dir: &TrialDir, arm: &Arm, old_tools: String) -> Result<(), Failure>
         let before_trial = worker::hooks(&arm.new, &arm.config.hooks.before_trial, &id)?;
         activation_seconds += script::hook_seconds(&before_trial);
     }
-    start_timer(&id, TimerKind::Activation, activation_seconds)?;
+    start_timer(&id, TimerKind::Activation, activation_seconds)
+}
+
+fn old_tools(old: &str) -> String {
+    format!("{old}/sw/bin")
+}
+
+fn start_worker(dir: &TrialDir, arm: &Arm) -> Result<(), Error> {
+    let id = &dir.id;
     let worker = format!("{}/bin/belay-host", arm.new);
     systemd::run(
         "systemd-run",
         &[
             "--quiet",
             "--no-block",
-            &format!("--unit={}", units::trial_service(&id)),
+            &format!("--unit={}", units::trial_service(id)),
             &format!("--description=belay: trial {id} of {}", arm.new),
             "--service-type=oneshot",
             "--remain-after-exit",
@@ -134,10 +155,10 @@ fn arm_into(dir: &TrialDir, arm: &Arm, old_tools: String) -> Result<(), Failure>
             "--",
             &worker,
             "worker",
-            &id,
+            id,
         ],
-    )?;
-    Ok(())
+    )
+    .map(drop)
 }
 
 /// Writes a rollback timer that fires in `seconds` and starts it.

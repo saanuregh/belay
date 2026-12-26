@@ -138,7 +138,9 @@ pub fn status(wait: bool) -> Result<(Report, i32), Failure> {
     let (state, files) = if wait {
         dir.wait()?
     } else {
-        (dir.state()?, dir.files()?)
+        let state = dir.state()?;
+        let files = dir.standing(&state)?;
+        (state, files)
     };
     let mut report = trial(&dir, &state, &files)?;
     report.result = ResultKind::Ok;
@@ -181,7 +183,7 @@ pub fn check() -> Result<(Report, i32, Vec<String>), Failure> {
     let (mut failed, mut pending) = (false, false);
     for sample in &samples {
         let report = sample.report();
-        let state = format!("{:?}", report.state).to_lowercase();
+        let state = crate::name(&report.state);
         let mut line = format!("{} ({}): {state}", report.name, report.unit);
         if let Some(message) = report.message {
             line.push_str(&format!(": {message}"));

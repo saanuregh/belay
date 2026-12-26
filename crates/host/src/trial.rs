@@ -6,7 +6,8 @@ mod arm;
 
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::ops::ControlFlow;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -17,7 +18,7 @@ use belay_host::outcome::{self, ConfirmRecord, RollbackRecord, TrialFiles};
 use belay_host::script::RUN_DIR;
 use belay_host::state::{self, StateFile, TrialState};
 use belay_protocol::{
-    ConfirmMode, DecisionLink, Goal, Refusal, RefusalReason, Report, ResultKind, exit,
+    ConfirmMode, DecisionLink, Goal, Refusal, RefusalReason, Report, ResultKind, exit, units,
 };
 
 use self::arm::{Arm, arm};
@@ -138,6 +139,28 @@ impl TrialDir {
         })
     }
 
+    /// The files as a caller may judge them: a confirm unit that died without its record reads as a
+    /// confirm that failed, because nothing else would ever settle the trial.
+    pub fn standing(&self, state: &TrialState) -> Result<TrialFiles, Error> {
+        let confirming = |files: &TrialFiles| {
+            files.decision == Some(DecisionLink::Confirmed) && files.confirm.is_none()
+        };
+        let files = self.files()?;
+        if !confirming(&files) {
+            return Ok(files);
+        }
+        let unit = units::confirm_service(&self.id);
+        if !outcome::confirm_unit_ended(&systemd::show(&unit, &outcome::CONFIRM_UNIT_PROPERTIES)?) {
+            return Ok(files);
+        }
+        // It may have written its record and ended since the files were read.
+        let mut files = self.files()?;
+        if confirming(&files) {
+            files.confirm = Some(ConfirmRecord::cut_short(state));
+        }
+        Ok(files)
+    }
+
     /// Creates the decision link; the first to create it decides the trial.
     pub fn claim(&self, decision: DecisionLink) -> Result<Option<DecisionLink>, Error> {
         let target = match decision {
@@ -156,7 +179,7 @@ impl TrialDir {
     pub fn wait(&self) -> Result<(TrialState, TrialFiles), Error> {
         loop {
             let state = self.state()?;
-            let files = self.files()?;
+            let files = self.standing(&state)?;
             if outcome::settled(outcome::phase(&state, &files)) {
                 return Ok((state, files));
             }
@@ -326,13 +349,29 @@ fn refused(
 /// Waits until no other `start` or `check` runs, and holds them off until it is dropped.
 pub fn engine_lock() -> Result<fs::File, Error> {
     create_run_dir()?;
-    let path = Path::new(RUN_DIR).join("lock");
+    lock_file(&Path::new(RUN_DIR).join("lock"))
+}
+
+/// Locks a file that only its owner may open, because any user who can open it can hold the lock.
+fn lock_file(path: &Path) -> Result<fs::File, Error> {
     let lock = fs::File::options()
         .create(true)
         .append(true)
-        .open(&path)
-        .map_err(Error::io("open", &path))?;
-    lock.lock().map_err(Error::io("lock", &path))?;
+        .mode(0o600)
+        .open(path)
+        .map_err(Error::io("open", path))?;
+    // An earlier engine left it readable by everyone.
+    lock.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(Error::io("set permissions of", path))?;
+    match lock.try_lock() {
+        Ok(()) => return Ok(lock),
+        Err(fs::TryLockError::WouldBlock) => eprintln!(
+            "belay-host: waiting for another belay-host `start` or `check` to end; it holds {}",
+            path.display()
+        ),
+        Err(fs::TryLockError::Error(error)) => return Err(Error::io("lock", path)(error)),
+    }
+    lock.lock().map_err(Error::io("lock", path))?;
     Ok(lock)
 }
 
@@ -351,92 +390,32 @@ pub fn busy() -> Result<Option<(Report, i32)>, Failure> {
     .map(Some)
 }
 
+/// Whether `start` goes on, with the engine lock held, or answers that it does nothing.
+type Look<'a> = ControlFlow<(Report, i32), (fs::File, Arm<'a>)>;
+
 /// `belay-host start`.
 pub fn start(toplevel: &Path, options: &StartOptions) -> Result<(Report, i32), Failure> {
     if !systemd::is_root() {
         return Err(Failure::Refused("starting a trial needs root".into()));
     }
-    let (new, parent) = resolve_new(toplevel, options.specialisation.as_deref())?;
-    for needed in ["bin/switch-to-configuration", "bin/belay-host"] {
-        if !Path::new(&new).join(needed).exists() {
-            return Err(Error::Invalid {
-                path: Path::new(&new).join(needed),
-                message: "missing; the new system needs belay.enable".into(),
-            }
-            .into());
-        }
-    }
-    let config = BelayConfig::read(Path::new(&new))?;
-    let lock = engine_lock()?;
-    if let Some(busy) = busy()? {
-        return Ok(busy);
-    }
-    if switch_lock_held()? {
-        return refused(
-            ResultKind::Refused,
-            RefusalReason::Locked,
-            format!("another switch-to-configuration holds {SWITCH_LOCK}"),
-            exit::REFUSED,
-        );
-    }
-    let environment = recorded_environment();
-    let running = running()?;
-    let target = parent.clone().unwrap_or_else(|| new.clone());
+    let (lock, trial) = match look(toplevel, options).map_err(Failure::before_change)? {
+        ControlFlow::Break(answer) => return Ok(answer),
+        ControlFlow::Continue(go) => go,
+    };
     // `boot` activates nothing, so there is no trial: the new system is kept for the next boot,
     // staged when the protection defers, where `switch-to-configuration boot` would make it the
     // default.
     if options.goal == Goal::Boot {
-        if running == new && loader::boots_next(&new, &target) {
-            return Ok((report::host(ResultKind::Unchanged)?, exit::OK));
-        }
-        loader::keep(&new, &target, &environment, loader::Activated::No)?;
+        let Arm {
+            new,
+            target,
+            environment,
+            ..
+        } = &trial;
+        loader::keep(new, target, environment, loader::Activated::No)?;
         return Ok((report::host(ResultKind::Ok)?, exit::OK));
     }
-    let check: Ran = systemd::capture(&mut switch_command(&new, "check", &environment))?;
-    if !check.success() {
-        return refused(
-            ResultKind::Refused,
-            RefusalReason::Inhibitors,
-            check.output(),
-            exit::REFUSED,
-        );
-    }
-    let interface =
-        |toplevel: &str| read_optional(&Path::new(toplevel).join("init-interface-version"));
-    if interface("/run/current-system")? != interface(&new)? {
-        let mut report = report::host(ResultKind::NeedsReboot)?;
-        report.refusal = Some(Refusal {
-            reason: RefusalReason::InitInterface,
-            output: "the new system's init interface differs; it takes effect only after a reboot"
-                .into(),
-        });
-        report.restart = Some(report::restart(&report.booted, &new)?);
-        return Ok((report, exit::NEEDS_REBOOT));
-    }
-
-    // A running system that the next boot would not start is checked before it is kept.
-    let mut result = ResultKind::Started;
-    if running == new {
-        if options.goal == Goal::Test || loader::boots_next(&new, &target) {
-            return Ok((report::host(ResultKind::Unchanged)?, exit::OK));
-        }
-        result = ResultKind::Unconfirmed;
-    }
-    let old = if result == ResultKind::Unconfirmed {
-        loader::boot_default().unwrap_or(running)
-    } else {
-        running
-    };
-    let dir = arm(Arm {
-        result,
-        new,
-        parent,
-        old,
-        target,
-        config,
-        environment,
-        options,
-    })?;
+    let dir = arm(trial)?;
     drop(lock);
     if options.wait {
         let (state, files) = dir.wait()?;
@@ -452,6 +431,85 @@ pub fn start(toplevel: &Path, options: &StartOptions) -> Result<(Report, i32), F
     let state = dir.state()?;
     let report = report::trial(&dir, &state, &dir.files()?)?;
     Ok((report, exit::OK))
+}
+
+/// Everything `start` checks before it changes anything on the host.
+fn look<'a>(toplevel: &Path, options: &'a StartOptions) -> Result<Look<'a>, Failure> {
+    let (new, parent) = resolve_new(toplevel, options.specialisation.as_deref())?;
+    for needed in ["bin/switch-to-configuration", "bin/belay-host"] {
+        if !Path::new(&new).join(needed).exists() {
+            return Err(Error::Invalid {
+                path: Path::new(&new).join(needed),
+                message: "missing; the new system needs belay.enable".into(),
+            }
+            .into());
+        }
+    }
+    let config = BelayConfig::read(Path::new(&new))?;
+    let lock = engine_lock()?;
+    if let Some(busy) = busy()? {
+        return Ok(ControlFlow::Break(busy));
+    }
+    if switch_lock_held()? {
+        return refused(
+            ResultKind::Refused,
+            RefusalReason::Locked,
+            format!("another switch-to-configuration holds {SWITCH_LOCK}"),
+            exit::REFUSED,
+        )
+        .map(ControlFlow::Break);
+    }
+    let environment = recorded_environment();
+    let running = running()?;
+    let target = parent.clone().unwrap_or_else(|| new.clone());
+    if options.goal != Goal::Boot {
+        let check: Ran = systemd::capture(&mut switch_command(&new, "check", &environment))?;
+        if !check.success() {
+            return refused(
+                ResultKind::Refused,
+                RefusalReason::Inhibitors,
+                check.output(),
+                exit::REFUSED,
+            )
+            .map(ControlFlow::Break);
+        }
+        let interface =
+            |toplevel: &str| read_optional(&Path::new(toplevel).join("init-interface-version"));
+        if interface("/run/current-system")? != interface(&new)? {
+            let mut report = report::host(ResultKind::NeedsReboot)?;
+            report.refusal = Some(Refusal {
+                reason: RefusalReason::InitInterface,
+                output:
+                    "the new system's init interface differs; it takes effect only after a reboot"
+                        .into(),
+            });
+            report.restart = Some(report::restart(&report.booted, &new)?);
+            return Ok(ControlFlow::Break((report, exit::NEEDS_REBOOT)));
+        }
+    }
+
+    let mut result = ResultKind::Started;
+    let mut old = running.clone();
+    if running == new {
+        if options.goal == Goal::Test || loader::boots_next(&new, &target) {
+            let report = report::host(ResultKind::Unchanged)?;
+            return Ok(ControlFlow::Break((report, exit::OK)));
+        }
+        // A running system that the next boot would not start is checked before it is kept.
+        result = ResultKind::Unconfirmed;
+        old = loader::boot_default().unwrap_or(running);
+    }
+    let trial = Arm {
+        result,
+        new,
+        parent,
+        old,
+        target,
+        config,
+        environment,
+        options,
+    };
+    Ok(ControlFlow::Continue((lock, trial)))
 }
 
 fn create_run_dir() -> Result<(), Error> {
@@ -489,6 +547,28 @@ pub fn recorded_environment() -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_engine_lock_is_for_its_owner_only_and_waits_for_its_holder() {
+        let path = std::env::temp_dir().join(format!("belay-lock-{}", std::process::id()));
+        let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        // An earlier engine's lock.
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let held = lock_file(&path).unwrap();
+        assert_eq!(mode(), 0o600);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| lock_file(&path).map(drop));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!waiting.is_finished(), "two hold the lock");
+            drop(held);
+            waiting.join().unwrap().unwrap();
+        });
+        fs::remove_file(&path).unwrap();
+        drop(lock_file(&path).unwrap());
+        assert_eq!(mode(), 0o600);
+        fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn validates_trial_ids_and_specialisations() {

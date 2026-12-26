@@ -126,14 +126,16 @@ pub fn worker(id: &str) -> Result<i32, Error> {
         } else {
             (Vec::new(), BTreeMap::new())
         };
-        let failed = match systemd::failed_units() {
-            Ok(failed) => failed,
+        let (new_failed, unlisted) = match systemd::failed_units() {
+            Ok(failed) => {
+                let new = newly_failed(&state.failed_before, &optional, &failed);
+                (Some(new), None)
+            }
             Err(error) => {
-                eprintln!("belay-host: {error}; judging this round without failed units");
-                Vec::new()
+                eprintln!("belay-host: {error}; this round does not count as healthy");
+                (None, Some(error))
             }
         };
-        let new_failed = newly_failed(&state.failed_before, &optional, &failed);
         let observations = Observations {
             activation: activation.clone(),
             checks: samples,
@@ -148,9 +150,15 @@ pub fn worker(id: &str) -> Result<i32, Error> {
             .map(CheckSample::report)
             .collect();
         write_outputs(&dir, &outputs)?;
+        let new_failed = new_failed.unwrap_or_default();
         if !acted {
-            state.message = (state.failed_units == FailedUnits::Warn && !new_failed.is_empty())
-                .then(|| format!("units failed during the trial: {}", new_failed.join(", ")));
+            state.message = match unlisted {
+                Some(error) => Some(format!(
+                    "not healthy while the failed units are not known: {error}"
+                )),
+                None => (state.failed_units == FailedUnits::Warn && !new_failed.is_empty())
+                    .then(|| format!("units failed during the trial: {}", new_failed.join(", "))),
+            };
         }
         match decision {
             _ if acted => {}
@@ -176,9 +184,6 @@ pub fn worker(id: &str) -> Result<i32, Error> {
                 dir.write_state(&state)?;
                 systemd::start_no_block(&units::rollback_service(id))?;
                 acted = true;
-            }
-            Decision::Fail(reason) => {
-                return refuse(&dir, state, RefusalReason::InitInterface, reason);
             }
         }
         dir.write_state(&state)?;
@@ -220,7 +225,8 @@ fn refuse(
     ])?;
     if let Some(held) = dir.claim(DecisionLink::RollingBack)? {
         eprintln!(
-            "belay-host: the trial was already decided ({held:?}); not recording the refusal"
+            "belay-host: the trial was already decided ({}); not recording the refusal",
+            crate::name(&held)
         );
         return Ok(0);
     }

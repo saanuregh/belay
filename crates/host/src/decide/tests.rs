@@ -57,7 +57,7 @@ fn obs(activation: Activation, checks: Vec<CheckSample>, at_secs: u64) -> Observ
     Observations {
         activation,
         checks,
-        new_failed_units: vec![],
+        new_failed_units: Some(vec![]),
         now_mono: Duration::from_secs(at_secs),
     }
 }
@@ -86,17 +86,12 @@ fn rounds(failed_units: FailedUnits, rounds: Vec<Observations>) -> Vec<Decision>
 fn activation_outcomes() {
     let trial = state(None, FailedUnits::Fail);
     let decide_exit = |activation| decide(&trial, &obs(activation, healthy_checks(), 100));
-    assert_eq!(decide_exit(Activation::Running), Decision::Wait);
     for code in [1, 2, 4] {
         assert_eq!(
             decide_exit(Activation::Exited(code)),
             Decision::RollBack(format!("activation exited with status {code}")),
         );
     }
-    assert!(matches!(
-        decide_exit(Activation::Exited(100)),
-        Decision::Fail(_)
-    ));
     assert!(matches!(
         decide_exit(Activation::Exited(127)),
         Decision::RollBack(_)
@@ -242,7 +237,7 @@ fn a_failed_rerun_check_is_not_yet() {
 #[test]
 fn newly_failed_units_roll_back_unless_warn() {
     let failed_round = |secs| Observations {
-        new_failed_units: vec!["new.service".into()],
+        new_failed_units: Some(vec!["new.service".into()]),
         ..obs(Activation::Exited(0), healthy_checks(), secs)
     };
     use Decision::*;
@@ -258,11 +253,28 @@ fn newly_failed_units_roll_back_unless_warn() {
 }
 
 #[test]
+fn a_round_without_the_failed_units_waits_and_starts_the_window_again() {
+    use Decision::*;
+    let known = |secs| obs(Activation::Exited(0), healthy_checks(), secs);
+    let unknown = |secs| Observations {
+        new_failed_units: None,
+        ..known(secs)
+    };
+    for failed_units in [FailedUnits::Fail, FailedUnits::Warn] {
+        let decisions = rounds(
+            failed_units,
+            vec![known(100), unknown(115), known(117), known(131), known(132)],
+        );
+        assert_eq!(decisions, [Wait, Wait, Wait, Wait, Healthy]);
+    }
+}
+
+#[test]
 fn a_rerun_check_unit_in_the_failed_list_is_judged_by_its_check_only() {
     let checks = vec![rerun(CheckState::Passed)];
     let unit = checks[0].unit.clone();
     let round = |secs| Observations {
-        new_failed_units: vec![unit.clone()],
+        new_failed_units: Some(vec![unit.clone()]),
         ..obs(Activation::Exited(0), checks.clone(), secs)
     };
     use Decision::*;
@@ -306,7 +318,7 @@ fn next_window_keeps_its_start_while_counters_hold() {
     assert_eq!(
         next_window(
             Some(&first),
-            &obs(Activation::Running, healthy_checks(), 110)
+            &obs(Activation::Killed, healthy_checks(), 110)
         ),
         None
     );

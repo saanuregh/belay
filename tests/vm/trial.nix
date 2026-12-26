@@ -38,7 +38,12 @@ let
         fi
         echo ran >>/run/belay-test/before-trial
       '';
-      hooks.afterConfirm.note.script = "mkdir -p /run/belay-test; echo confirmed >>/run/belay-test/after-confirm";
+      # Holds the confirm while the test has planted the file.
+      hooks.afterConfirm.note.script = ''
+        mkdir -p /run/belay-test
+        while [ -e /run/belay-test/hold-confirm ]; do sleep 1; done
+        echo confirmed >>/run/belay-test/after-confirm
+      '';
       hooks.afterRollback.note.script = "mkdir -p /run/belay-test; echo rolled-back >>/run/belay-test/after-rollback";
     };
 

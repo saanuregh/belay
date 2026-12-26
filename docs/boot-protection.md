@@ -68,6 +68,9 @@ them, belay makes it the newest generation, so `nixos-rebuild list-generations` 
 loader still does not start the old system by default, the deploy ends with exit 4, and `belay restart`
 refuses.
 
+belay records the staged system before it arms the entry. So a power cut at any moment leaves either
+the old system as the next boot, or a boot into the new one that is judged and can go back.
+
 If the one-time entry cannot be armed (a full EFI variable store, a read-only `grubenv`), the
 system stays staged but unarmed: the default stays the old system, a warning says why, and
 `belay restart` tries to arm it again and refuses with exit 3 if it still cannot. `restart.when =
@@ -110,6 +113,12 @@ system again gives it new tries.
 checks with `required = false`, which only warn. If the host
 comes back on any other system than the one it should boot (the staged system, else the boot
 default), it reports that the new system failed and exits 4.
+
+## After a rollback
+
+A tool that uses the shim has already pointed the system profile at the new system. The rollback points
+it back and installs the boot loader of the old system. When systemd-boot's `configurationLimit` would
+leave the old system out of the menu, the rollback makes it the newest generation, as staging does.
 
 ## A failing rollback
 
