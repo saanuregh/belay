@@ -22,7 +22,8 @@ class Reach(unittest.TestCase):
         run = belay("plan", "--all", "--json")
         self.assertEqual(run.code, 0, run.err)
         names = {**{host: host for host in ALL}, "gw.tail.example.net": "gw"}
-        base = ["ConnectTimeout=10", "ServerAliveInterval=5", "ServerAliveCountMax=3"]
+        # A login may take two minutes, for an approval elsewhere.
+        base = ["ConnectTimeout=10", "ServerAliveInterval=5", "ServerAliveCountMax=24"]
         # Several at once, so none may ask.
         fresh = base + ["ControlMaster=no", "ControlPath=none", "BatchMode=yes"]
         calls = sorted(run.ssh(), key=lambda call: ALL.index(names[call["address"]]))
@@ -132,6 +133,18 @@ class Reach(unittest.TestCase):
             if call["address"] == "web-1"
         ]
         self.assertEqual(logins, [True, False])
+
+    def test_a_login_that_waits_for_an_approval_elsewhere_is_waited_for(self):
+        run = belay("plan", "--all", fixture=hosts(web_1={"holds": 60}))
+        self.assertEqual(run.code, 0, run.err)
+        self.assertIn("web-1 | # To authenticate, visit: https://", run.err)
+        self.assertIn("web-1 has not let belay in yet", run.err)
+        self.assertEqual(run.err.count("To authenticate"), 1)
+        # Nobody approves it: one attempt says so.
+        run = belay("plan", "web-1", fixture=hosts(web_1={"holds": 600}))
+        self.assertEqual(run.code, 3, run.err)
+        self.assertIn("the login was not finished in time", run.err)
+        self.assertEqual(len([c for c in run.ssh() if c["address"] == "web-1"]), 1)
 
     def test_a_plan_leaves_out_the_hosts_a_deploy_would_refuse(self):
         fixture = hosts(web_1={"unreachable": True})

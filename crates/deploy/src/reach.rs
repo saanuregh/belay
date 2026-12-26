@@ -7,6 +7,7 @@
 //! key (`build.signingPublicKeyFile`). The probe needs no sudo.
 
 mod contact;
+mod login;
 
 use std::collections::BTreeMap;
 use std::process::Command;

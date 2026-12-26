@@ -45,6 +45,12 @@ belay exec HOST --sudo -- belay-host check                        # run every ch
 With several hosts, SSH may not ask questions, so load your key into an agent. A host that has to ask is
 tried again alone. A host whose address does not answer costs ten seconds per address.
 
+A server can also hold a login open until you approve it elsewhere, as Tailscale SSH does in check mode. belay
+then shows the server's message, with its link, and waits up to two minutes. `belay status` for several hosts
+does not wait: it calls such a host unreachable, because the login was not finished in time. Run
+`belay status HOST` to see the message. A policy that asks for every connection does not work with belay,
+which opens several in one deploy.
+
 ## Removing belay
 
 1. Let every trial end, and restart the hosts that need it: `belay status` shows nothing on trial, no

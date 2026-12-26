@@ -60,11 +60,11 @@ pub fn show(
         }));
         machines
     };
-    // Alone it may ask for a passphrase or a host key.
+    // Alone it may ask for a passphrase or a host key, and wait for the login.
     let mut machines = read_all(if hosts.len() > 1 {
         Connection::Unattended
     } else {
-        Connection::Fresh
+        Connection::Login
     });
     interrupt::check()?;
     let details = global.verbose > 0;

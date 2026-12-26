@@ -7,6 +7,7 @@
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crate::child::{self, Limits, Output, Stderr};
 use crate::error::{Error, Result};
@@ -14,14 +15,26 @@ use crate::error::{Error, Result};
 /// `ssh`'s exit status when it could not connect or the connection broke.
 pub const UNREACHABLE: i32 = 255;
 
-const OPTIONS: [&str; 6] = [
-    "-o",
-    "ConnectTimeout=10",
-    "-o",
-    "ServerAliveInterval=5",
-    "-o",
-    "ServerAliveCountMax=3",
-];
+/// How long a login may take when the server holds it open until the operator has done something
+/// elsewhere, such as approving it in a browser. OpenSSH counts the time until it is logged in
+/// against the keepalive limits.
+pub const LOGIN_WAIT: Duration = Duration::from_secs(120);
+
+const KEEPALIVE_SECONDS: u64 = 5;
+/// Keepalives without an answer after which the connection counts as broken.
+const KEEPALIVES: u64 = 3;
+
+fn options(keepalives: u64) -> [String; 6] {
+    [
+        "-o".to_string(),
+        "ConnectTimeout=10".to_string(),
+        "-o".to_string(),
+        format!("ServerAliveInterval={KEEPALIVE_SECONDS}"),
+        "-o".to_string(),
+        format!("ServerAliveCountMax={keepalives}"),
+    ]
+}
+
 const FRESH: [&str; 4] = ["-o", "ControlMaster=no", "-o", "ControlPath=none"];
 const UNATTENDED: [&str; 2] = ["-o", "BatchMode=yes"];
 
@@ -38,11 +51,12 @@ pub fn unreachable(output: &Output) -> bool {
 }
 
 /// Whether ssh's messages say that there was no connection at all, so that a login that may ask for
-/// something would fail the same way.
+/// something would fail the same way. A login that ran out of time is one too: it was given all the time
+/// that the next would get.
 pub fn no_connection(stderr: &str) -> bool {
     [
         "Connection refused",
-        "Connection timed out",
+        "timed out",
         "No route to host",
         "Network is unreachable",
         "Could not resolve hostname",
@@ -58,6 +72,10 @@ pub fn reason(stderr: &str) -> String {
     let last = last.unwrap_or("ssh gave no reason");
     match last.strip_prefix("ssh: connect to host ") {
         Some(rest) => rest.split_once(": ").map_or(rest, |(_, why)| why),
+        // OpenSSH's words for a server that answered, and then did not finish the login.
+        None if last.starts_with("Connection to ") && last.ends_with(" timed out") => {
+            "the login was not finished in time"
+        }
         None => last,
     }
     .to_string()
@@ -73,6 +91,25 @@ pub enum Connection {
     /// A fresh one that fails instead of asking for a passphrase or a host key: several at once
     /// would ask on the same terminal.
     Unattended,
+    /// The first login of a run: a fresh one that may take [`LOGIN_WAIT`].
+    Login,
+    /// A [`Connection::Login`] that asks nothing on the terminal.
+    UnattendedLogin,
+}
+
+impl Connection {
+    fn keepalives(self) -> u64 {
+        match self {
+            Connection::Login | Connection::UnattendedLogin => {
+                LOGIN_WAIT.as_secs() / KEEPALIVE_SECONDS
+            }
+            Connection::Shared | Connection::Fresh | Connection::Unattended => KEEPALIVES,
+        }
+    }
+
+    fn may_ask(self) -> bool {
+        !matches!(self, Connection::Unattended | Connection::UnattendedLogin)
+    }
 }
 
 /// Rejects an SSH destination that could be parsed as an option or split into several words.
@@ -109,11 +146,11 @@ pub fn validate_user(user: &str) -> Result<()> {
 /// be parsed as an `ssh` option.
 pub fn argv(target: &Target, connection: Connection, remote: &[String]) -> Vec<String> {
     let mut argv = vec!["ssh".to_string()];
-    argv.extend(OPTIONS.map(str::to_string));
+    argv.extend(options(connection.keepalives()));
     if connection != Connection::Shared {
         argv.extend(FRESH.map(str::to_string));
     }
-    if connection == Connection::Unattended {
+    if !connection.may_ask() {
         argv.extend(UNATTENDED.map(str::to_string));
     }
     if let Some(user) = &target.user {
@@ -159,7 +196,7 @@ fn is_bare_ipv6(address: &str) -> bool {
 
 /// `NIX_SSHOPTS` for Nix's own ssh: the operator's value, then the same options as [`argv`].
 pub fn nix_sshopts(existing: Option<&str>) -> String {
-    let ours = OPTIONS.join(" ");
+    let ours = options(KEEPALIVES).join(" ");
     match existing.map(str::trim) {
         Some(existing) if !existing.is_empty() => format!("{existing} {ours}"),
         _ => ours,
@@ -200,7 +237,8 @@ pub fn run(
     child::capture_within(command, "ssh", stdin, stderr, limits)
 }
 
-/// [`run`] for a command that changes nothing on the host, such as a build: Ctrl-C ends it.
+/// [`run`] for a command that changes nothing on the host, such as a build or the first look at it:
+/// Ctrl-C ends it.
 pub fn run_until_stopped(
     target: &Target,
     connection: Connection,
