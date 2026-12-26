@@ -20,13 +20,14 @@ use crate::error::{Error, Result};
 use crate::interrupt;
 use crate::inventory::{BuildOn, Host};
 use crate::parallel;
+use crate::report::next::Typed;
 use crate::report::word;
 use crate::settings::Settings;
 use crate::ssh::{self, Target};
 use crate::sudo::Login;
 use crate::ui::progress::Step;
 
-pub use contact::{Contact, Contacts, contact, contact_all, contacting, try_contact};
+pub use contact::{Contact, Contacts, contact_all, contacting, try_contact};
 
 /// The engine every belay host carries in its running system.
 pub const ENGINE: &str = "/run/current-system/bin/belay-host";
@@ -375,9 +376,11 @@ pub fn parse_probe(text: &str) -> Result<Probe> {
 
 /// A refusal when the engine reports a trial that has not settled.
 pub fn pending_trial(host: &str, code: Option<i32>, report: &Report) -> Option<Error> {
+    let typed = Typed::now();
     let settle = format!(
-        "wait for it to settle, or settle it with `belay confirm {host}` or \
-         `belay rollback {host}`"
+        "wait for it to settle, or settle it with `{}` or `{}`",
+        typed.confirm(host),
+        typed.rollback(&[host])
     );
     match engine::open_trial(report) {
         Some(trial) => Some(Error::refused(format!(

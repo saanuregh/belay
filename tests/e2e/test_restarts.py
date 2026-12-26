@@ -42,7 +42,7 @@ class Deploy(unittest.TestCase):
         goes_back = "a failed boot goes back to the old system"
         idle = {"protection": "oneshot", "resolved_from": "auto", "armed": False}
         self.assertIn(goes_back, said({**idle, "armed": True, "staged": new("web-1")}))
-        self.assertIn("is the boot default already", said(idle))
+        self.assertIn("that this host has booted before", said(idle))
 
         # A second deploy of the same system does not switch.
         same = answer(

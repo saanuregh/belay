@@ -279,8 +279,9 @@ impl Head {
 }
 
 impl RunBlock {
-    pub fn start(total: usize, started: Instant) -> RunBlock {
-        let head = open().then(|| {
+    /// Without `draw` the rows stay away, because a login may ask something on the terminal.
+    pub fn start(total: usize, started: Instant, draw: bool) -> RunBlock {
+        let head = (draw && open()).then(|| {
             Arc::new(Head {
                 job: ProgressJobBuilder::new()
                     .body("{{ spinner() }} {{ text | flex }}")
@@ -340,9 +341,10 @@ pub struct HostJob {
 }
 
 impl HostJob {
-    /// A row on its own, gone once [`HostJob::hide`] is called.
-    pub fn alone(host: &str, message: &str) -> HostJob {
-        let job = open().then(|| {
+    /// A row on its own, gone once [`HostJob::hide`] is called. Without `draw` there is none, because the
+    /// login may ask something on the terminal.
+    pub fn alone(host: &str, message: &str, draw: bool) -> HostJob {
+        let job = (draw && open()).then(|| {
             ProgressJobBuilder::new()
                 .body("{{ spinner() }} {{ host | bold }}  {{ message | flex }}")
                 .prop("host", host)

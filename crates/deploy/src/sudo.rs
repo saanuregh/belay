@@ -301,6 +301,7 @@ pub fn password_command_stdin(hosts: &[String]) -> Vec<u8> {
 /// password.
 pub fn run_password_command(mut command: Command, label: &str, hosts: &[String]) -> Result<Secret> {
     let failed = |message: String| Error::refused(message);
+    let limits = Limits::default();
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -311,7 +312,7 @@ pub fn run_password_command(mut command: Command, label: &str, hosts: &[String])
         })?;
     let input = password_command_stdin(hosts);
     let mut pipe = child.stdin.take();
-    let mut out = child.stdout.take();
+    let out = child.stdout.take();
     let ended = AtomicBool::new(false);
     let output = std::thread::scope(|scope| {
         let writer = scope.spawn(move || match pipe.as_mut() {
@@ -319,12 +320,15 @@ pub fn run_password_command(mut command: Command, label: &str, hosts: &[String])
             None => Ok(()),
         });
         let waited = scope.spawn(|| {
-            let waited = child::wait(&mut child, Limits::default());
+            let waited = child::wait(&mut child, limits);
             ended.store(true, Ordering::Release);
             waited
         });
-        let output = match out.as_mut() {
-            Some(out) => Secret::read_from(&mut UntilEnded::new(out, &ended), MAX_PASSWORD_OUTPUT),
+        // Closed once read, or a command that prints more than fits would wait for ever.
+        let output = match out {
+            Some(mut out) => {
+                Secret::read_from(&mut UntilEnded::new(&mut out, &ended), MAX_PASSWORD_OUTPUT)
+            }
             None => Ok(Secret::with_capacity(0)),
         };
         (output, writer.join(), child::joined(waited))

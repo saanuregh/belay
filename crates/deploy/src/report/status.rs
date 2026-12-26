@@ -115,7 +115,7 @@ fn render_some(
         for machine in shown {
             if let Found::Report(report) = &machine.found {
                 text.push_str(&format!("\n{}\n", palette.bold(&name(machine))));
-                for (name, value) in detailed(machine, report, palette) {
+                for (name, value) in detailed(machine, report, typed, palette) {
                     text.push_str(&format!("  {name:<15}  {value}\n"));
                 }
             }
@@ -347,7 +347,12 @@ fn ended_well(report: &Report, trial: &TrialReport) -> bool {
     report.refusal.is_some() || trial.rollback.as_ref().is_some_and(|back| back.clean)
 }
 
-fn detailed(machine: &Status, report: &Report, palette: Palette) -> Vec<(&'static str, String)> {
+fn detailed(
+    machine: &Status,
+    report: &Report,
+    typed: &Typed,
+    palette: Palette,
+) -> Vec<(&'static str, String)> {
     let width = ui::terminal_width();
     let wrap = |text: &str| {
         if palette.styled {
@@ -424,12 +429,9 @@ fn detailed(machine: &Status, report: &Report, palette: Palette) -> Vec<(&'stati
         lines.push(("failed units", wrap(&report.failed_units.join(", "))));
     }
     if open_trial(report).is_some() {
-        let host = if machine.here {
-            ""
-        } else {
-            machine.host.as_str()
-        };
-        lines.push(("to undo it", format!("belay rollback {host}").trim().into()));
+        let host = [machine.host.as_str()];
+        let hosts = if machine.here { &[][..] } else { &host[..] };
+        lines.push(("to undo it", typed.rollback(hosts)));
     }
     lines
 }

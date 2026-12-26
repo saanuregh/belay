@@ -183,11 +183,11 @@ pub fn restart(global: &Global, selection: &Selection, options: &RestartOptions)
 
 fn restart_one(global: &Global, on_demand: &OnDemand, host: &Host) -> Ended {
     let name = &host.name;
-    let reached = contact(host, None).and_then(|(contacted, report)| {
-        let (session, _) = root::session(global, on_demand, false, &[(name, &contacted)], 1)?;
-        Ok((session, report))
+    let reached = contact(host, None).and_then(|contacted| {
+        let (session, _) = root::session(global, on_demand, false, &[(name, &contacted.found)], 1)?;
+        Ok((session, contacted.report, contacted.asks))
     });
-    let (session, report) = match reached {
+    let (session, report, asks) = match reached {
         Ok(reached) => reached,
         Err(_) if interrupt::interrupted() => {
             return Ended::new(
@@ -207,7 +207,7 @@ fn restart_one(global: &Global, on_demand: &OnDemand, host: &Host) -> Ended {
     if let Some(why) = restart::unprotected(report.boot.as_ref()) {
         errln!("belay: {name}: warning: {why}");
     }
-    let job = HostJob::alone(name, "restarting");
+    let job = HostJob::alone(name, "restarting", !asks);
     let ended = match restart::restart(&session, host, engine::CURRENT, &report, &job) {
         Restarted::Done(report) => {
             let warning = settle::wait(&session, host, Instant::now(), &job);

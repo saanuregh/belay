@@ -5,7 +5,7 @@
 //! hold the pipes open for as long as it likes.
 
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::Scope;
@@ -21,9 +21,6 @@ use crate::ui::{self, errln};
 
 /// How often a program that is waited for is looked at.
 const LOOK: Duration = Duration::from_millis(50);
-/// How long what is left in the pipes is read once the program ended, when something it left behind
-/// keeps writing.
-const LEFTOVERS: Duration = Duration::from_secs(1);
 
 /// Where a program's stderr goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +66,9 @@ pub struct Limits<'a> {
     pub stops_with_belay: bool,
     /// Told to stop once this is set.
     pub stop: Option<&'a AtomicBool>,
+    /// Whether belay was told to stop before the program started. What starts after that is part of
+    /// ending well, such as a hook that cleans up. So make these limits before the program.
+    pub after_the_end: bool,
 }
 
 impl Default for Limits<'_> {
@@ -77,6 +77,7 @@ impl Default for Limits<'_> {
             until: None,
             stops_with_belay: true,
             stop: None,
+            after_the_end: interrupt::terminated(),
         }
     }
 }
@@ -88,8 +89,6 @@ pub fn wait(child: &mut Child, limits: Limits) -> std::io::Result<(ExitStatus, b
     }
     let mut pause = Duration::from_millis(1);
     let mut told = false;
-    // What starts after the signal is part of ending well, such as a hook that cleans up.
-    let was_terminated = interrupt::terminated();
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok((status, false));
@@ -99,7 +98,7 @@ pub fn wait(child: &mut Child, limits: Limits) -> std::io::Result<(ExitStatus, b
             return Ok((child.wait()?, true));
         }
         let stopped = limits.stop.is_some_and(|stop| stop.load(Ordering::Acquire))
-            || (limits.stops_with_belay && !was_terminated && interrupt::terminated());
+            || (limits.stops_with_belay && !limits.after_the_end && interrupt::terminated());
         if stopped && !told {
             told = true;
             if let Ok(pid) = i32::try_from(child.id()) {
@@ -129,11 +128,12 @@ pub fn drain(
 }
 
 /// A program's output, which is over once the pipe closes, or once `ended` says that the program is gone
-/// and nothing is left to read.
+/// and what it wrote is read. What something it left behind writes later is not its output.
 pub struct UntilEnded<'a, P> {
     pipe: &'a mut P,
     ended: &'a AtomicBool,
-    give_up: Option<Instant>,
+    /// What was in the pipe when the program had ended.
+    left: Option<usize>,
 }
 
 impl<'a, P: Read + AsFd> UntilEnded<'a, P> {
@@ -141,7 +141,7 @@ impl<'a, P: Read + AsFd> UntilEnded<'a, P> {
         UntilEnded {
             pipe,
             ended,
-            give_up: None,
+            left: None,
         }
     }
 }
@@ -150,28 +150,40 @@ impl<P: Read + AsFd> Read for UntilEnded<'_, P> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let wait = PollTimeout::try_from(LOOK).unwrap_or(PollTimeout::ZERO);
         loop {
-            // Read before the poll: then all the program wrote is in the pipe by now.
-            if self.ended.load(Ordering::Acquire) {
-                let give_up = *self
-                    .give_up
-                    .get_or_insert_with(|| Instant::now() + LEFTOVERS);
-                if Instant::now() >= give_up {
-                    return Ok(0);
+            if self.left.is_none() {
+                if self.ended.load(Ordering::Acquire) {
+                    self.left = Some(waiting_in(self.pipe)?);
+                } else {
+                    let looked_at = &mut [PollFd::new(self.pipe.as_fd(), PollFlags::POLLIN)];
+                    match poll(looked_at, wait) {
+                        Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
+                        Ok(_) => {}
+                        Err(error) => return Err(error.into()),
+                    }
                 }
             }
-            let looked_at = &mut [PollFd::new(self.pipe.as_fd(), PollFlags::POLLIN)];
-            match poll(looked_at, wait) {
-                Ok(0) if self.give_up.is_some() => return Ok(0),
-                Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
-                Ok(_) => {}
-                Err(error) => return Err(error.into()),
-            }
-            match self.pipe.read(buffer) {
+            let most = self.left.unwrap_or(buffer.len()).min(buffer.len());
+            match self.pipe.read(&mut buffer[..most]) {
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                done => return done,
+                Ok(count) => {
+                    self.left = self.left.map(|left| left - count);
+                    return Ok(count);
+                }
+                failed => return failed,
             }
         }
     }
+}
+
+/// How many bytes can be read from `pipe` now.
+fn waiting_in(pipe: &impl AsFd) -> std::io::Result<usize> {
+    let mut count: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one int, and the descriptor is open while `pipe` is borrowed.
+    let asked = unsafe { libc::ioctl(pipe.as_fd().as_raw_fd(), libc::FIONREAD, &raw mut count) };
+    if asked == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(usize::try_from(count).unwrap_or(0))
 }
 
 /// [`drain`], a line at a time, without the line ends.
@@ -311,6 +323,28 @@ pub fn feed<'scope, 'env>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_reader_gets_all_that_a_program_wrote() {
+        let mut child = Command::new("sh")
+            .args(["-c", "head -c 60000 /dev/zero; (sleep 2; echo late) &"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdout.take().unwrap();
+        let ended = AtomicBool::new(false);
+        child.wait().unwrap();
+        ended.store(true, Ordering::Release);
+        let mut read = 0;
+        drain(&mut pipe, &ended, |bytes| {
+            if read == 0 {
+                std::thread::sleep(Duration::from_millis(1200));
+            }
+            read += bytes.len();
+        })
+        .unwrap();
+        assert_eq!(read, 60_000, "and nothing of what it left behind");
+    }
 
     fn sh(script: &str, limits: Limits) -> (Result<Output>, Duration) {
         let mut command = Command::new("sh");
