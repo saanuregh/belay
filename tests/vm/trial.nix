@@ -15,6 +15,17 @@ let
     restartIfChanged = false;
   };
 
+  neverActive = activationTimeout: {
+    belay.activationTimeout = lib.mkForce activationTimeout;
+    systemd.services.slow-start = {
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${coreutils}/sleep 1000";
+      };
+    };
+  };
+
   answer = pkgs.writeShellScript "answer" ''
     status="503 Unavailable"
     if [ -e /run/belay-test/site-ready ]; then status="200 OK"; fi
@@ -102,16 +113,9 @@ let
         };
       };
       # Its activation never finishes: the oneshot holds it until the activation timer fires.
-      slow.configuration = {
-        belay.activationTimeout = lib.mkForce 30;
-        systemd.services.slow-start = {
-          wantedBy = [ "multi-user.target" ];
-          serviceConfig = {
-            Type = "oneshot";
-            ExecStart = "${coreutils}/sleep 1000";
-          };
-        };
-      };
+      slow.configuration = neverActive 30;
+      # The same, with a timer that is far away.
+      slow-patient.configuration = neverActive 600;
       # Its snapshot alone takes longer than its activation may.
       slow-hook.configuration.belay = {
         activationTimeout = lib.mkForce 30;

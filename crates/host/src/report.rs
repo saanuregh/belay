@@ -117,11 +117,7 @@ pub fn trial(dir: &TrialDir, state: &TrialState, files: &TrialFiles) -> Result<R
         checks,
         rollback: files.rollback.as_ref().map(|record| record.report()),
         confirm_exit: files.confirm.as_ref().map(|record| record.exit),
-        message: files
-            .confirm
-            .as_ref()
-            .and_then(|record| record.message.clone())
-            .or_else(|| state.message.clone()),
+        message: outcome::message(state, files),
     });
     report.refusal = state.refusal.clone();
     Ok(report)

@@ -158,6 +158,8 @@ fn old_tools(old: &str) -> String {
     format!("{old}/sw/bin")
 }
 
+/// A worker that ends without deciding the trial, killed or by an error, starts the rollback: nothing
+/// watches the new system any more. systemd does that, and the timers stay for when it cannot.
 fn start_worker(dir: &TrialDir, arm: &Arm) -> Result<(), Error> {
     let id = &dir.id;
     let worker = format!("{}/bin/belay-host", arm.new);
@@ -171,6 +173,7 @@ fn start_worker(dir: &TrialDir, arm: &Arm) -> Result<(), Error> {
             "--service-type=oneshot",
             "--remain-after-exit",
             "--property=TimeoutStartSec=infinity",
+            &format!("--property=OnFailure={}", units::rollback_service(id)),
             "--",
             &worker,
             "worker",

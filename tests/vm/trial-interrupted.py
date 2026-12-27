@@ -168,18 +168,51 @@ with subtest("a rollback to a specialisation points the profile back at its pare
     wait_until_settled()
     machine.succeed(f"{base}/bin/switch-to-configuration test")
 
-with subtest("an isolate ends the worker but not the timer, which still rolls back"):
+with subtest("an isolate ends the worker, which rolls back at once"):
     machine.sleep(1)
-    trial = start(good, "--confirm", "remote", "--timeout", "60")
+    trial = start(good, "--confirm", "remote", "--timeout", "600")
     settle(good, 0, "awaiting-confirm")
     machine.succeed("systemctl isolate multi-user.target")
     machine.fail(f"systemctl is-active belay-trial-{trial['id']}.service")
-    machine.succeed(f"systemctl is-active belay-rollback-{trial['id']}-confirm.timer")
-    wait_for_running(base, timeout=90)
+    wait_for_running(base, timeout=60)
     wait_until_settled()
     status, report = call(base, "status")
     assert report["trial"]["phase"] == "rolled-back", (status, report)
     assert profile() == base, profile()
+
+
+def kill_worker(trial):
+    machine.succeed(f"systemctl kill --signal=KILL belay-trial-{trial['id']}.service")
+
+
+def rolled_back_after_death(trial):
+    """The rollback ran long before a timer of 600 s, is clean, and says why."""
+    wait_for_running(base, timeout=60)
+    status, report = call_in_time(base, "status", "--wait")
+    assert status == 1 and report["trial"]["id"] == trial["id"], (status, report)
+    assert report["trial"]["rollback"]["clean"], report
+    assert "the process that ran the trial died" in report["trial"]["message"], report
+    wait_until_settled()
+    assert profile() == base, profile()
+
+
+with subtest("a worker killed while the trial waits is rolled back at once"):
+    machine.sleep(1)
+    trial = start(good, "--confirm", "remote", "--timeout", "600")
+    settle(good, 0, "awaiting-confirm")
+    kill_worker(trial)
+    rolled_back_after_death(trial)
+
+with subtest("a worker killed during the activation is rolled back at once"):
+    machine.sleep(1)
+    trial = start(slow_patient, "--confirm", "remote")
+    machine.wait_until_succeeds(
+        "systemctl show -P ActiveState slow-start.service | grep -qx activating",
+        timeout=60,
+    )
+    kill_worker(trial)
+    rolled_back_after_death(trial)
+    machine.fail("systemctl is-active slow-start.service")
 
 with subtest("the next trial is kept"):
     status, report = call(good, "start", "--confirm", "self", "--wait")
@@ -262,13 +295,16 @@ with subtest("a restart is noticed, and then the system and its health decide"):
     status, report = call(base, "check")
     assert status == 0, (status, report)
 
-with subtest("a reboot during a trial leaves no GC roots"):
-    start(good, "--confirm", "remote")
+with subtest("a reboot during a trial rolls nothing back and leaves no GC roots"):
+    trial = start(good, "--confirm", "remote")
     settle(good, 0, "awaiting-confirm")
     machine.succeed("nix-store --gc --print-roots | grep -q /run/belay/")
     machine.succeed("systemd-run --quiet --on-active=3 systemctl reboot")
     reboot_and_wait()
     assert current() == base, current()
+    # The shutdown ends the worker, which must neither start a rollback nor hold up the reboot.
+    machine.succeed(f"journalctl -b -1 -u belay-trial-{trial['id']} | grep -q .")
+    machine.fail("journalctl -b -1 | grep 'rolling back trial " + trial["id"] + "'")
     machine.fail("nix-store --gc --print-roots | grep -q /run/belay/")
     no_pending()
 

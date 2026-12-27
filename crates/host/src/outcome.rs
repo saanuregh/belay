@@ -82,6 +82,8 @@ pub struct RollbackRecord {
     pub hooks_ok: bool,
     /// Restoring the profile and boot default succeeded (or was not needed).
     pub boot_ok: bool,
+    /// The trial's worker had ended without deciding the trial when the rollback began.
+    pub worker_died: bool,
     pub failed_units: Vec<String>,
 }
 
@@ -97,6 +99,7 @@ impl RollbackRecord {
                 "lock" => record.lock_acquired = value == "acquired",
                 "hooks" => record.hooks_ok = value == "ok",
                 "boot" => record.boot_ok = value == "ok",
+                "worker" => record.worker_died = value == "died",
                 "failed" if !value.is_empty() && !is_login_session(value) => {
                     record.failed_units.push(value.to_string());
                 }
@@ -127,6 +130,21 @@ pub struct TrialFiles {
     pub decision: Option<DecisionLink>,
     pub confirm: Option<ConfirmRecord>,
     pub rollback: Option<RollbackRecord>,
+}
+
+/// What the report says about the trial: the confirm's words, else the worker's last ones, after the
+/// worker's own death when that is why the trial was rolled back.
+pub fn message(state: &TrialState, files: &TrialFiles) -> Option<String> {
+    let confirm = files
+        .confirm
+        .as_ref()
+        .and_then(|record| record.message.clone());
+    let said = confirm.or_else(|| state.message.clone());
+    if !files.rollback.as_ref().is_some_and(|back| back.worker_died) {
+        return said;
+    }
+    let died = "the process that ran the trial died before the trial was decided";
+    Some(said.map_or_else(|| died.to_string(), |said| format!("{died}; {said}")))
 }
 
 /// The record that a trial's units still owe before the trial settles.
@@ -259,7 +277,7 @@ mod tests {
     #[test]
     fn rollback_records_parse_and_judge_cleanliness() {
         let record = RollbackRecord::parse(
-            "exit=4\nlock=acquired\nhooks=ok\nfailed=a.service\nfailed=session-c1.scope\nfailed=b.service\nreboot=no\n",
+            "exit=4\nlock=acquired\nhooks=ok\nworker=ended\nfailed=a.service\nfailed=session-c1.scope\nfailed=b.service\nreboot=no\n",
         );
         assert_eq!(
             record,
@@ -268,6 +286,7 @@ mod tests {
                 lock_acquired: true,
                 hooks_ok: true,
                 boot_ok: true,
+                worker_died: false,
                 failed_units: vec!["a.service".into(), "b.service".into()],
             }
         );
@@ -284,6 +303,26 @@ mod tests {
         let killed = RollbackRecord::parse("exit=KILL\nlock=unknown\nhooks=ok\nreboot=yes\n");
         assert_eq!(killed.exit, None);
         assert!(!killed.clean());
+    }
+
+    #[test]
+    fn the_death_of_the_worker_is_named_first() {
+        let mut state = state(Phase::Checking);
+        let rolled_back = |record: &str| TrialFiles {
+            decision: Some(DecisionLink::RollingBack),
+            confirm: None,
+            rollback: Some(RollbackRecord::parse(record)),
+        };
+        let died = "the process that ran the trial died before the trial was decided";
+        assert_eq!(message(&state, &rolled_back(CLEAN)), None);
+        let dead = rolled_back(&format!("{CLEAN}worker=died\n"));
+        assert_eq!(message(&state, &dead).as_deref(), Some(died));
+        state.message = Some("units failed during the trial: a.service".into());
+        assert_eq!(
+            message(&state, &dead),
+            Some(format!("{died}; units failed during the trial: a.service"))
+        );
+        assert_eq!(message(&state, &rolled_back(CLEAN)), state.message);
     }
 
     #[test]

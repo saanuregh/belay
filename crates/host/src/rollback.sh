@@ -20,6 +20,7 @@ leave_loader=@LEAVE_LOADER@
 loader=known
 lock=unknown
 boot=ok
+worker=ended
 #@section claim
 
 # The decision link: whoever creates it first decides the trial.
@@ -208,6 +209,7 @@ record() {
     echo "lock=$lock"
     echo "hooks=$hooks"
     echo "boot=$boot"
+    echo "worker=$worker"
     systemctl list-units --state=failed --plain --no-legend --full | cut -d ' ' -f 1 |
       while IFS= read -r unit; do [ -n "$unit" ] && echo "failed=$unit"; done
     echo "reboot=$reboot"
@@ -234,6 +236,11 @@ run() {
   # Not `: >file`, which ends the script when the file cannot be written.
   touch "$dir/rollback-started"
   echo "rolling back trial $id to $old"
+  # Asked before the stop, which makes a worker that still runs a failed one too.
+  if systemctl --quiet is-failed @TRIAL_SERVICE@; then
+    worker=died
+    echo "the process that ran the trial died"
+  fi
   systemctl stop @TRIAL_SERVICE@ || echo "could not stop the trial's worker" >&2
   # One call for each: a timer that is not loaded keeps systemd from stopping the other.
   systemctl stop @ACTIVATION_TIMER@ 2>/dev/null
