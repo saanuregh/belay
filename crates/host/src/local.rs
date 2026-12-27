@@ -4,15 +4,16 @@
 //! engine that speaks the protocol, also the older one of an earlier generation.
 //!
 //! The trial runs in its own units, so this process may end at any moment and the trial still
-//! settles. Ctrl-C is the one signal that undoes it. A closed terminal and `kill` only end the
+//! settles. Ctrl-C is the one signal that undoes it, and a second one ends the waiting for that. A closed
+//! terminal and `kill` only end the
 //! waiting: a switch may restart the desktop, and with it the terminal belay runs in.
 
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use belay_host::Error;
 use belay_protocol::{DecisionLink, Report, ResultKind, exit};
@@ -25,10 +26,19 @@ use crate::{Failure, Options, journal, shim};
 const PATH: &str = "/run/current-system/sw/bin";
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+/// Ctrl-C while [`UNDOING`], once a double press is over.
+static AGAIN: AtomicBool = AtomicBool::new(false);
+static UNDOING: AtomicBool = AtomicBool::new(false);
 static ENDED: AtomicBool = AtomicBool::new(false);
+
+/// A Ctrl-C this soon after the undoing began is the one that began it: a double press.
+const SAME_PRESS: Duration = Duration::from_secs(1);
 
 extern "C" fn on_interrupt(_: libc::c_int) {
     INTERRUPTED.store(true, Ordering::SeqCst);
+    if UNDOING.load(Ordering::SeqCst) {
+        AGAIN.store(true, Ordering::SeqCst);
+    }
 }
 
 extern "C" fn on_end(_: libc::c_int) {
@@ -135,6 +145,23 @@ impl Engine {
                 .process_group(0),
         )
     }
+
+    /// Starts the rollback of the trial that runs, and leaves it to end by itself. It is refused when the
+    /// trial was kept in the same moment, which its report then shows.
+    fn roll_back(&self) -> Result<(), Error> {
+        Command::new(&self.program)
+            .args(["rollback", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map(drop)
+            .map_err(|source| Error::Command {
+                command: format!("{} rollback --json", self.program.display()),
+                message: format!("cannot run: {source}"),
+            })
+    }
 }
 
 fn code(ran: &Ran) -> i32 {
@@ -208,13 +235,13 @@ fn switch(engine: &Engine, goal: &str) -> Result<i32, Failure> {
 }
 
 /// Waits until the trial settled, and rolls it back on Ctrl-C when it `undoes`. `None` when a signal ended the
-/// waiting; the trial goes on.
+/// waiting; the trial, or its rollback, goes on.
 fn wait(engine: &Engine, undoes: bool) -> Result<Option<Ran>, Error> {
     let mut child = Command::new(&engine.program)
         .args(["status", "--wait", "--json"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
         .map_err(|source| Error::Command {
@@ -247,7 +274,7 @@ fn wait(engine: &Engine, undoes: bool) -> Result<Option<Ran>, Error> {
         let err =
             scope.spawn(move || read_pipe(stderr.as_mut().map(|p| p as &mut dyn std::io::Read)));
         let mut guard = KillChild(Some(child));
-        let mut undoing = false;
+        let mut undoing: Option<Instant> = None;
         let status = loop {
             if let Some(status) = guard
                 .0
@@ -265,11 +292,18 @@ fn wait(engine: &Engine, undoes: bool) -> Result<Option<Ran>, Error> {
             if ENDED.load(Ordering::SeqCst) {
                 return Ok(None);
             }
-            if undoes && !undoing && INTERRUPTED.load(Ordering::SeqCst) {
-                undoing = true;
-                say("belay: interrupted; going back to the old system");
-                // Refused when the trial was kept in the same moment, which its report then shows.
-                engine.call(&["rollback"])?;
+            if undoes && undoing.is_none() && INTERRUPTED.load(Ordering::SeqCst) {
+                undoing = Some(Instant::now());
+                say(
+                    "belay: interrupted; going back to the old system; Ctrl-C again leaves at once",
+                );
+                engine.roll_back()?;
+            }
+            if undoing.is_some_and(|since| since.elapsed() >= SAME_PRESS) {
+                UNDOING.store(true, Ordering::SeqCst);
+            }
+            if AGAIN.load(Ordering::SeqCst) {
+                return Ok(None);
             }
             std::thread::sleep(Duration::from_millis(100));
         };

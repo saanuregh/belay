@@ -12,6 +12,8 @@ use crate::engine;
 use crate::error::{Error, Result};
 use crate::interrupt;
 use crate::inventory::{self, Host, Selection};
+use crate::left::{self, Standing};
+use crate::report::ending::Ending;
 use crate::report::next::Typed;
 use crate::restart::{self, Restarted};
 use crate::root;
@@ -174,6 +176,14 @@ pub fn restart(global: &Global, selection: &Selection, options: &RestartOptions)
         } else {
             ended.line(&host.name, palette)
         });
+        let ending = match ended.status {
+            // The host is still to come back.
+            Status::Interrupted => continue,
+            Status::NeedsHuman => Ending::NeedsHuman,
+            _ => Ending::Switched,
+        };
+        left::set(&host.name, Standing::Decided(ending));
+        left::reported(&host.name);
     }
     Ok([exit::NEEDS_HUMAN, exit::INTERRUPTED, exit::REFUSED]
         .into_iter()
@@ -210,6 +220,9 @@ fn restart_one(global: &Global, on_demand: &OnDemand, host: &Host) -> Ended {
     let job = HostJob::alone(name, "restarting", !asks);
     let ended = match restart::restart(&session, host, engine::CURRENT, &report, &job) {
         Restarted::Done(report) => {
+            // It is back, and the checks that are waited for now do not decide.
+            left::set(name, Standing::Decided(Ending::Switched));
+            left::reported(name);
             let warning = settle::wait(&session, host, Instant::now(), &job);
             Ended::new(Status::Done, Some(report), warning)
         }

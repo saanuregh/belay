@@ -20,6 +20,7 @@ use crate::cli::{DeployGoal, Global, LocalBuild, SwitchOptions};
 use crate::error::{Error, Result};
 use crate::hooks::{self, RunDir};
 use crate::inventory::Source;
+use crate::left::{self, Standing};
 use crate::reach::ENGINE;
 use crate::source::{Flake, Place};
 use crate::ui::errln;
@@ -191,13 +192,14 @@ pub fn rollback(
     interrupt::only_ctrl_c()?;
     let helper = helper()?;
     let found = status(&helper)?;
-    if engine::open_trial(&found).is_some() {
+    if let Some(trial) = engine::open_trial(&found) {
         if to.is_some() || pick {
             return Err(Error::refused(
                 "a switch still runs here; undo it with `belay rollback`, or wait for it, and then \
                  name the generation",
             ));
         }
+        left::set(&this_host()?, Standing::told_to_roll_back(trial));
         let (code, report) = as_root(global, &helper, &["undo"])?;
         return outcome::tell_undone(
             code,
@@ -297,6 +299,8 @@ fn activate(global: &Global, helper: &Path, attempt: &Attempt) -> Result<i32> {
         DeployGoal::Boot => "boot",
     };
     let arguments = ["switch", "--system", attempt.system, "--goal", goal];
+    // It rolls back at the first Ctrl-C, and stops waiting for that at the second.
+    interrupt::leave_second_to_child();
     let (code, report) = as_root(global, helper, &arguments)?;
     outcome::tell(
         code,

@@ -14,6 +14,12 @@ and why. On the host itself, `belay-host status` says the same.
 | the new system runs but is not the boot default | the boot loader did not take it | `belay status -v HOST` says why and what the next boot starts |
 | no timer undoes this | the new system was already kept, or it was only kept for the next boot | `belay status -v HOST`, then repair it or deploy again |
 
+## A deploy that you left with a second Ctrl-C
+
+belay names the hosts that were not decided yet, and what it had told each one. None of them needs belay to
+finish: a trial that is not kept is rolled back by the host itself. Look a few minutes later with
+`belay status HOST`. Only a host that was asked to keep a system for the next boot has nothing that undoes it.
+
 ## Reading what happened on a host
 
 ```sh
@@ -37,6 +43,9 @@ belay exec HOST --sudo -- belay-host check                        # run every ch
 - A check that needs longer than `belay.timeout` (180 s) never passes in time: raise the timeout, or make it
   `required = false`.
 - A unit that failed for another reason counts too. `belay.failedUnits = "warn"` keeps the system and says so.
+- "The process that ran the trial died" means that the host rolled back because nothing watched the new system
+  any more. It was killed, for example because memory ran out or somebody ran `systemctl isolate`, or it hit an
+  error, which `journalctl -b -u 'belay-trial-*'` shows.
 - `users.users.LOGIN.linger = true` helps when the login's own user manager stops during the switch
   ([why](integrations.md#the-shim)).
 

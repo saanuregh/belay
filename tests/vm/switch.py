@@ -93,6 +93,24 @@ with subtest("Ctrl-C during the activation goes back to the old system"):
     expect_state(one, one)
     wait_until_settled()
 
+with subtest("a second Ctrl-C leaves at once, and the rollback goes on"):
+    machine.succeed("touch /tmp/hold-rollback")
+    status, output = switch(
+        slow,
+        PASSWORD,
+        {"wait": "activating the configuration", "send": CTRL_C},
+        {"wait": "Ctrl-C again leaves at once", "pause": 2, "send": CTRL_C},
+    )
+    assert status == 130, (status, output)
+    assert "the rollback goes on by itself" in output, output
+    machine.fail("pgrep -f 'belay-host loca[l]'")
+    machine.succeed(
+        "systemctl list-jobs --plain --no-legend 'belay-rollback-*' | grep -q ."
+    )
+    machine.succeed("rm /tmp/hold-rollback")
+    wait_until_settled()
+    expect_state(one, one)
+
 with subtest("a closed terminal leaves the switch to finish"):
     status, output = switch(
         slow, PASSWORD, {"wait": "activating the configuration", "close": True}

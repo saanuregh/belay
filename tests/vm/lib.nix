@@ -206,6 +206,8 @@ rec {
             "before-step"
             "two words"
           ];
+          # Holds the rollback while the test has planted the file.
+          hooks.afterRollback.hold.script = "while [ -e /tmp/hold-rollback ]; do sleep 1; done";
         };
 
         users.users.ops = {

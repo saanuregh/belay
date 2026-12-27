@@ -6,6 +6,7 @@ use crate::cli::DeployGoal;
 use crate::drive::words::{not_passing, unclean};
 use crate::engine::restart_owed;
 use crate::error::{Error, Result};
+use crate::interrupt;
 use crate::restart::why;
 use crate::ui::{self, Palette};
 
@@ -83,6 +84,13 @@ fn print(lines: &[String], code: i32, palette: Palette) {
 
 /// The helper has said why on stderr, except when something ended it.
 fn without_report(code: i32) -> Error {
+    if code == exit::PENDING && interrupt::interrupted() {
+        // Left at a second Ctrl-C.
+        return Error::new(
+            exit::INTERRUPTED,
+            "stopped at once; the rollback goes on by itself; see `belay status`",
+        );
+    }
     Error::new(
         code,
         match code {

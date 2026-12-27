@@ -89,6 +89,7 @@ is involved, uncommitted changes are fine, and `belaySettings` are not read.
 ```
 
 - **Ctrl-C** goes back to the old system. With `--goal boot` it may come too late, which belay then says.
+  A second Ctrl-C does not wait for the rollback, which goes on by itself.
   A closed terminal does not go back: the switch finishes or rolls itself back, and `belay status` says
   which. So a switch may restart your desktop.
 - **`--ask`** asks after the package diff. **`--goal boot`** uses the new system from the next boot on.
@@ -328,6 +329,10 @@ cause and a command that shows more; below are the counts and the commands to ru
 4 hosts: 2 switched, 1 skipped, 1 rolled back · 1m 12s
 after the fix: belay deploy web-1 gw
 ```
+
+Ctrl-C rolls back every trial that runs, waits for that, and then reports. A second Ctrl-C, a second or more
+later, leaves at once: belay says where each host stands that it had started on, and what is not decided yet
+goes on without it. A host that did not hear from belay rolls back by its own timer. Hooks that were still to come do not run.
 
 Not on a terminal (or with `NO_COLOR`) it prints a line per host as each one ends, then a `summary:` line.
 
