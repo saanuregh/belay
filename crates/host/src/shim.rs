@@ -331,12 +331,7 @@ fn use_engine_path(caller_path: Option<&OsString>) {
 /// One line on how the trial ended, and what to do when it needs someone.
 fn explain(state: &TrialState, files: &TrialFiles) {
     let id = &state.id;
-    if let Some(message) = files
-        .confirm
-        .as_ref()
-        .and_then(|c| c.message.clone())
-        .or_else(|| state.message.clone())
-    {
+    if let Some(message) = outcome::message(state, files) {
         eprintln!("belay: {message}");
     }
     match outcome::phase(state, files) {
