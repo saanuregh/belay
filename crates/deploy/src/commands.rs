@@ -13,6 +13,7 @@ use crate::engine;
 use crate::error::{Error, Result};
 use crate::interrupt;
 use crate::inventory::{self, Host, Selection, Selector};
+use crate::left::{self, Standing};
 use crate::reach::{self, Contacts, Probe};
 use crate::report::Outcome;
 use crate::report::next::Typed;
@@ -175,6 +176,9 @@ pub fn rollback(global: &Global, name: &str) -> Result<i32> {
         ..
     } = contact(&host, None)?;
     let (session, _) = root::session(global, &on_demand, false, &[(name, &contacted)], 1)?;
+    if let Some(trial) = engine::open_trial(&report) {
+        left::set(name, Standing::told_to_roll_back(trial));
+    }
     let answer = engine::call(
         &session,
         name,

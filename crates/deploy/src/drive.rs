@@ -19,6 +19,7 @@ use crate::cli::DeployGoal;
 use crate::engine::{self, Answer};
 use crate::interrupt;
 use crate::inventory::Host;
+use crate::left::{self, Standing};
 use crate::programs::Programs;
 use crate::report::Outcome;
 use crate::report::ending::Look;
@@ -115,6 +116,11 @@ impl Trial<'_> {
         if goal == DeployGoal::Boot {
             args.extend(["--goal", "boot"]);
         }
+        let standing = match goal {
+            DeployGoal::Boot => Standing::KeepingForNextBoot,
+            DeployGoal::Switch => Standing::Starting,
+        };
+        left::set(self.name(), standing);
         // A periodic `belay-host check` holds `start` until its round ends.
         self.progress.message("starting its trial");
         self.say("starting its trial");
@@ -221,6 +227,10 @@ impl Trial<'_> {
     /// here passes.
     fn follow(&self, id: &str, seconds_left: Option<u64>) -> Driven {
         let mut deadline = rollback_at(seconds_left);
+        left::set(
+            self.name(),
+            Standing::OnTrial(seconds_left.map(|_| deadline)),
+        );
         let mut last_seen = seconds_left.map(|left| (left, clock(SystemTime::now())));
         let mut answered = Instant::now();
         let mut failure: Option<String> = None;
@@ -254,6 +264,9 @@ impl Trial<'_> {
             };
             if let Some(left) = trial.seconds_left {
                 deadline = rollback_at(Some(left));
+                if !self.confirm_sent.get() {
+                    left::set(self.name(), Standing::OnTrial(Some(deadline)));
+                }
                 last_seen = Some((left, clock(SystemTime::now())));
             }
             if !self.progress.is_live() {
@@ -409,6 +422,7 @@ impl Trial<'_> {
         interrupt::check().map_err(|error| error.to_string())?;
         step("keeping the new system");
         self.confirm_sent.set(true);
+        left::set(self.name(), Standing::ToldToKeep);
         let Some(confirm) = self.call(Connection::Fresh, &["confirm", "--id", id], true) else {
             return Err("could not run the engine's `confirm`".to_string());
         };
@@ -422,6 +436,7 @@ impl Trial<'_> {
             )),
             (Some(exit::PENDING), _) => {
                 self.confirm_sent.set(false);
+                left::set(self.name(), Standing::OnTrial(Some(deadline)));
                 Err("the engine says the trial is not healthy yet".to_string())
             }
             _ => Err(format!("`confirm` failed ({failed})")),
@@ -431,7 +446,8 @@ impl Trial<'_> {
     /// Tells the host to roll the trial back because the run was interrupted.
     fn interrupted(&self) -> Driven {
         self.progress.message("rolling back · the run was stopped");
-        self.say("interrupted; telling the host to roll back");
+        self.say("interrupted; telling the host to roll back; Ctrl-C again leaves at once");
+        left::told_to_roll_back(self.name());
         let answer = self.call(Connection::Fresh, &["rollback"], true);
         let why = answer
             .as_ref()

@@ -4,7 +4,7 @@
 //!
 //! A host refused, failed or rolled back fails its wave, and later waves are skipped unless
 //! `--keep-going`. Ctrl-C tells every trial in flight to roll back, skips what has not started,
-//! and ends the run with 130.
+//! and ends the run with 130. A second one ends it without waiting for them (`left.rs`).
 
 mod approve;
 mod restarts;
@@ -24,6 +24,7 @@ use crate::error::{Error, Result};
 use crate::hooks::{self, HookHost, Point, RunDir, Runner};
 use crate::interrupt;
 use crate::inventory::{self, BuildOn, Selection};
+use crate::left::{self, Standing};
 use crate::parallel;
 use crate::reach::{self, Reached, Side};
 use crate::report::ending::{self, Ending};
@@ -81,6 +82,18 @@ impl HostRun {
         }
         errln!("belay: {}: {error}", self.name());
         self.untouched(Outcome::Refused, "refused", error.to_string());
+    }
+
+    /// For a run that is left before it reports this host. One that did not say how its interrupted trial or
+    /// restart ended stays as it was: not decided.
+    fn note_standing(&self) {
+        let in_doubt =
+            |settled: &Driven| settled.outcome == Outcome::Interrupted && settled.look.is_some();
+        if self.settled.as_ref().is_some_and(in_doubt) {
+            return;
+        }
+        let ending = Ending::of(&self.outcome());
+        left::set(self.name(), Standing::Decided(ending));
     }
 
     fn failed(&self) -> bool {
@@ -389,6 +402,7 @@ fn drive_waves(
             let mut lost: Option<String> = None;
             for host in hosts.iter_mut() {
                 restarts::restart_host(global, options, session, host, lost.as_deref());
+                host.note_standing();
                 if host.restart == RestartStep::Failed && !options.keep_going {
                     lost = lost.or_else(|| Some(host.name().to_string()));
                 }
@@ -407,6 +421,9 @@ fn drive_waves(
             } else if !out_palette.styled || !std::io::stdout().is_terminal() {
                 let _pause = PauseGuard::acquire();
                 ui::println_out(&ending::log_line(&outcome));
+            }
+            if global.json || !out_palette.styled {
+                left::reported(host.name());
             }
             let value = serde_json::to_value(&outcome).ok();
             // A failing afterHost hook only warns.
@@ -428,6 +445,7 @@ fn finish_host_job(host: &mut HostRun) {
     if std::mem::replace(&mut host.row_ended, true) {
         return;
     }
+    host.note_standing();
     let outcome = host.outcome();
     let cause = outcome.details.first().map(String::as_str);
     host.job.end(Ending::of(&outcome), cause);
@@ -483,4 +501,5 @@ fn activate(options: &DeployOptions, session: &Session, runner: &Runner, host: &
         confirm_sent: Cell::new(false),
     };
     host.settled = Some(trial.drive(options.goal));
+    host.note_standing();
 }

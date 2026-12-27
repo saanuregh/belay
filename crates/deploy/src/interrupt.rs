@@ -1,11 +1,14 @@
 //! Ctrl-C, `kill` and a closed terminal: SIGINT, SIGTERM and SIGHUP only set a flag, so the run can
 //! tell its hosts' trials to roll back, give the terminal its echo back, remove its files, and report
-//! before it exits with 130.
+//! before it exits with 130. A second Ctrl-C does not wait for any of that: it wakes a thread that ends
+//! belay at once.
 //!
 //! The handler is installed without `SA_RESTART`, so a blocking read of the terminal (the password
 //! prompt) returns `Interrupted` and the prompt can restore the terminal.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{PipeReader, Read};
+use std::os::fd::IntoRawFd;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use belay_protocol::exit;
@@ -18,11 +21,68 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 /// A signal that reached belay alone, unlike the terminal's Ctrl-C.
 static TERMINATED: AtomicBool = AtomicBool::new(false);
 
+/// When the first signal came, in milliseconds of the monotonic clock; 0 before that.
+static FIRST: AtomicI64 = AtomicI64::new(0);
+
+/// A Ctrl-C this soon after the first signal is the same one: a double press.
+const SAME_PRESS_MS: i64 = 1000;
+
+/// Where the handler writes to wake the thread that ends belay; -1 before [`on_second`].
+static WAKE: AtomicI32 = AtomicI32::new(-1);
+
+/// Another program answers the second Ctrl-C.
+static ELSEWHERE: AtomicBool = AtomicBool::new(false);
+
 extern "C" fn on_signal(signal: libc::c_int) {
     if signal != libc::SIGINT {
         TERMINATED.store(true, Ordering::SeqCst);
     }
     INTERRUPTED.store(true, Ordering::SeqCst);
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `clock_gettime` and `write` are async-signal-safe, and errno is put back for the code that
+    // the signal interrupted.
+    unsafe {
+        let errno = *libc::__errno_location();
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now);
+        let now = now.tv_sec * 1000 + now.tv_nsec / 1_000_000;
+        let first = FIRST.compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst);
+        let again = first.is_err_and(|first| now - first >= SAME_PRESS_MS);
+        let wake = WAKE.load(Ordering::SeqCst);
+        if again && signal == libc::SIGINT && wake >= 0 {
+            libc::write(wake, [1u8].as_ptr().cast(), 1);
+        }
+        *libc::__errno_location() = errno;
+    }
+}
+
+/// Runs `leave`, which is to end belay, at the first Ctrl-C that comes a moment after another signal. It
+/// has a thread of its own, because every other may be waiting for a host.
+pub fn on_second(leave: impl FnOnce() + Send + 'static) -> Result<()> {
+    let failed = |source: std::io::Error| Error::failed("cannot handle Ctrl-C").with_source(source);
+    let (mut woken, wake) = std::io::pipe().map_err(failed)?;
+    std::thread::Builder::new()
+        .spawn(move || {
+            // The signals are for the threads whose reads they end, such as the password prompt's.
+            let _ = SigSet::all().thread_block();
+            if wait_for_byte(&mut woken) && !ELSEWHERE.load(Ordering::SeqCst) {
+                leave();
+            }
+        })
+        .map_err(failed)?;
+    WAKE.store(wake.into_raw_fd(), Ordering::SeqCst);
+    Ok(())
+}
+
+fn wait_for_byte(pipe: &mut PipeReader) -> bool {
+    pipe.read_exact(&mut [0]).is_ok()
+}
+
+/// From now on the program that belay waits for answers a second Ctrl-C, and belay ends with it.
+pub fn leave_second_to_child() {
+    ELSEWHERE.store(true, Ordering::SeqCst);
 }
 
 /// Routes SIGINT, SIGTERM and SIGHUP to the flag without `SA_RESTART`. `nohup` keeps SIGHUP ignored.
@@ -36,7 +96,7 @@ pub fn install() -> Result<()> {
         let failed = |source: nix::Error| {
             Error::failed("cannot handle Ctrl-C").with_source(std::io::Error::from(source))
         };
-        // SAFETY: `on_signal` only stores to `AtomicBool`s, which is async-signal-safe.
+        // SAFETY: `on_signal` does only what is async-signal-safe.
         let before = unsafe { sigaction(signal, &action) }.map_err(failed)?;
         if signal == Signal::SIGHUP && matches!(before.handler(), SigHandler::SigIgn) {
             // SAFETY: ignoring a signal has no preconditions.
@@ -54,7 +114,7 @@ pub fn restore_ctrl_c() {
         SaFlags::empty(),
         SigSet::empty(),
     );
-    // SAFETY: `on_signal` only stores to an `AtomicBool`, which is async-signal-safe.
+    // SAFETY: `on_signal` does only what is async-signal-safe.
     let _ = unsafe { sigaction(Signal::SIGINT, &action) };
 }
 

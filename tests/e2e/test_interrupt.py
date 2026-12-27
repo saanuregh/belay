@@ -1,6 +1,7 @@
 """End-to-end tests of Ctrl-C and lost connections in a deploy, against the stubs and a fake engine
 (harness.py)."""
 
+import json
 import os
 import signal
 import tempfile
@@ -18,6 +19,8 @@ from harness import (
     engine_calls,
     hook,
     is_engine,
+    new,
+    on_terminal,
     rolled_back,
     settings,
     trial,
@@ -224,6 +227,130 @@ class Interrupt(unittest.TestCase):
         )
         self.assertEqual(run.code, 130, run.err)
         self.assertLess(time.monotonic() - started, 40)
+
+
+# A rollback that takes longer than anyone wants to wait.
+SLOW_ROLLBACK = {**ACTIVATING, "rollback": {**rolled_back("canary"), "delay": 12}}
+
+
+def ctrl_c_twice(after):
+    def act(process):
+        ctrl_c(process)
+        time.sleep(after)
+        ctrl_c(process)
+
+    return act
+
+
+class SecondInterrupt(unittest.TestCase):
+    def leave(self, *args, act=None, **options):
+        started = time.monotonic()
+        with tempfile.TemporaryDirectory() as folder:
+            run = during(
+                "deploy",
+                *args,
+                when=seen("status"),
+                act=act or ctrl_c_twice(after=1.5),
+                env={"TMPDIR": folder},
+                **options,
+            )
+            self.assertEqual(os.listdir(folder), [])
+        self.assertLess(time.monotonic() - started, 9, run.err)
+        return run
+
+    def test_a_second_ctrl_c_leaves_at_once_and_names_who_is_not_decided(self):
+        run = self.leave("canary", fixture=deploying(canary=SLOW_ROLLBACK))
+        self.assertEqual(run.code, 130, run.err)
+        self.assertEqual(len(engine_calls(run, "rollback")), 1)
+        self.assertIn("Ctrl-C again", run.err)
+        self.assertIn("1 host is not decided yet", run.err)
+        self.assertRegex(
+            run.err,
+            r"canary: told to roll back; if that did not reach it, its own timer does in about 1m 5\ds",
+        )
+        self.assertIn("see: belay status canary -v", run.err)
+
+    def test_json_ends_with_the_error(self):
+        run = self.leave("canary", "--json", fixture=deploying(canary=SLOW_ROLLBACK))
+        self.assertEqual(run.code, 130, run.err)
+        last = json.loads(run.out.splitlines()[-1])
+        self.assertEqual((last["type"], last["exit"]), ("error", 130))
+        self.assertIn("canary: told to roll back", last["message"])
+
+    def test_a_host_whose_start_is_under_way_may_run_a_trial(self):
+        started = answer(0, result="started", trial=trial("canary", "activating"))
+        run = during(
+            "deploy",
+            "canary",
+            when=seen("start"),
+            act=ctrl_c_twice(after=1.5),
+            fixture=deploying(canary=engine("canary", start={**started, "delay": 12})),
+        )
+        self.assertEqual(run.code, 130, run.err)
+        self.assertEqual(engine_calls(run, "rollback"), [])
+        self.assertIn("canary: may run a trial, which its own timer undoes", run.err)
+
+    def test_a_host_that_did_not_answer_the_rollback_is_not_decided(self):
+        def on_trial(host, rollback):
+            return {**engine(host, statuses=["activating"]), "rollback": rollback}
+
+        run = self.leave(
+            "web-1",
+            "web-2",
+            "--parallel",
+            "2",
+            fixture=deploying(
+                web_1=on_trial("web-1", {"exit": 255, "stderr": "Connection reset"}),
+                web_2=on_trial("web-2", {**rolled_back("web-2"), "delay": 12}),
+            ),
+            act=ctrl_c_twice(after=2.5),
+        )
+        self.assertEqual(run.code, 130, run.err)
+        self.assertIn("2 hosts are not decided yet", run.err)
+        self.assertIn("see: belay status web-1 web-2 -v", run.err)
+
+    def test_a_host_that_needed_a_human_before_still_does(self):
+        slow = {**rolled_back("web-1"), "delay": 12}
+        run = during(
+            "deploy",
+            "canary",
+            "web-1",
+            "--keep-going",
+            when=lambda calls: any(
+                is_engine("status")(call) and new("web-1") in str(call["command"])
+                for call in calls
+            ),
+            act=ctrl_c_twice(after=1.5),
+            fixture=deploying(
+                canary=engine("canary", statuses=[rolled_back("canary", clean=False)]),
+                web_1={**engine("web-1", statuses=["activating"]), "rollback": slow},
+            ),
+        )
+        self.assertEqual(run.code, 4, run.err)
+        self.assertIn("canary: needs a human", run.err)
+
+    def test_a_double_press_is_one_ctrl_c(self):
+        fake = {**ACTIVATING, "rollback": {**rolled_back("canary"), "delay": 3}}
+        run = during(
+            "deploy",
+            "canary",
+            when=seen("status"),
+            act=ctrl_c_twice(after=0.2),
+            fixture=deploying(canary=fake),
+        )
+        self.assertEqual(run.code, 130, run.err)
+        self.assertIn("the host rolled back", run.out)
+
+    def test_a_terminal_keeps_the_rows_and_gets_its_cursor_back(self):
+        run = on_terminal(
+            "deploy",
+            "canary",
+            answers=[("activating", "\x03"), ("Ctrl-C again", "\x03", 1.5)],
+            fixture=deploying(canary=SLOW_ROLLBACK),
+        )
+        self.assertEqual(run.code, 130, run.out)
+        self.assertIn("canary: told to roll back", run.out)
+        self.assertGreater(run.raw.rfind("\x1b[?25h"), run.raw.rfind("\x1b[?25l"))
 
 
 class LostContact(unittest.TestCase):

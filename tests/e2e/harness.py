@@ -295,7 +295,7 @@ def during(*args, when, act, timeout=60, stderr=subprocess.PIPE, **options):
 
 def on_terminal(*args, answers=(), size=(40, 120), timeout=60, **options):
     """Runs belay on a terminal of its own. `answers` are (text, keys): the keys are typed once the text
-    is on the screen, one pair after the other. `out` is all that was drawn, `raw` with its escape
+    is on the screen, one pair after the other; a third value is how many seconds later. `out` is all that was drawn, `raw` with its escape
     sequences."""
     with prepared(**options) as (environment, log):
         environment = {**environment, "TERM": "xterm-256color"}
@@ -319,9 +319,10 @@ def on_terminal(*args, answers=(), size=(40, 120), timeout=60, **options):
                 raw += chunk
             if answers and answers[0][0].encode() in raw[seen:]:
                 # A prompt draws its text before it reads keys.
-                time.sleep(0.3)
+                _, keys, *later = answers.pop(0)
+                time.sleep(later[0] if later else 0.3)
                 seen = len(raw)
-                os.write(terminal, answers.pop(0)[1].encode())
+                os.write(terminal, keys.encode())
             if time.monotonic() > deadline:
                 os.kill(child, signal.SIGKILL)
                 break

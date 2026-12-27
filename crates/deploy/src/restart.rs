@@ -15,6 +15,7 @@ use crate::drive::POLL;
 use crate::engine;
 use crate::interrupt;
 use crate::inventory::{Host, RestartWhen};
+use crate::left::{self, Standing};
 use crate::report::word;
 use crate::session::Session;
 use crate::ssh::{self, Connection};
@@ -181,6 +182,7 @@ pub fn restart(
     if !job.is_live() {
         errln!("belay: {name}: restarting");
     }
+    left::set(name, Standing::Restarting);
     let answer = match engine::call(session, name, Connection::Fresh, system, &["restart"], true) {
         Ok(answer) => answer,
         Err(error) => {

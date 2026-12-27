@@ -1,11 +1,12 @@
 """Runs a command on a pseudo-terminal of its own, inside the VM. The argument is JSON: `argv`, and
-`steps`, each a regex to wait for and what to do then: `send` text, send a `signal` to the command,
+`steps`, each a regex to wait for and what to do then, after a `pause` in seconds: `send` text, send a `signal` to the command,
 or `close` the terminal. Prints JSON: the exit `status`, or null for a closed terminal, and the
 `output`."""
 
 import json
 import signal
 import sys
+import time
 
 import pexpect
 
@@ -19,6 +20,7 @@ try:
     for step in job["steps"]:
         child.expect(step["wait"])
         output += child.before + child.after
+        time.sleep(step.get("pause", 0))
         if "send" in step:
             child.send(step["send"])
         elif "signal" in step:

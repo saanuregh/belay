@@ -270,6 +270,9 @@ pub struct RunDir {
     pub path: PathBuf,
 }
 
+/// Every run directory of this process, for [`RunDir::remove_all`].
+static RUN_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 impl RunDir {
     pub fn create(id: &str) -> Result<RunDir> {
         let dir = tempfile::Builder::new()
@@ -280,11 +283,23 @@ impl RunDir {
                 Error::failed("cannot create the run directory").with_source(source)
             })?;
         let path = dir.path().to_path_buf();
+        let known = || RUN_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+        known().push(path.clone());
         let own = path.join(OWN);
         std::fs::create_dir(&own).map_err(|source| {
             Error::failed(format!("cannot create {}", own.display())).with_source(source)
         })?;
         Ok(RunDir { _dir: dir, path })
+    }
+
+    /// Removes them without a drop, for a process that ends in the middle.
+    pub fn remove_all() {
+        let dirs = RUN_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+        for dir in dirs.iter().filter(|dir| dir.exists()) {
+            if let Err(error) = std::fs::remove_dir_all(dir) {
+                errln!("belay: cannot remove {}: {error}", dir.display());
+            }
+        }
     }
 
     /// The folder of belay's own files.

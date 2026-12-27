@@ -12,6 +12,7 @@ mod exec;
 mod hooks;
 mod interrupt;
 mod inventory;
+mod left;
 mod local;
 mod nix_ui;
 mod parallel;
@@ -62,6 +63,7 @@ fn main() {
     ui::progress::allow(color, json);
     let result = sudo::protect_process()
         .and_then(|()| interrupt::install())
+        .and_then(|()| interrupt::on_second(move || leave(color, json)))
         .and_then(|()| run(raw_args));
     let code = match &result {
         // A host that needs a human does so also after a Ctrl-C.
@@ -72,12 +74,27 @@ fn main() {
         Err(error) => error.exit,
     };
     if let Err(error) = &result {
-        let _ = calm_io::stderr!("{}", error.render(Palette::stderr(color)));
-        if json {
-            ui::println_out(&error.json(code));
-        }
+        tell(error, code, color, json);
     }
     std::process::exit(code);
+}
+
+fn tell(error: &Error, code: i32, color: ColorMode, json: bool) {
+    let _ = calm_io::stderr!("{}", error.render(Palette::stderr(color)));
+    if json {
+        ui::println_out(&error.json(code));
+    }
+}
+
+/// Ends belay at a second Ctrl-C, whatever it waits for. The calls to the hosts go on without it, so a
+/// rollback that a host was just told to do still reaches it.
+fn leave(color: ColorMode, json: bool) {
+    let error = left::error();
+    ui::screen::leave();
+    ui::progress::leave();
+    tell(&error, error.exit, color, json);
+    hooks::RunDir::remove_all();
+    std::process::exit(error.exit);
 }
 
 fn run(raw_args: Vec<std::ffi::OsString>) -> Result<i32> {

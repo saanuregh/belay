@@ -41,6 +41,13 @@ impl Screen {
     }
 }
 
+/// Leaves the screen without a drop, for a process that ends in the middle.
+pub fn leave() {
+    if progress::silent() {
+        show(LEAVE);
+    }
+}
+
 impl Drop for Screen {
     fn drop(&mut self) {
         show(&format!("{LEAVE}{}", self.leave));

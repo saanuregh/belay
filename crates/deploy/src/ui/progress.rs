@@ -18,6 +18,7 @@ use clx::progress::{
 use itertools::Itertools;
 
 use crate::child::Stderr;
+use crate::interrupt;
 use crate::report::ending::Ending;
 use crate::ui::{self, ColorMode, Palette, format_seconds};
 
@@ -52,6 +53,11 @@ pub fn allowed() -> bool {
 /// While a screen draws itself, nothing else may write to the terminal: no live rows, and no lines.
 pub fn silence(on: bool) {
     SILENT.store(on, Ordering::Release);
+}
+
+/// Whether a screen draws itself now.
+pub fn silent() -> bool {
+    SILENT.load(Ordering::Acquire)
 }
 
 /// Where a local `nix` writes while a [`Step`] shows: through belay, or to the terminal itself, where it
@@ -100,6 +106,13 @@ fn close(keep: bool) {
         progress::stop_clear();
     }
     progress::clear_jobs();
+}
+
+/// Ends what is drawn, with its last frame on the screen, for a run that ends in the middle.
+pub fn leave() {
+    if is_active() {
+        close(true);
+    }
 }
 
 /// Reference-counted suspension guard so interactive prompts, hooks, and stderr log lines never
@@ -270,8 +283,13 @@ impl Head {
             .dedup_with_count()
             .map(|(count, ending)| format!(" · {count} {}", ending.word()))
             .join("");
+        let ctrl_c = if interrupt::interrupted() {
+            "Ctrl-C again leaves at once"
+        } else {
+            "Ctrl-C rolls back what is on trial"
+        };
         format!(
-            "{}{counts} · {} · Ctrl-C rolls back what is on trial",
+            "{}{counts} · {} · {ctrl_c}",
             ui::counted(self.total, "host"),
             format_seconds(self.started.elapsed().as_secs())
         )
