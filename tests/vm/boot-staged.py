@@ -37,7 +37,9 @@ if values["loader"] != "grub":
 
 with subtest("goal boot stages a configuration-only change and owes a restart"):
     config = candidates["config"]
-    code, report = call(config, "start", "--confirm", "remote", "--goal", "boot")
+    code, report = call(
+        config, "start", "--confirm", "remote", "--goal", "boot", stderr=LOST
+    )
     assert code == 0 and report["result"] == "ok", (code, report)
     assert running() == base, "--goal boot activated the new system"
     assert boot_default() == base, (

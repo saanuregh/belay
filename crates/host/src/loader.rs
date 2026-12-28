@@ -28,6 +28,7 @@ use adapters::{counted_entry, drop_exhausted_entry};
 
 use crate::Failure;
 use crate::systemd;
+use crate::tell::tell;
 use crate::trial::profile::{
     PROFILE, generation_target, newest_systems, parent_of, profile_points_at, profile_system,
 };
@@ -219,7 +220,7 @@ pub fn keep(
                 }
                 Err(why) => {
                     if let Err(error) = clear(kind) {
-                        eprintln!("belay-host: {error}");
+                        tell(format!("belay-host: {error}"));
                     }
                     if let Err(wrong) = prove_default(kind, &default) {
                         write_staged(&staged(String::new(), false))?;
@@ -321,15 +322,17 @@ pub fn profile_target(toplevel: &Path) -> String {
 /// Tells the shim's caller how `new` was kept for the next boot.
 pub fn tell_kept(new: &str, kept: &Kept) {
     if let Some(message) = &kept.message {
-        eprintln!("belay: {message}");
+        tell(format!("belay: {message}"));
     }
     match &kept.boot.staged {
-        Some(staged) => eprintln!(
+        Some(staged) => tell(format!(
             "belay: staged {staged} for the next boot ({}); the boot default stays the old \
              system until it passes its boot check after a restart",
             boot::name(kept.boot.protection)
-        ),
-        None => eprintln!("belay: {new} is the boot default from the next boot"),
+        )),
+        None => tell(format!(
+            "belay: {new} is the boot default from the next boot"
+        )),
     }
 }
 
@@ -345,7 +348,7 @@ pub fn commit(
 ) -> Result<Vec<String>, Error> {
     set_profile(target)?;
     if let Err(error) = clear(kind) {
-        eprintln!("belay-host: {error}");
+        tell(format!("belay-host: {error}"));
     }
     if kind == LoaderKind::SystemdBoot {
         drop_exhausted_entry(new)?;
@@ -398,7 +401,9 @@ pub fn rollback_leaves_loader(old: &str, new: &str, kind: LoaderKind) -> bool {
     let staged = staged().is_some_and(|staged| staged.system == old);
     let untested = || {
         !tested(old, &booted).unwrap_or_else(|error| {
-            eprintln!("belay-host: {error}; the rollback takes {old} for untested");
+            tell(format!(
+                "belay-host: {error}; the rollback takes {old} for untested"
+            ));
             false
         })
     };
@@ -431,7 +436,9 @@ pub fn fallback(kind: LoaderKind, new: &str, booted: &str) -> String {
         Ok(Some(system)) => system,
         Ok(None) => booted.to_string(),
         Err(error) => {
-            eprintln!("belay-host: {error}; the booted system stays the boot default");
+            tell(format!(
+                "belay-host: {error}; the booted system stays the boot default"
+            ));
             booted.to_string()
         }
     }
@@ -455,9 +462,9 @@ fn listed_generations(system: &str, kind: LoaderKind) -> Option<usize> {
         Ok(config) => (kind, config.boot_loader.configuration_limit),
         Err(error) => {
             if kind == LoaderKind::SystemdBoot {
-                eprintln!(
+                tell(format!(
                     "belay-host: {error}; only the newest generation is sure to be in the menu"
-                );
+                ));
             }
             (kind, Some(1))
         }
@@ -522,7 +529,10 @@ fn set_generation(target: &str) -> Result<(), Error> {
 fn install(system: &str, environment: &[(String, String)]) -> Result<(), Error> {
     let ran = systemd::capture(&mut switch_command(system, "boot", environment))?;
     // Both to stderr: stdout carries the JSON report of `start --goal boot`.
-    eprint!("{}{}", ran.stdout, ran.stderr);
+    let said = ran.output();
+    if !said.is_empty() {
+        tell(said);
+    }
     if ran.success() {
         Ok(())
     } else {

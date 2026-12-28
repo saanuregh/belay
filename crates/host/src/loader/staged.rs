@@ -8,6 +8,8 @@ use std::path::Path;
 use belay_host::Error;
 use belay_host::boot::{self, STAGED_FILE, Staged};
 
+use crate::tell::tell;
+
 const SYSTEM_ROOT: &str = "/nix/var/nix/gcroots/belay-staged";
 const DEFAULT_ROOT: &str = "/nix/var/nix/gcroots/belay-default";
 
@@ -24,7 +26,9 @@ pub fn write_staged(staged: &Staged) -> Result<(), Error> {
         (DEFAULT_ROOT, staged.goes_back_to()),
     ] {
         if let Err(error) = set_root(root, system) {
-            eprintln!("belay-host: {error}; a garbage collection may delete {system}");
+            tell(format!(
+                "belay-host: {error}; a garbage collection may delete {system}"
+            ));
         }
     }
     boot::write_record(STAGED_FILE, staged)
@@ -35,7 +39,7 @@ pub fn remove_staged() -> Result<(), Error> {
     boot::remove_record(STAGED_FILE)?;
     for root in [SYSTEM_ROOT, DEFAULT_ROOT] {
         if let Err(error) = boot::remove_record(root) {
-            eprintln!("belay-host: {error}");
+            tell(format!("belay-host: {error}"));
         }
     }
     Ok(())
