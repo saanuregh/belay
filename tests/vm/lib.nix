@@ -184,6 +184,11 @@ rec {
         boot.kernelParams = [ "belay-test-good" ];
         environment.etc."belay-test-config".text = "good-config";
       };
+      # And those of `shimmed`.
+      shimmed-config = {
+        boot.kernelParams = [ "belay-test-shimmed" ];
+        environment.etc."belay-test-config".text = "shimmed-config";
+      };
       # A kernel that panics before it reaches the initrd's init, on every boot.
       panic.boot.kernelParams = [
         "belay-test-panic"

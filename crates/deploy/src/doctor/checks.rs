@@ -1,6 +1,6 @@
 //! What each check found, in words, and what to do about it. Pure.
 
-use belay_protocol::{BootReport, Protection, Report};
+use belay_protocol::{BootReport, NOT_PROTECTED_YET, Protection, Report};
 use serde::Deserialize;
 
 use crate::child::Output;
@@ -415,7 +415,9 @@ pub fn failed_boot(report: Option<&Report>) -> Finding {
                 let setting = "belay.boot.protection = \"none\"".to_string();
                 advice.push(Advice::command("to accept this", setting));
             }
-            warning(format!("a failed boot would stay down{why}"), advice)
+            // Boot counting of systemd-boot alone still goes back from a kernel that never boots.
+            let stays = if passes { "may" } else { "would" };
+            warning(format!("a failed boot {stays} stay down{why}"), advice)
         }
         Protection::Auto | Protection::Unknown => warning(
             format!(
@@ -427,13 +429,13 @@ pub fn failed_boot(report: Option<&Report>) -> Finding {
     }
 }
 
-/// The engine's reason (`resolve_protection` in the engine), and whether the next restart ends it.
+/// The engine's reason (`Resolved` in the engine), and whether the next restart ends it.
 fn why_unprotected(boot: &BootReport) -> (String, bool) {
     let Some((said, others)) = boot.warnings.split_first() else {
         return (String::new(), false);
     };
     let others: String = others.iter().map(|other| format!("; {other}")).collect();
-    if let Some(why) = said.strip_prefix("this restart is not protected yet: ") {
+    if let Some(why) = said.strip_prefix(NOT_PROTECTED_YET) {
         return (format!(": {why}{others}"), true);
     }
     let why = said.strip_prefix("no boot protection: ").unwrap_or(said);

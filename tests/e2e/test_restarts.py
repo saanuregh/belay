@@ -72,12 +72,29 @@ class Deploy(unittest.TestCase):
 
     def test_auto_refuses_an_unprotected_restart(self):
         unprotected = {"protection": "none", "resolved_from": "auto", "armed": False}
-        fixture = deploying(web_1=engine("web-1", restart=KERNEL, boot=unprotected))
-        run = belay("deploy", "web-1", "--restart", "auto", fixture=fixture)
-        self.assertEqual(run.code, 0, run.err)
-        self.assertEqual(engine_calls(run, "restart"), [])
-        self.assertEqual(ended(run)["web-1"].word, "restart needed")
-        self.assertIn("not protected", run.out)
+        # Another tool installed the kernel, so belay finds the system unchanged.
+        why = "this restart is not protected yet: belay did not stage /s"
+        unstaged = answer(
+            0,
+            result="unchanged",
+            running=new("web-1"),
+            restart=KERNEL,
+            boot={**unprotected, "warnings": [why]},
+        )
+        for fake, reason in (
+            (
+                engine("web-1", restart=KERNEL, boot=unprotected),
+                "resolved to none",
+            ),
+            ({**engine("web-1"), "start": unstaged}, why),
+        ):
+            run = belay(
+                "deploy", "web-1", "--restart", "auto", fixture=deploying(web_1=fake)
+            )
+            self.assertEqual(run.code, 0, run.err)
+            self.assertEqual(engine_calls(run, "restart"), [])
+            self.assertEqual(ended(run)["web-1"].word, "restart needed")
+            self.assertIn(reason, run.out)
 
     def test_auto_restarts_a_protected_host_and_waits_for_the_boot_check(self):
         protected = {"protection": "oneshot", "resolved_from": "auto", "armed": True}

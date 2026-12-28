@@ -11,8 +11,9 @@ use super::{BootPlan, booted, boots_next, default_system, facts, profile_target,
 use crate::trial::realpath;
 
 /// The boot section of a report: the plan of a restart still owed, else the running system's
-/// protection now; the staged system; a failed boot trial.
-pub fn boot_report() -> Option<BootReport> {
+/// protection now; the staged system; a failed boot trial. `next` is the system that a restart is for, and
+/// `boot_change` whether its boot inputs are not those of the booted one.
+pub fn boot_report(next: &str, boot_change: bool) -> Option<BootReport> {
     let booted = booted();
     let staged = staged();
     let failed: Option<FailedBoot> = boot::read_record(FAILED_FILE).ok().flatten();
@@ -37,11 +38,16 @@ pub fn boot_report() -> Option<BootReport> {
     };
     let mut report = match plan {
         Some(plan) if plan.system != booted => plan.boot,
-        _ => {
+        plan => {
             let running = realpath("/run/current-system")?;
             let config = BelayConfig::read(Path::new(&running)).ok()?;
             let facts = facts(&running, &config.boot_loader);
-            let resolved = boot::resolve_protection(config.boot_protection, &facts);
+            let mut resolved = boot::resolve_protection(config.boot_protection, &facts);
+            // Without a plan or a stage another tool made it the default. A plan here is that of the booted
+            // system, which then boots next too.
+            if boot_change && plan.is_none() && on_trial.is_none() {
+                resolved = resolved.unstaged(next);
+            }
             BootPlan {
                 wanted: config.boot_protection,
                 resolved,
