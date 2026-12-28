@@ -1,10 +1,13 @@
-# Continues trial.py: how checks and failed units decide a trial.
+# How checks and failed units decide a trial. trial-common.py runs first.
 # ruff: noqa: F821
 import time
 
 
 def states(report):
     return {check["name"]: check["state"] for check in report["checks"]}
+
+
+keep_good()
 
 
 with subtest("checks that are not required do not decide, but `check` reports them"):
