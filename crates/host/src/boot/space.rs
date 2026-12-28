@@ -60,6 +60,32 @@ pub fn reclaimed(
     goes.map(|there| in_blocks(there.bytes, block)).sum()
 }
 
+/// The other systems in systemd-boot's menu of `limit` generations once a new system is kept, or fewer.
+/// `old` is the system to go back to, `held` the new one when a profile points at it already, and
+/// `newest` gives the systems in that many of the newest generations.
+pub fn listed<E>(
+    limit: usize,
+    old: Option<&str>,
+    held: Option<&str>,
+    newest: impl Fn(usize) -> Result<BTreeSet<String>, E>,
+) -> Result<BTreeSet<String>, E> {
+    let listed = newest(limit.saturating_sub(1))?;
+    let Some(old) = old else {
+        return Ok(listed);
+    };
+    let lacks_new = match held {
+        Some(new) => !newest(limit)?.contains(new),
+        None => false,
+    };
+    if listed.contains(old) && !lacks_new {
+        return Ok(listed);
+    }
+    // Both become the newest generations then, and the new one may have become one before that.
+    let mut listed = newest(limit.saturating_sub(3))?;
+    listed.insert(old.to_string());
+    Ok(listed)
+}
+
 fn in_blocks(bytes: u64, block: u64) -> u64 {
     let block = block.max(1);
     bytes.div_ceil(block).saturating_mul(block)
@@ -153,6 +179,27 @@ mod tests {
         for kind in [LoaderKind::Grub, LoaderKind::Limine] {
             assert_eq!(freed(kind), 20 * MIB);
         }
+    }
+
+    #[test]
+    fn the_menu_loses_a_generation_for_each_that_is_added() {
+        let menu = |limit, old, held| {
+            let newest = |count| {
+                let systems = ["5", "4", "3", "2", "1"].iter().take(count);
+                Ok::<_, ()>(systems.map(ToString::to_string).collect())
+            };
+            let listed = listed(limit, old, held, newest).unwrap();
+            listed.into_iter().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(menu(3, None, None), "4 5");
+        assert_eq!(menu(3, Some("5"), None), "4 5");
+        assert_eq!(menu(usize::MAX, Some("1"), None), "1 2 3 4 5");
+        // The menu would lack the system to go back to.
+        assert_eq!(menu(4, Some("1"), None), "1 5");
+        assert_eq!(menu(2, Some("4"), None), "4");
+        // The profile points at the new system, whose generation the menu lists, or would lack.
+        assert_eq!(menu(4, Some("4"), Some("5")), "3 4 5");
+        assert_eq!(menu(4, Some("4"), Some("1")), "4 5");
     }
 
     #[test]

@@ -15,8 +15,8 @@ use belay_host::boot::space::{self, BootFile};
 use belay_host::config::BelayConfig;
 use belay_protocol::Protection;
 
-use super::{BootPlan, booted, fallback, menu_limit, plan};
-use crate::trial::profile::{generation_target, newest_systems};
+use super::{BootPlan, booted, fallback, menu_limit, plan, profile_target};
+use crate::trial::profile::{generation_target, newest_systems, profile_points_at};
 
 /// Why `new` does not fit on the boot partition, when that is certain.
 pub fn shortage(new: &str) -> Option<String> {
@@ -66,15 +66,12 @@ fn listed(new: &str, plan: &BootPlan, booted: &str) -> Result<BTreeSet<String>, 
         _ => new,
     };
     let limit = menu_limit(installer, kind).unwrap_or(usize::MAX);
-    let mut listed = newest_systems(limit - 1)?;
-    if let Some(old) = goes_back {
-        let old = generation_target(&old, new)?;
-        if !listed.contains(&old) {
-            // `list_in_menu` makes both the newest generations then, after `new` became one already.
-            listed = newest_systems(limit.saturating_sub(3))?;
-            listed.insert(old);
-        }
-    }
+    let old = goes_back
+        .map(|old| generation_target(&old, new))
+        .transpose()?;
+    let target = profile_target(Path::new(new));
+    let held = profile_points_at(&target).then_some(target.as_str());
+    let mut listed = space::listed(limit, old.as_deref(), held, newest_systems)?;
     listed.insert(new.to_string());
     Ok(listed)
 }
