@@ -28,6 +28,7 @@ let
     imports = [
       ../../nix/engine.nix
       ../../nix/deploy-options.nix
+      vm.lean
       audit
     ];
     system.stateVersion = "26.11";
@@ -35,7 +36,6 @@ let
     boot.loader.grub.enable = false;
     # The boot check runs at every boot and has its own tests; here it would only add a failed unit.
     systemd.services.belay-boot-check.enable = false;
-
     services.openssh.enable = true;
     users.users.ops = {
       isNormalUser = true;
@@ -201,6 +201,7 @@ pkgs.testers.runNixOSTest {
       { nodes, ... }:
       {
         imports = [ audit ];
+        networking.dhcpcd.enable = false;
         system.stateVersion = "26.11";
         environment.systemPackages = [
           pkgs.belay

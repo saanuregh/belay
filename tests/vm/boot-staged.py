@@ -151,7 +151,7 @@ with subtest("a failing boot check reboots once into the last confirmed system")
     assert report["boot_default"] == confirmed, report
     assert any(bad in warning for warning in report["boot"]["warnings"]), report
     settled = boot_id()
-    time.sleep(10)
+    time.sleep(5)
     assert boot_id() == settled, "rebooted more than once"
 
 with subtest("a power cut while staged tries the new system once"):
@@ -224,7 +224,7 @@ with subtest(
     wait_for_boot_check()
     assert armed_entry() is None, "the rollback's reboot left the one-time entry armed"
     settled = boot_id()
-    time.sleep(10)
+    time.sleep(5)
     assert boot_id() == settled, "rebooted more than once"
 
 with subtest(

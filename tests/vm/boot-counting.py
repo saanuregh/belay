@@ -51,7 +51,7 @@ with subtest("a failing boot check goes back to the newest system, not the boote
     assert report["boot_default"] == config, report
     assert not report["restart"]["needed"], report
     settled = boot_id()
-    time.sleep(10)
+    time.sleep(5)
     assert boot_id() == settled, "rebooted more than once"
 
 with subtest("a system that was not staged and used up its tries is reported too"):

@@ -264,7 +264,8 @@ with subtest(
         status, output = stc(good, action)
         assert status == 1 and "pending" in output, (action, status, output)
     assert current() == remote and profile() == remote, (current(), profile())
-    wait_for_running(steady, timeout=120)
+    bring_timer_near(3)
+    wait_for_running(steady, timeout=30)
     wait_until_settled()
     assert profile() == steady, profile()
 
