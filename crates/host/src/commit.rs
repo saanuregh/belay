@@ -201,6 +201,13 @@ pub fn rollback() -> Result<(Report, i32), Failure> {
         ));
     }
     if files.rollback.is_none() && state.refusal.is_none() {
+        let asked = dir.file("asked");
+        if files.decision.is_none()
+            && let Err(error) = std::fs::write(&asked, "")
+        {
+            // Only the report lacks it.
+            eprintln!("belay-host: {}", Error::io("write", &asked)(error));
+        }
         // Waits for the rollback; a rollback that fails leaves its unit failed, which the record
         // reports.
         let ran = systemd::capture(Command::new("systemctl").args([

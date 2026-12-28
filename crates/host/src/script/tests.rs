@@ -377,13 +377,18 @@ fn a_clock_step_does_not_end_the_lock_retry_early() {
     );
 }
 
+/// What a rollback did. Each step has its exit status and what it said on stderr.
+struct Ran {
+    claim: (Option<i32>, String),
+    run: (Option<i32>, String),
+    /// The files in the trial's directory.
+    left: Vec<String>,
+    record: String,
+}
+
 /// Runs a rendered rollback script in a scratch directory in place of `/run/belay/T`, with
 /// stand-ins for the programs that would touch the host. `prepare` breaks the directory first.
-/// Returns how `claim` and `run` ended, and the files `run` left.
-fn run_rollback(
-    name: &str,
-    prepare: fn(&std::path::Path),
-) -> ([(Option<i32>, String); 2], Vec<String>) {
+fn run_rollback(name: &str, prepare: fn(&std::path::Path)) -> Ran {
     use std::os::unix::fs::PermissionsExt;
 
     let scratch = std::env::temp_dir().join(format!("belay-{name}-{}", std::process::id()));
@@ -418,9 +423,13 @@ fn run_rollback(
             "PATH='/nix/store/old/sw/bin'",
             &format!("PATH={}:$PATH", bin.display()),
         );
-    let ran = ["claim", "run"].map(|step| {
+    // systemd was reloaded before `run`, so it does not name the timer again.
+    let timer = "belay-rollback-T-activation.timer";
+    let [claim, run] = [("claim", Some(timer)), ("run", None)].map(|(step, trigger)| {
         let output = std::process::Command::new("sh")
             .args(["-c", &script, "rollback.sh", step])
+            .env_remove("TRIGGER_UNIT")
+            .envs(trigger.map(|timer| ("TRIGGER_UNIT", timer)))
             .output()
             .expect("run sh");
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -433,16 +442,39 @@ fn run_rollback(
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     left.sort();
+    let record = std::fs::read_to_string(dir.join("rollback")).unwrap_or_default();
     std::fs::remove_dir_all(&scratch).unwrap();
-    assert!(activated, "the old system was not activated: {ran:?}");
-    (ran, left)
+    assert!(
+        activated,
+        "the old system was not activated: {claim:?} {run:?}"
+    );
+    Ran {
+        claim,
+        run,
+        left,
+        record,
+    }
+}
+
+#[test]
+fn the_rollback_record_says_what_began_it() {
+    let Ran { record, .. } = run_rollback("timer", |_| {});
+    assert!(
+        record.contains("\ntrigger=belay-rollback-T-activation.timer\n"),
+        "{record}"
+    );
+    assert!(!record.contains("asked"), "{record}");
+    let Ran { record, .. } = run_rollback("asked", |dir| {
+        std::fs::write(dir.join("asked"), "").unwrap();
+    });
+    assert!(record.contains("\nasked=yes\n"), "{record}");
 }
 
 #[test]
 fn the_rollback_runs_when_its_directory_cannot_be_written() {
     use std::os::unix::fs::PermissionsExt;
 
-    let ([claim, run], _) = run_rollback("read-only", |dir| {
+    let Ran { claim, run, .. } = run_rollback("read-only", |dir| {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     });
     assert_eq!(claim.0, Some(0), "{claim:?}");
@@ -452,7 +484,7 @@ fn the_rollback_runs_when_its_directory_cannot_be_written() {
 
 #[test]
 fn the_rollback_waits_for_the_lock_when_it_cannot_write_its_log() {
-    let ([_, run], _) = run_rollback("locked", |dir| {
+    let Ran { run, .. } = run_rollback("locked", |dir| {
         std::os::unix::fs::symlink("/dev/full", dir.join("rollback.log")).unwrap();
         std::fs::write(dir.with_file_name("bin").join("held"), "").unwrap();
     });
@@ -461,24 +493,32 @@ fn the_rollback_waits_for_the_lock_when_it_cannot_write_its_log() {
 
 #[test]
 fn the_rollback_runs_the_switch_again_when_its_output_does_not_fit() {
-    let ([claim, run], left) = run_rollback("full", |dir| {
+    let Ran {
+        claim, run, left, ..
+    } = run_rollback("full", |dir| {
         std::os::unix::fs::symlink("/dev/full", dir.join("rollback.log")).unwrap();
     });
     assert_eq!((claim.0, run.0), (Some(0), Some(0)), "{claim:?} {run:?}");
-    let kept = ["decision", "rollback", "rollback-started", "rollback.log"];
+    let kept = [
+        "decision",
+        "rollback",
+        "rollback-started",
+        "rollback.log",
+        "trigger",
+    ];
     assert_eq!(left, kept);
 }
 
 #[test]
 fn a_rollback_record_that_does_not_fit_is_not_put_in_place() {
-    let ([_, run], left) = run_rollback("no-record", |dir| {
+    let Ran { run, left, .. } = run_rollback("no-record", |dir| {
         std::os::unix::fs::symlink("/dev/full", dir.join("rollback.tmp")).unwrap();
         std::fs::write(dir.join("check-output.json"), "{}").unwrap();
     });
     assert_eq!(run.0, Some(0), "{run:?}");
     assert!(run.1.contains("cannot record"), "{run:?}");
     // Nor is `rollback-started` left, by which `stop-post` would take it for a killed one.
-    assert_eq!(left, ["decision"]);
+    assert_eq!(left, ["decision", "trigger"]);
 }
 
 #[test]
