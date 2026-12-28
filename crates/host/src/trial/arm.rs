@@ -16,6 +16,7 @@ use belay_protocol::{Phase, ResultKind, units};
 
 use super::profile::{generation_target, profile_points_at, profile_system};
 use super::{StartOptions, TrialDir, real_switch};
+use crate::tell::tell;
 use crate::{Failure, loader, systemd, worker};
 
 const GC_ROOTS: &str = "/nix/var/nix/gcroots/auto";
@@ -49,12 +50,16 @@ pub(super) fn arm(arm: Arm) -> Result<TrialDir, Failure> {
         return Err(Failure::before_change(error));
     }
     // The reply was lost, not the request: the worker may be activating the new system, and only the
-    // rollback brings the host back from there. The timer does it when this start fails too.
-    eprintln!(
+    // rollback brings the host back from there. The timer does it when this start fails too. The words come
+    // after it, because a terminal may hold them up.
+    let rolling_back = systemd::start_no_block(&units::rollback_service(id));
+    tell(format!(
         "belay-host: {error}; the worker of trial {id} may have started, so it is rolled back"
-    );
-    if let Err(error) = systemd::start_no_block(&units::rollback_service(id)) {
-        eprintln!("belay-host: {error}; the activation timer rolls it back");
+    ));
+    if let Err(error) = rolling_back {
+        tell(format!(
+            "belay-host: {error}; the activation timer rolls it back"
+        ));
     }
     Ok(dir)
 }
@@ -276,7 +281,7 @@ fn teardown_trial(dir: &TrialDir, best_effort: bool) -> Result<(), Error> {
     if let Err(error) = systemd::stop(&names)
         && !best_effort
     {
-        eprintln!("belay-host: {error}");
+        tell(format!("belay-host: {error}"));
     }
     let _ = systemd::capture(
         Command::new("systemctl")
