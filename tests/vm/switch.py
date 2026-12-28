@@ -164,7 +164,8 @@ with subtest("Ctrl-C goes back though the terminal takes no output"):
     expect_state(one, one)
 
 with subtest("a second Ctrl-C leaves a terminal that takes no output"):
-    machine.succeed("touch /tmp/hold-rollback")
+    # What earlier steps left, so that the link below is this one's.
+    machine.succeed("rm -rf /tmp/belay-*", "touch /tmp/hold-rollback")
     status, output = switch(
         slow,
         PASSWORD,
@@ -172,7 +173,8 @@ with subtest("a second Ctrl-C leaves a terminal that takes no output"):
         {"wait": "", "pause": 2, "send": CTRL_C},
     )
     assert status == 130, (status, output)
-    machine.succeed("rm /tmp/hold-rollback")
+    # The switch goes on, and the link keeps its system from garbage collection.
+    machine.succeed("test -L /tmp/belay-*/.belay/system", "rm /tmp/hold-rollback")
     wait_until_settled()
     expect_state(one, one)
 
