@@ -280,7 +280,13 @@ fn build(global: &Global, selection: &Selection) -> Result<i32> {
     let (reached, at_once) =
         reach_selected(global, selection, &OnDemand::new(&global.source))?.complete()?;
     let toplevels = build::evaluate(&global.source, &names(&reached));
-    let mut results = build::build_and_copy(&reached, toplevels, at_once, global.color);
+    let mut results = build::build_and_copy(
+        &reached,
+        toplevels,
+        at_once,
+        global.color,
+        global.verbose > 0,
+    );
     let mut failed = false;
     let rows: Vec<BuildRow> = reached
         .iter()

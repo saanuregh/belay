@@ -13,6 +13,7 @@ from harness import (
     awaiting_confirm,
     belay,
     hosts,
+    on_terminal,
     plan_rows,
 )
 
@@ -200,6 +201,34 @@ class Build(unittest.TestCase):
         for call in run.calls:
             if call["program"] == "nix" and "copy" in call["argv"]:
                 self.assertIn("ServerAliveCountMax=3", call["env"]["NIX_SSHOPTS"])
+
+    def test_builds_on_a_host_are_one_row_on_a_terminal(self):
+        log = (
+            "building '/nix/store/hash-etc.drv'...\n"
+            "warning: the cache is slow\n"
+            "building '/nix/store/hash-system.drv'...\n"
+        )
+
+        def build(*hosts_, options=(), **gw):
+            fixture = hosts(**{"gw.tail.example.net": {"build_log": log, **gw}})
+            return on_terminal("build", *hosts_, *options, fixture=fixture)
+
+        for selected in (["gw"], ["gw", "web-1"]):
+            run = build(*selected, build_delay=2)
+            self.assertEqual(run.code, 0, run.out)
+            self.assertIn("2 started", run.out)
+            self.assertIn("gw | warning: the cache is slow", run.out)
+            self.assertNotIn("gw | building", run.out)
+        run = build("gw", build_exit=1)
+        self.assertNotEqual(run.code, 0)
+        self.assertIn("gw | building '/nix/store/hash-etc.drv'", run.out)
+        self.assertEqual(run.out.count("the cache is slow"), 1)
+        run = build("gw", options=["-v"])
+        self.assertIn("gw | building '/nix/store/hash-system.drv'", run.out)
+        # A log has every line as it comes.
+        fixture = hosts(**{"gw.tail.example.net": {"build_log": log}})
+        run = belay("build", "gw", fixture=fixture)
+        self.assertIn("gw | building '/nix/store/hash-etc.drv'", run.err)
 
     def test_the_target_lane_copies_the_derivation_and_builds_there(self):
         run = belay("build", "gw")

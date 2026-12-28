@@ -7,7 +7,7 @@ use crate::drive::words::{not_passing, unclean};
 use crate::engine::restart_owed;
 use crate::error::{Error, Result};
 use crate::interrupt;
-use crate::restart::why;
+use crate::restart::summary;
 use crate::ui::{self, Palette};
 
 use super::generations::Profile;
@@ -197,7 +197,7 @@ fn rolled_back(trial: &TrialReport, profile: &Profile) -> Vec<String> {
 
 fn owed(report: &Report) -> String {
     match restart_owed(report) {
-        Some(owed) => format!("restart needed: {}", why(owed)),
+        Some(owed) => format!("restart needed: {}", summary(owed)),
         None => "no restart needed".into(),
     }
 }

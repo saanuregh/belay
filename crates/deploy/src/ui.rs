@@ -201,6 +201,27 @@ pub fn host_line(palette: Palette, mark: &str, host: &str, text: &str) -> String
     palette.marked(mark, &format!("{}: {text}", palette.bold(host)))
 }
 
+/// What is up with one host: a head line, then a row for each fact, with the labels in one column and the
+/// texts wrapped beside them.
+pub fn block(
+    palette: Palette,
+    mark: &str,
+    host: &str,
+    text: &str,
+    rows: &[(String, String)],
+) -> String {
+    let labels = rows.iter().map(|(label, _)| visible_len(label));
+    let column = labels.max().unwrap_or(0).max(8);
+    let width = terminal_width();
+    let mut out = palette.marked(mark, &format!("{} {text}", palette.bold(host)));
+    for (label, text) in rows {
+        let pad = " ".repeat(column - visible_len(label));
+        let text = wrap_indent(text, column + 7, width);
+        out.push_str(&format!("\n    {label}{pad}   {text}"));
+    }
+    out
+}
+
 /// `1 host`, `3 hosts`.
 pub fn counted(count: usize, noun: &str) -> String {
     let plural = if count == 1 { "" } else { "s" };

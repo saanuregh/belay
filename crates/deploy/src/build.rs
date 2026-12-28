@@ -5,10 +5,14 @@
 //! builds it on the host. A copy the host rejects for its signatures falls back to the target
 //! lane for that host, with the reason printed.
 
+mod progress;
+
 use std::collections::BTreeMap;
 use std::process::Command;
 
 use serde::Deserialize;
+
+use progress::Builds;
 
 use crate::child::{self, Output, Stderr};
 use crate::error::{Error, Result};
@@ -18,7 +22,7 @@ use crate::nix_ui;
 use crate::parallel;
 use crate::reach::{Reached, Side};
 use crate::ssh::{self, Connection, Target};
-use crate::ui::progress::{self, HostsStep, Step};
+use crate::ui::progress::{self as rows, HostsStep, Step};
 use crate::ui::{self, ColorMode, Palette, errln};
 
 /// What Nix prints when a store refuses a path for its signatures.
@@ -121,7 +125,7 @@ pub fn evaluate_known(source: &Source, names: &[String]) -> Known {
     let stderr = if chunks.len() > 1 {
         Stderr::Forward(None)
     } else {
-        progress::nix_stderr()
+        rows::nix_stderr()
     };
     let step = (!source.may_ask()).then(|| {
         Step::start(match names {
@@ -241,6 +245,7 @@ pub fn build_and_copy(
     evaluated: BTreeMap<String, Result<Toplevel>>,
     at_once: usize,
     color: ColorMode,
+    all_lines: bool,
 ) -> BTreeMap<String, Result<Built>> {
     let mut toplevels = BTreeMap::new();
     let mut results = BTreeMap::new();
@@ -263,31 +268,42 @@ pub fn build_and_copy(
     let (local, target): (Vec<&Reached>, Vec<&Reached>) =
         hosts().partition(|reached| reached.build.side == Side::Local);
     say_where(&local, &target, Palette::stderr(color));
+    // Use the live `rom` build graph only when the local lane owns stderr (no target builds
+    // interleaved on the same terminal).
+    let live_local = target.is_empty() && nix_ui::use_live_monitor(color);
+    // A login that may ask something needs the terminal to itself.
+    let builds = (at_once > 1 && !live_local)
+        .then(|| {
+            let here = (!local.is_empty()).then_some(None);
+            let on_hosts = target.iter().map(|on| Some(on.host.name.clone()));
+            Builds::start(here.into_iter().chain(on_hosts).collect(), all_lines)
+        })
+        .flatten();
     let lane = Lane {
         toplevels: &toplevels,
         nix_sshopts: &nix_sshopts,
         at_once,
         color,
-        // Use the live `rom` build graph only when the local lane owns stderr (no target builds
-        // interleaved on the same terminal).
-        live_local: target.is_empty() && nix_ui::use_live_monitor(color),
+        live_local,
+        builds: builds.as_ref(),
     };
-    let alone_on_target = local.is_empty() && !target.is_empty();
     std::thread::scope(|scope| {
-        let local = scope.spawn(|| lane.local(&local));
-        // Nix draws its own progress for the local lane.
-        let step = (alone_on_target && at_once > 1).then(|| {
-            let names = target.iter().map(|reached| reached.host.name.clone());
-            HostsStep::start("building on the hosts", "still building", names)
+        let local = scope.spawn(|| {
+            let built = lane.local(&local);
+            if let Some(builds) = lane.builds {
+                let ok = built.values().all(Result::is_ok);
+                builds.ended(None, if ok { "done" } else { "failed" });
+            }
+            built
         });
         let on_target = parallel::map(target, at_once, |reached| {
             let built = lane.on_target(reached, &reached.build.reason);
-            if let Some(step) = &step {
-                step.done(&reached.host.name);
+            if let Some(builds) = lane.builds {
+                let how = if built.is_ok() { "done" } else { "failed" };
+                builds.ended(Some(&reached.host.name), how);
             }
             (reached.host.name.clone(), built)
         });
-        drop(step);
         results.extend(on_target);
         results.extend(child::joined(local));
         results
@@ -336,6 +352,7 @@ struct Lane<'a> {
     at_once: usize,
     color: ColorMode,
     live_local: bool,
+    builds: Option<&'a Builds>,
 }
 
 impl Lane<'_> {
@@ -351,6 +368,23 @@ impl Lane<'_> {
             .args(&argv[1..])
             .env("NIX_SSHOPTS", self.nix_sshopts);
         child::capture(command, "nix", None, stderr)
+    }
+
+    /// Runs a `nix build` whose lines go into the row, or where there is none to `otherwise`.
+    fn build(
+        &self,
+        host: Option<&str>,
+        otherwise: Stderr,
+        run: impl FnOnce(Stderr) -> Result<Output>,
+    ) -> Result<Output> {
+        let Some(builds) = self.builds else {
+            return run(otherwise);
+        };
+        let output = builds.watch(host, run)?;
+        if !output.success() && !interrupt::interrupted() {
+            builds.explain(host, &output.stderr);
+        }
+        Ok(output)
     }
 
     /// One `nix build` for every local host, then a copy to each.
@@ -372,9 +406,13 @@ impl Lane<'_> {
                     .env("NIX_SSHOPTS", self.nix_sshopts);
                 nix_ui::run_monitored_nix(command, self.color)
             } else {
-                self.nix(&argv, Stderr::Inherit)
+                self.build(None, Stderr::Inherit, |stderr| self.nix(&argv, stderr))
             }
         });
+        if let Some(builds) = self.builds {
+            let ok = built.as_ref().is_ok_and(Output::success);
+            builds.ended(None, if ok { "copying" } else { "failed" });
+        }
         let why = match built {
             Ok(output) if output.success() => {
                 return self.copy_all(hosts, |name| {
@@ -477,12 +515,15 @@ impl Lane<'_> {
         }
         // A program that starts after belay was told to stop is not told again.
         interrupt::check()?;
-        let output = ssh::run_until_stopped(
-            &reached.target,
-            Connection::Shared,
-            &remote_build_command(&toplevel.drv),
-            Stderr::Forward((self.at_once > 1).then_some(name)),
-        )?;
+        let prefixed = Stderr::Forward((self.at_once > 1).then_some(name));
+        let output = self.build(Some(name), prefixed, |stderr| {
+            ssh::run_until_stopped(
+                &reached.target,
+                Connection::Shared,
+                &remote_build_command(&toplevel.drv),
+                stderr,
+            )
+        })?;
         if !output.success() {
             return Err(Error::failed(format!(
                 "building {name} on the host failed ({}); its messages are above",

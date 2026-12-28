@@ -31,6 +31,9 @@ First version.
 - `belay.lib.fakeHosts` tests hooks with the real belay against fake hosts.
 - `belay status` shows every machine in one table, the one belay runs on included; `belay plan` says which
   hosts a deploy would change.
+- The question before a restart says in short what changed and what a failed boot does. Its answer `a` also
+  restarts the later hosts of the run, except those that need a look first. On a terminal, builds on hosts
+  are one live row, and each failing check has a line of its own.
 - Local switch: `belay switch`, and `build` and `rollback` without a host or with its own name, act on the
   machine belay runs on, without SSH or `belaySettings`. Ctrl-C undoes the trial; a closed terminal does not.
   `belay.switch.before` commands run on the caller's terminal first, and `belay.deploy.enable = false`

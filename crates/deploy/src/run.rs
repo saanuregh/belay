@@ -336,7 +336,13 @@ fn build_all(
     if building.is_empty() {
         return;
     }
-    let mut results = build::build_and_copy(&building, toplevels, at_once, global.color);
+    let mut results = build::build_and_copy(
+        &building,
+        toplevels,
+        at_once,
+        global.color,
+        global.verbose > 0,
+    );
     for host in runs.iter_mut().filter(|host| host.settled.is_none()) {
         match results.remove(host.name()) {
             Some(Ok(built)) => {
@@ -378,6 +384,8 @@ fn drive_waves(
 ) {
     let out_palette = Palette::stdout(global.color);
     let mut failed_wave: Option<i64> = None;
+    let mut asking = restarts::Asking::new(options);
+    let spared: Vec<bool> = runs.iter().map(|host| asking.may_spare(host)).collect();
     let mut start = 0;
     while start < runs.len() {
         let wave = runs[start].reached.host.deploy.wave;
@@ -387,6 +395,7 @@ fn drive_waves(
                 .take_while(|host| host.reached.host.deploy.wave == wave)
                 .count();
         let hosts = &mut runs[start..end];
+        let first = start;
         start = end;
         if interrupt::interrupted() || (failed_wave.is_some() && !options.keep_going) {
             let why = match failed_wave {
@@ -400,8 +409,10 @@ fn drive_waves(
         } else {
             drive_wave(options, session, runner, hosts);
             let mut lost: Option<String> = None;
-            for host in hosts.iter_mut() {
-                restarts::restart_host(global, options, session, host, lost.as_deref());
+            for (index, host) in hosts.iter_mut().enumerate() {
+                let later = spared[first + index + 1..].contains(&true);
+                let lost_here = lost.as_deref();
+                restarts::restart_host(global, &mut asking, session, host, lost_here, later);
                 host.note_standing();
                 if host.restart == RestartStep::Failed && !options.keep_going {
                     lost = lost.or_else(|| Some(host.name().to_string()));
@@ -410,7 +421,7 @@ fn drive_waves(
             // From one moment for the whole wave: the hosts' services start side by side.
             let since = Instant::now();
             for host in hosts.iter_mut() {
-                restarts::settle_host(session, host, since);
+                restarts::settle_host(&mut asking, session, host, since);
                 finish_host_job(host);
             }
         }

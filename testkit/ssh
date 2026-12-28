@@ -8,7 +8,8 @@ null when `nix config show` fails), `engine` (null without belay-host, else `{"e
 `sudo` (`"nopasswd"` or the password `sudo --stdin` accepts), `sudo_error` (what sudo says instead of
 accepting any password), `unreachable`, `asks` (it only lets in a login that may ask), and `holds` (the seconds
 until somebody approves its first login, of which the fake waits four at most). Remote builds
-print the output path STUB_TOPLEVELS names for the derivation, after `build_delay` seconds.
+print `build_log` on stderr, then the output path STUB_TOPLEVELS names for the derivation, after
+`build_delay` seconds; `build_exit` fails them.
 
 A fake engine answers `…/bin/belay-host <command>` from the host's `trial` object: `start`,
 `confirm`, `rollback`, `restart` and `check` are `{"exit", "report"}` answers (or a list, one per call;
@@ -181,7 +182,10 @@ if command[:1] and command[0].endswith("/bin/belay-host"):
     answer(answers[min(count, len(answers) - 1)])
 
 if command[:1] == ["nix"] and "build" in command:
+    print(host.get("build_log", ""), end="", file=sys.stderr, flush=True)
     time.sleep(host.get("build_delay", 0))
+    if host.get("build_exit"):
+        sys.exit(host["build_exit"])
     print("\n".join(fleet.build(command)))
     sys.exit(0)
 if folder:

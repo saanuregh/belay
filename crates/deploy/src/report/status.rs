@@ -309,7 +309,7 @@ fn notes(report: &Report) -> Vec<(Condition, String)> {
         }
     }
     if let Some(owed) = restart_owed(report) {
-        note(RestartNeeded, &restart::why(owed));
+        note(RestartNeeded, &restart::summary(owed));
     }
     match report.boot_check.as_ref().map(|check| check.state) {
         Some(BootCheckState::Pending) => note(OnTrial, "boot check still running"),

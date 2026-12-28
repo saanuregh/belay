@@ -20,8 +20,8 @@ use crate::report::word;
 use crate::session::Session;
 use crate::ssh::{self, Connection};
 use crate::terminal;
-use crate::ui::errln;
 use crate::ui::progress::{self, HostJob};
+use crate::ui::{self, Palette, errln};
 
 /// How long past `bootCheck.timeout` the deployer waits for the boot check's verdict.
 const BOOT_CHECK_GRACE: u64 = 30;
@@ -118,51 +118,121 @@ fn falls_back(boot: Option<&BootReport>) -> bool {
     boot.is_some_and(|boot| boot.staged.is_some() && boot.protection != Protection::None)
 }
 
-/// Why the restart is needed, e.g. `kernel, unit held.service changed`.
+/// Services named in a short text about a restart; more are counted.
+const NAMED_SERVICES: usize = 3;
+
+/// Why the restart is needed, with every service, e.g. `kernel, unit held.service changed`.
 pub fn why(restart: &RestartReport) -> String {
+    said(restart, usize::MAX)
+}
+
+/// [`why`] with many services counted: `kernel, 9 services changed`. `belay status HOST` names them.
+pub fn summary(restart: &RestartReport) -> String {
+    said(restart, NAMED_SERVICES)
+}
+
+fn said(restart: &RestartReport, named: usize) -> String {
     // The engine gives this reason only on its own.
     if restart.reasons == [Reason::NotActivated] {
         return "the next system never ran".to_string();
     }
-    format!("{} changed", reasons(restart))
+    format!("{} changed", reasons(restart, named))
 }
 
-/// The restart reasons in words, e.g. `kernel, unit held.service`.
-fn reasons(restart: &RestartReport) -> String {
-    let words: Vec<String> = restart
-        .reasons
-        .iter()
-        .map(|reason| match reason {
-            Reason::Inhibitor { name } => format!("inhibitor {name}"),
-            Reason::Trigger { name } => format!("trigger {name}"),
-            Reason::Unit { name } => format!("unit {name}"),
-            Reason::Unknown => "unknown".to_string(),
-            other => serde_json::to_value(other)
-                .ok()
-                .and_then(|value| value.get("kind")?.as_str().map(str::to_string))
-                .unwrap_or_default(),
-        })
-        .collect();
+/// The restart reasons in words, the services last: by name, or counted when more than `named`.
+fn reasons(restart: &RestartReport, named: usize) -> String {
+    let mut words = Vec::new();
+    let mut units = Vec::new();
+    for reason in &restart.reasons {
+        match reason {
+            Reason::Unit { name } => units.push(format!("unit {name}")),
+            Reason::Inhibitor { name } => words.push(format!("inhibitor {name}")),
+            Reason::Trigger { name } => words.push(format!("trigger {name}")),
+            Reason::KernelModules => words.push("kernel modules".to_string()),
+            Reason::KernelParams => words.push("kernel parameters".to_string()),
+            Reason::Dtbs => words.push("device trees".to_string()),
+            Reason::InitInterface => words.push("init interface".to_string()),
+            Reason::ModuleOptions => words.push("module options".to_string()),
+            other @ (Reason::Kernel
+            | Reason::Initrd
+            | Reason::Firmware
+            | Reason::Fstab
+            | Reason::Crypttab
+            | Reason::NotActivated
+            | Reason::Unknown) => words.push(
+                serde_json::to_value(other)
+                    .ok()
+                    .and_then(|value| value.get("kind")?.as_str().map(str::to_string))
+                    .unwrap_or_else(|| "unknown".to_string()),
+            ),
+        }
+    }
+    if units.len() > named {
+        words.push(ui::counted(units.len(), "service"));
+    } else {
+        words.extend(units);
+    }
     words.join(", ")
 }
 
-/// Asks on the terminal whether to restart `host` now. No terminal, or Ctrl-C, means no.
-pub fn ask(host: &Host, report: &Report) -> bool {
+/// What the operator should know about the restart `report` says the host owes, on a terminal.
+pub fn block(palette: Palette, mark: &str, host: &str, text: &str, report: &Report) -> String {
+    let boot = report.boot.as_ref();
+    let mut rows = Vec::new();
+    if let Some(owed) = engine::restart_owed(report) {
+        rows.push(if owed.reasons == [Reason::NotActivated] {
+            ("why".to_string(), summary(owed))
+        } else {
+            ("changed".to_string(), reasons(owed, NAMED_SERVICES))
+        });
+    }
+    let label = if goes_back(boot) { "fallback" } else { "boot" };
+    rows.push((label.to_string(), protection_words(boot)));
+    ui::block(palette, mark, host, text, &rows)
+}
+
+/// Whether a failed boot goes back to the old system by itself.
+fn goes_back(boot: Option<&BootReport>) -> bool {
+    falls_back(boot) && unprotected(boot).is_none()
+}
+
+/// What the operator says to a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Yes,
+    No,
+    /// Yes, and to each later host that [`needs_no_question`].
+    All,
+}
+
+/// Whether [`Answer::All`] covers this host's restart: a failed boot goes back by itself, and the host has
+/// no `restart.message`, which is there to be read before the restart.
+pub fn needs_no_question(host: &Host, report: &Report) -> bool {
+    host.deploy.restart.message.is_none() && goes_back(report.boot.as_ref())
+}
+
+/// Asks on the terminal whether to restart `host` now. No terminal, or Ctrl-C, means no. With `offer_all`
+/// the answer may be for later hosts too.
+pub fn ask(host: &Host, report: &Report, offer_all: bool) -> Answer {
     if !terminal::present() {
-        return false;
+        return Answer::No;
     }
-    let mut lines = Vec::new();
-    if let Some(message) = &host.deploy.restart.message {
-        lines.push(message.clone());
+    let palette = progress::marks();
+    let message = host.deploy.restart.message.as_deref();
+    let message = message.map_or_else(String::new, |message| format!("{message}\n"));
+    let mark = palette.warn_mark();
+    let block = block(palette, &mark, &host.name, "needs a restart", report);
+    let choices = if offer_all {
+        "[y]es, [N]o, [a]ll that are protected:"
+    } else {
+        "[y/N]"
+    };
+    let question = format!("\n{message}{block}\n  Restart {} now? {choices}", host.name);
+    match terminal::answer(&question) {
+        Some(reply) if terminal::is(&reply, "yes") => Answer::Yes,
+        Some(reply) if offer_all && terminal::is(&reply, "all") => Answer::All,
+        _ => Answer::No,
     }
-    let why = engine::restart_owed(report).map_or_else(String::new, why);
-    lines.push(format!(
-        "{} needs a restart: {why}; {}.",
-        host.name,
-        protection_words(report.boot.as_ref())
-    ));
-    lines.push(format!("Restart {} now?", host.name));
-    terminal::yes(&lines.join("\n"))
 }
 
 /// Restarts the host with `<system>/bin/belay-host restart`, then waits for a new boot ID and

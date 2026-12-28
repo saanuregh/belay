@@ -284,7 +284,8 @@ belay --version                                print version and protocol number
   **`belay rollback --pick`** (`-p`) open interactive fuzzy pickers.
 - **Live progress and colours**: on a terminal belay shows what it waits for, and during a deploy every host with
   the time left until it rolls back. Colour only marks the outcome, so that everything reads on a dark and a
-  light background; tables fit the terminal's width. `NO_COLOR`, `CLICOLOR_FORCE`, `TERM=dumb`,
+  light background; tables fit the terminal's width. Builds on hosts are one row; a failed one shows all that
+  Nix said, and `-v` shows every line. `NO_COLOR`, `CLICOLOR_FORCE`, `TERM=dumb`,
   `CLX_NO_PROGRESS` and `--color auto|always|never` are respected. Piped output and `--json` stay plain.
 - **Typo hints & dynamic completions**: mistyped commands, flags, host names, and `@tags` suggest
   the closest match. Dynamic shell completions complete local generation numbers on
@@ -294,6 +295,11 @@ belay --version                                print version and protocol number
 
 `belay restart` restarts one host at a time. When a host cannot be reached or does not come back, it leaves
 the hosts after it alone; `--keep-going` goes on.
+
+With `restart.when = "ask"`, a deploy asks before each restart. The answer `a` also restarts the later hosts
+of that run without asking. A host is still asked about when a failed boot would not go back to the old
+system by itself, when it has a `restart.message`, or when a restart failed or a host's checks stayed down since that
+answer.
 
 `belay plan` says `none` under `change` when a deploy would find nothing to do on the host. It compares
 with the flake as it is, or with `requireCommitted` its last commit, without what `beforeBuild` hooks
