@@ -61,7 +61,7 @@ extern "C" fn on_signal(signal: libc::c_int) {
 
 /// Runs `leave`, which is to end belay, at the first Ctrl-C that comes a moment after another signal. It
 /// has a thread of its own, because every other may be waiting for a host. Where another program answers
-/// that Ctrl-C, belay ends with it, or runs `give_up` once nothing takes its output.
+/// that Ctrl-C, belay ends with it, or runs `give_up` once its stdout or stderr is stuck.
 pub fn on_second(
     leave: impl FnOnce() + Send + 'static,
     give_up: impl FnOnce() + Send + 'static,
