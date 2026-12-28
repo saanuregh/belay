@@ -4,6 +4,7 @@
 //! loaders.
 
 pub mod files;
+pub mod space;
 
 use std::collections::BTreeMap;
 use std::fs;

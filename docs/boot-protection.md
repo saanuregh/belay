@@ -91,6 +91,24 @@ system stays staged but unarmed: the default stays the old system, a warning say
 whether the one-time entry is armed, the proof lines (what the loader will start), boot warnings,
 the boot check state, and the next command to run.
 
+## Room on the boot partition
+
+Before anything changes, the engine compares what the new system boots with, its kernel, initrd and with
+extlinux its device trees, with the free space of the boot partition. Without enough room it refuses with
+`boot-space` (exit 3) and says how much is needed and how much can be used. A system whose files are there
+already needs none.
+
+- extlinux, GRUB and Limine get the new files before their installers delete old ones, so old ones do not
+  count as free. systemd-boot's installer first deletes the files of generations that leave the menu, so
+  those do.
+- belay refuses only when it is certain. With another loader, when it cannot read the partition, or when the new system
+  has another `efiSysMountPoint`, it goes on.
+- `--goal test` is not checked, because it installs no boot loader. With extlinux and GRUB only `/boot` is
+  looked at, and with systemd-boot only the EFI system partition, not `xbootldrMountPoint`. When you add
+  that one because the partition is full, deploy it without a new kernel.
+
+[Troubleshooting](troubleshooting.md#a-deploy-that-is-refused) says how to make room.
+
 ## The boot check
 
 `belay-boot-check.service` judges every boot once, with the booted system's own engine. Until

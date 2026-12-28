@@ -14,6 +14,27 @@ with subtest("auto resolves to the loader's one-time entry"):
     assert report["boot"].get("resolved_from") == "auto", report
     assert report["boot"].get("staged") is None, report
 
+# GRUB reads the kernels from the store here; `boot-space-grub` has a `/boot` of its own.
+if values["loader"] != "grub":
+    with subtest("a boot partition without room refuses before any change"):
+        new = candidates["initrd"]
+        before = (running(), profile(), boot_default())
+        machine.execute("dd if=/dev/zero of=/boot/belay-test-fill bs=1M; sync")
+        machine.succeed("truncate -s -1M /boot/belay-test-fill && sync")
+        for goal in ("switch", "boot"):
+            code, report = call(new, "start", "--confirm", "self", "--goal", goal)
+            refusal = report.get("refusal") or {}
+            assert code == 3 and refusal.get("reason") == "boot-space", (code, report)
+            assert "MiB" in refusal["output"] and report.get("trial") is None, report
+        machine.fail(f"{new}/bin/switch-to-configuration boot")
+        after = (running(), profile(), boot_default())
+        assert after == before and staged() is None, (after, staged())
+        # Only the configuration differs, so its files are there already.
+        config = candidates["config"]
+        code, report = call(config, "start", "--confirm", "remote", "--goal", "boot")
+        assert code == 0 and staged()["system"] == config, (code, report)
+        machine.succeed("rm /boot/belay-test-fill && sync")
+
 with subtest("goal boot stages a configuration-only change and owes a restart"):
     config = candidates["config"]
     code, report = call(config, "start", "--confirm", "remote", "--goal", "boot")

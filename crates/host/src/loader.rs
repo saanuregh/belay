@@ -15,15 +15,18 @@ use belay_host::restart::restart_reasons;
 use belay_protocol::{BootReport, Protection};
 
 mod adapters;
+mod space;
 mod staged;
 
 pub use adapters::{
     armed, clear, default_system, exhausted_entry, given_up, load_kexec, prove_default, rearm,
 };
+pub use space::shortage;
 pub use staged::{remove_staged, staged, write_staged};
 
 use adapters::{counted_entry, drop_exhausted_entry};
 
+use crate::Failure;
 use crate::systemd;
 use crate::trial::profile::{
     PROFILE, generation_target, newest_systems, parent_of, profile_points_at, profile_system,
@@ -287,11 +290,14 @@ fn finish(new: &str, boot: BootReport, boot_change: bool) -> Result<Kept, Error>
 /// The shim's `boot`: keeps a changed system for the next boot ([`keep`], staged when the
 /// protection defers) and returns the caller's exit status; `None` leaves a system that runs and
 /// boots next already to the real program.
-pub fn shim_boot(toplevel: &Path) -> Result<Option<i32>, Error> {
+pub fn shim_boot(toplevel: &Path) -> Result<Option<i32>, Failure> {
     let new = toplevel.to_string_lossy().into_owned();
     let target = profile_target(toplevel);
     if crate::trial::running()? == new && boots_next(&new, &target) {
         return Ok(None);
+    }
+    if let Some(why) = shortage(&new) {
+        return Err(Failure::Refused(why));
     }
     let kept = keep(
         &new,

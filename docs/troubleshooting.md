@@ -37,6 +37,28 @@ belay names the `belay doctor` that says how to fix what refused the hosts.
 - **A trial is in progress.** Wait for it, or settle it with `belay confirm HOST` or `belay rollback HOST`.
 - **An inhibitor.** NixOS refuses to replace something it cannot replace at run time, such as D-Bus. Use
   `belay deploy --goal boot HOST` and restart.
+- **The boot partition is too full** (`boot-space`). These steps leave only the running system on the host, and delete
+  all older generations. First make sure that the profile holds the running system, because `nixos-rebuild` and
+  other tools point it at the refused one:
+
+  ```sh
+  belay exec HOST --sudo -- sh -c 'nix-env -p /nix/var/nix/profiles/system --set "$(readlink -f /run/current-system)"'
+  belay status HOST
+  ```
+
+  Go on only when that shows `same` under `next boot` and no needed restart. Otherwise the running system has not booted
+  here, and must not become the only one. Then delete the others, and let the installer remove their files:
+
+  ```sh
+  belay exec HOST --sudo -- nix-env -p /nix/var/nix/profiles/system --delete-generations old
+  belay exec HOST --sudo -- /run/current-system/bin/switch-to-configuration boot
+  ```
+
+  When that fails because not a single byte is free, first delete what an interrupted copy left on the partition: files
+  whose names contain `.tmp`, in `/boot/nixos`, `/boot/kernels`, `/boot/limine/kernels` or `/boot/EFI/nixos`.
+
+  A lower `configurationLimit` of the boot loader keeps the partition from filling up again. Deploy it before the next
+  new kernel; 2 is the least that [boot protection](boot-protection.md#staging) works with.
 - **The login may not use sudo.** belay runs `sudo -k --stdin -- env -- …`, so the login needs a rule for `env`,
   or for all commands.
 - **The host does not accept builds from here.** belay then builds on the host. To build here, use a root login,
