@@ -1,13 +1,15 @@
 """Runs a command on a pseudo-terminal of its own, inside the VM. The argument is JSON: `argv`, and
-`steps`, each a regex to wait for and what to do then, after a `pause` in seconds: `send` text, send a `signal` to the command,
-or `close` the terminal. `term` is its type, a common one by default. Prints JSON: the exit `status`, or
-null for a closed terminal, and the `output` without its styles."""
+`steps`, each a regex to wait for and what to do then, after a `pause` in seconds: `send` text, send a
+`signal` to the command, or `close` the terminal. With `stall` the terminal takes no output from then on.
+`term` is its type, a common one by default. Prints JSON: the exit `status`, or null for a closed terminal,
+and the `output` without its styles."""
 
 import json
 import os
 import re
 import signal
 import sys
+import termios
 import time
 
 import pexpect
@@ -29,6 +31,10 @@ try:
         child.expect(step["wait"])
         output += child.before + child.after
         time.sleep(step.get("pause", 0))
+        if step.get("stall"):
+            stalled = os.open(os.ptsname(child.child_fd), os.O_RDWR | os.O_NOCTTY)
+            termios.tcflow(stalled, termios.TCOOFF)
+            os.close(stalled)
         if "send" in step:
             child.send(step["send"])
         elif "signal" in step:

@@ -17,6 +17,7 @@ pub use block::{Value, block, facts};
 pub(crate) use notice::notice;
 
 use std::io::IsTerminal;
+use std::sync::mpsc::channel;
 use std::time::{Duration, SystemTime};
 
 use comfy_table::{Cell, ColumnConstraint, ContentArrangement, Table, presets};
@@ -198,6 +199,20 @@ pub fn host_line(palette: Palette, mark: &str, host: &str, text: &str) -> String
 pub fn counted(count: usize, noun: &str) -> String {
     let plural = if count == 1 { "" } else { "s" };
     format!("{count} {noun}{plural}")
+}
+
+/// How long belay waits for its terminal where something else matters more.
+pub const PATIENCE: Duration = Duration::from_secs(1);
+
+/// Runs `write`, which writes to the terminal, but does not wait for it longer than a moment. A terminal
+/// that Ctrl-S or a stalled connection holds up shows it when it goes on, if belay still runs then.
+pub fn patiently(write: impl FnOnce() + Send + 'static) {
+    let (done, written) = channel();
+    std::thread::spawn(move || {
+        write();
+        let _ = done.send(());
+    });
+    let _ = written.recv_timeout(PATIENCE);
 }
 
 /// Prints `text` to stdout without panicking if the downstream pipe (`head`, `less`, …) closed.

@@ -15,6 +15,7 @@ use belay_protocol::exit;
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 
 use crate::error::{Error, Result};
+use crate::ui::PATIENCE;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
@@ -59,17 +60,28 @@ extern "C" fn on_signal(signal: libc::c_int) {
 }
 
 /// Runs `leave`, which is to end belay, at the first Ctrl-C that comes a moment after another signal. It
-/// has a thread of its own, because every other may be waiting for a host.
-pub fn on_second(leave: impl FnOnce() + Send + 'static) -> Result<()> {
+/// has a thread of its own, because every other may be waiting for a host. Where another program answers
+/// that Ctrl-C, belay ends with it, or runs `give_up` once its terminal takes no output.
+pub fn on_second(
+    leave: impl FnOnce() + Send + 'static,
+    give_up: impl FnOnce() + Send + 'static,
+) -> Result<()> {
     let failed = |source: std::io::Error| Error::failed("cannot handle Ctrl-C").with_source(source);
     let (mut woken, wake) = std::io::pipe().map_err(failed)?;
     std::thread::Builder::new()
         .spawn(move || {
             // The signals are for the threads whose reads they end, such as the password prompt's.
             let _ = SigSet::all().thread_block();
-            if wait_for_byte(&mut woken) && !ELSEWHERE.load(Ordering::SeqCst) {
-                leave();
+            if !wait_for_byte(&mut woken) {
+                return;
             }
+            if !ELSEWHERE.load(Ordering::SeqCst) {
+                return leave();
+            }
+            while terminal_takes_output(PATIENCE) {
+                std::thread::sleep(PATIENCE);
+            }
+            give_up();
         })
         .map_err(failed)?;
     WAKE.store(wake.into_raw_fd(), Ordering::SeqCst);
@@ -121,24 +133,29 @@ pub fn restore_ctrl_c() {
 /// The terminal's cursor, which live rows hide.
 const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
 
-/// Ends belay as the signal does by default, with the cursor back when the terminal takes it at once. One
-/// that Ctrl-S or a stalled SSH connection holds up does not.
-extern "C" fn on_end(signal: libc::c_int) {
-    let drawing = crate::ui::progress::is_active();
+/// Whether stderr takes output, now or `within` that time. Safe in a signal handler.
+fn terminal_takes_output(within: Duration) -> bool {
     let mut terminal = libc::pollfd {
         fd: libc::STDERR_FILENO,
         events: libc::POLLOUT,
         revents: 0,
     };
-    // SAFETY: `signal`, `poll`, `write` and `raise` are async-signal-safe, and `terminal` is one valid
-    // pollfd. This thread holds the signal back until this returns.
+    let within = libc::c_int::try_from(within.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `terminal` is one valid pollfd.
+    let ready = unsafe { libc::poll(&raw mut terminal, 1, within) };
+    ready == 1 && terminal.revents & libc::POLLOUT != 0
+}
+
+/// Ends belay as the signal does by default, with the cursor back when the terminal takes it at once. One
+/// that Ctrl-S or a stalled SSH connection holds up does not.
+extern "C" fn on_end(signal: libc::c_int) {
+    let drawing = crate::ui::progress::is_active();
+    // SAFETY: `signal`, `poll`, `write` and `raise` are async-signal-safe. This thread holds the signal back
+    // until this returns.
     unsafe {
         // First, so that another signal ends belay should the write wait after all.
         libc::signal(signal, libc::SIG_DFL);
-        if drawing
-            && libc::poll(&raw mut terminal, 1, 0) == 1
-            && terminal.revents & libc::POLLOUT != 0
-        {
+        if drawing && terminal_takes_output(Duration::ZERO) {
             libc::write(
                 libc::STDERR_FILENO,
                 SHOW_CURSOR.as_ptr().cast(),

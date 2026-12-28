@@ -346,10 +346,11 @@ fn wait(engine: &Engine, undoes: bool) -> Result<Option<Ran>, Error> {
             }
             if undoes && undoing.is_none() && INTERRUPTED.load(Ordering::SeqCst) {
                 undoing = Some(Instant::now());
+                // Before the line, which a terminal may hold up while the trial goes on and is kept.
+                engine.roll_back()?;
                 say(
                     "belay: interrupted; going back to the old system; Ctrl-C again leaves at once",
                 );
-                engine.roll_back()?;
             }
             if undoing.is_some_and(|since| since.elapsed() >= SAME_PRESS) {
                 UNDOING.store(true, Ordering::SeqCst);

@@ -18,12 +18,11 @@ def as_ops(command):
     return f"su - ops -c {shlex.quote(command)}"
 
 
-def terminal(arguments, *steps, **options):
-    """Runs belay as ops on a terminal; returns its exit status and output."""
+def terminal(arguments, *steps, root=False, **options):
+    """Runs belay as ops, or as root, on a terminal; returns its exit status and output."""
     job = json.dumps({"argv": ["belay", *arguments], "steps": list(steps), **options})
-    printed = machine.succeed(
-        as_ops(f"python3 {values['terminal']} {shlex.quote(job)}")
-    )
+    command = f"python3 {values['terminal']} {shlex.quote(job)}"
+    printed = machine.succeed(command if root else as_ops(command))
     result = json.loads(printed.splitlines()[-1])
     print(result["output"])
     return result["status"], result["output"]
