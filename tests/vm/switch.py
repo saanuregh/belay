@@ -122,6 +122,15 @@ with subtest("Ctrl-C during the activation goes back to the old system"):
     expect_state(one, one)
     wait_until_settled()
 
+with subtest("Ctrl-C while a check does not pass is the only cause"):
+    status, output = switch(unready, PASSWORD, {"wait": "checking 0/1", "send": CTRL_C})
+    assert status == 130, (status, output)
+    ending = output[output.index("stopped: generation") :]
+    assert "never" not in ending and "why" not in ending, output
+    assert last_trial()["rollback"]["cause"] == "request", last_trial()
+    expect_state(one, one)
+    wait_until_settled()
+
 with subtest("a second Ctrl-C leaves at once, and the rollback goes on"):
     machine.succeed("touch /tmp/hold-rollback")
     status, output = switch(

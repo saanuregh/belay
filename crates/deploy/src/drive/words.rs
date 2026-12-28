@@ -44,6 +44,9 @@ fn pending(checks: &[CheckReport]) -> impl Iterator<Item = &CheckReport> {
         .filter(|check| check.state != CheckStatus::Passed)
 }
 
+/// Why a trial was rolled back that belay itself did not end.
+pub const ASKED_FOR: &str = "someone asked for it, for example with `belay rollback`";
+
 /// The checks that have not passed, each with what it said.
 pub fn not_passing(checks: &[CheckReport]) -> Vec<String> {
     pending(checks)

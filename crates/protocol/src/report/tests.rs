@@ -225,6 +225,7 @@ fn full_report() {
                 clean: false,
                 exit: Some(4),
                 failed_units: vec!["x.service".into()],
+                cause: Some(RollbackCause::TimeLimit),
             }),
             confirm_exit: Some(4),
             message: Some("m".into()),
@@ -263,7 +264,7 @@ fn full_report() {
         concat!(
             r#"{"protocol":1,"engine":"0.1.0","result":"started","boot_id":"b","running":"/nix/store/r","booted":"/nix/store/b","boot_default":"/nix/store/b","#,
             r#""trial":{"id":"20261221T101500Z","phase":"awaiting-confirm","goal":"switch","confirm":"remote","old":"/nix/store/o","new":"/nix/store/n","seconds_left":142,"stable_for":9,"#,
-            r#""checks":[{"name":"router","unit":"router-health.service","state":"passed"}],"rollback":{"clean":false,"exit":4,"failed_units":["x.service"]},"confirm_exit":4,"message":"m"},"#,
+            r#""checks":[{"name":"router","unit":"router-health.service","state":"passed"}],"rollback":{"clean":false,"exit":4,"failed_units":["x.service"],"cause":"time-limit"},"confirm_exit":4,"message":"m"},"#,
             r#""boot":{"protection":"oneshot","resolved_from":"auto","armed":true,"proof":["p"],"warnings":[]},"#,
             r#""boot_check":{"state":"none","checks":[]},"failed_units":["x.service"],"#,
             r#""restart":{"needed":true,"reasons":[{"kind":"kernel"},{"kind":"unit","name":"held.service"}]},"#,

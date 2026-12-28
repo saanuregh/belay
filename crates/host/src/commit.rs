@@ -9,7 +9,7 @@ use belay_host::boot;
 use belay_host::config::BelayConfig;
 use belay_host::outcome::{self, ConfirmRecord};
 use belay_host::state::TrialState;
-use belay_protocol::{DecisionLink, Goal, Phase, Report, exit, units};
+use belay_protocol::{DecisionLink, Goal, Phase, Report, RollbackCause, exit, units};
 
 use crate::trial::TrialDir;
 use crate::{Failure, report, worker};
@@ -159,10 +159,14 @@ pub fn confirm(id: &str) -> Result<(Report, i32), Failure> {
     wait_while_activating(&units::trial_service(id), Some(WORKER_GRACE));
     let mut report = report::trial(&dir, &state, &files)?;
     if rolled_back && let Some(trial) = report.trial.as_mut() {
-        trial.message = Some(format!(
-            "the rollback already ran, so {} was not kept",
-            state.new
-        ));
+        let late = format!("the rollback already ran, so {} was not kept", state.new);
+        // What the trial said before a request, or a refusal, is not why.
+        let cause = trial.rollback.as_ref().and_then(|back| back.cause);
+        let says_why = cause.is_some_and(|cause| cause != RollbackCause::Request);
+        trial.message = Some(match trial.message.take().filter(|_| says_why) {
+            Some(why) => format!("{late}: {why}"),
+            None => late,
+        });
     }
     Ok((report, outcome::exit_status(&state, &files)))
 }

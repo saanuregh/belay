@@ -444,11 +444,15 @@ def engine(host, statuses=("awaiting-confirm",), restart=None, boot=None, **extr
     return fake
 
 
-def rolled_back(host, clean=True):
+def rolled_back(host, clean=True, cause=None, **extra):
+    """`cause` is absent from the answer of an older engine; `extra` is more of the trial."""
     rollback = {"clean": clean, "exit": 0 if clean else 4, "failed_units": []}
+    if cause:
+        rollback["cause"] = cause
+    ended = trial(host, "rolled-back", seconds_left=None, rollback=rollback, **extra)
     return answer(
         1 if clean else 4,
-        trial=trial(host, "rolled-back", seconds_left=None, rollback=rollback),
+        trial=ended,
         boot_default="/nix/store/r",
     )
 

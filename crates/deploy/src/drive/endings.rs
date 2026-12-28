@@ -1,6 +1,6 @@
 //! How a trial ended, from the host's last report.
 
-use belay_protocol::{CheckReport, RefusalReason, Report, exit};
+use belay_protocol::{CheckReport, RefusalReason, Report, RollbackCause, exit};
 
 use super::{Driven, words};
 use crate::engine::Answer;
@@ -59,19 +59,31 @@ pub(super) fn rolled_back(
         return Driven::new(Outcome::Refused, "refused", Some(report), details);
     }
     let trial = report.trial.as_ref();
-    let checks = match trial.map(words::pending_checks) {
-        Some(now) if !now.is_empty() => now,
-        _ => not_passing.to_vec(),
-    };
+    let rollback = trial.and_then(|trial| trial.rollback.as_ref());
+    let cause = rollback.and_then(|back| back.cause);
     let from_here = failure.is_some();
     let mut causes: Vec<String> = failure.into_iter().collect();
-    causes.extend(checks.iter().map(words::failed_check));
-    // The engine's words, unless they only name the checks again.
-    causes.extend(
-        trial
-            .and_then(|trial| trial.message.clone())
-            .filter(|message| !checks.iter().any(|check| message.contains(&check.name))),
-    );
+    let mut checks = Vec::new();
+    if cause == Some(RollbackCause::Request) {
+        // Not by this belay, or the run would have ended as interrupted.
+        causes.push(words::ASKED_FOR.to_string());
+    } else {
+        checks = match trial.map(words::pending_checks) {
+            Some(now) if !now.is_empty() => now,
+            _ => not_passing.to_vec(),
+        };
+        causes.extend(checks.iter().map(words::failed_check));
+        // The engine's words, unless they only name the checks again.
+        let more = matches!(
+            cause,
+            Some(RollbackCause::TimeLimit | RollbackCause::WorkerDied)
+        );
+        causes.extend(
+            trial
+                .and_then(|trial| trial.message.clone())
+                .filter(|said| more || !checks.iter().any(|check| said.contains(&check.name))),
+        );
+    }
     if causes.is_empty() {
         causes.push("the trial failed".to_string());
     }
@@ -86,7 +98,6 @@ pub(super) fn rolled_back(
         "{}; data changed during the trial stays",
         words::state(&report)
     );
-    let rollback = trial.and_then(|trial| trial.rollback.as_ref());
     if rollback.is_some_and(|rollback| rollback.clean) {
         causes.push(state);
         return Driven::new(Outcome::RolledBack, "rolled-back", Some(report), causes).look(look);

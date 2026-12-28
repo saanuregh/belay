@@ -8,7 +8,8 @@ First version.
   anything changes until the trial is decided, health checks declared in Nix (units, scripts and URLs) judged over a stability
   window, host hooks, a rollback that needs neither the engine nor the new closure, and a reboot
   when the rollback itself fails. When the process that watches a trial dies, the host rolls back at once
-  instead of waiting for the timer. A oneshot check's unit is not left running or failed when a
+  instead of waiting for the timer. The report says what began a rollback: a request, a time limit, the trial itself or the
+  death of that process. A oneshot check's unit is not left running or failed when a
   trial, a boot check or `belay-host check` ends.
 - Boot protection: systemd-boot boot counting, one-time entries for systemd-boot, Limine and
   GRUB, opt-in kexec. A system with new boot inputs, or kept for the next boot, is staged and
@@ -22,7 +23,7 @@ First version.
   `BELAY_SESSION`, NDJSON output. A host's addresses are tried in order until SSH connects. A
   login that a server holds open for an approval elsewhere, such as Tailscale SSH's check, is waited for. What
   the health checks say, a passing check's warning included, is shown during the trial, and a
-  rollback names the checks that had not passed. A second Ctrl-C leaves at once and names the hosts that are not decided yet.
+  rollback that nobody asked for names the checks that had not passed. A second Ctrl-C leaves at once and names the hosts that are not decided yet.
 - A check with `required = false` never rolls back a trial or a boot: the deploy command waits for it
   after the new system is kept, and warns. `belay-host check --json` reports every check.
 - Operator settings are the flake output `belaySettings.<system>`, made by `belay.lib.mkSettings` and

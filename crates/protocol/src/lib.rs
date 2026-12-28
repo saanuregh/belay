@@ -14,7 +14,7 @@ pub mod units;
 pub use report::{
     BootCheckReport, BootCheckState, BootReport, CheckReport, CheckStatus, ConfirmMode,
     DecisionLink, Goal, Phase, Protection, Reason, Refusal, RefusalReason, Report, RestartReport,
-    ResultKind, RollbackReport, TrialReport,
+    ResultKind, RollbackCause, RollbackReport, TrialReport,
 };
 
 /// The protocol version this build speaks. Fields are only added within a version.

@@ -51,6 +51,7 @@ with subtest("confirm refuses once the rollback has run"):
         report,
     )
     assert report["trial"]["rollback"]["clean"] is True, report
+    assert report["trial"]["rollback"]["cause"] == "request", report
     assert profile() == good, profile()
     machine.succeed("grep -qx rolled-back /run/belay-test/after-rollback")
     wait_until_settled()
@@ -64,6 +65,7 @@ with subtest("an unhealthy trial is rolled back"):
         "clean": True,
         "exit": 0,
         "failed_units": [],
+        "cause": "trial",
     }, report
     # A rollback request afterwards changes nothing.
     status, report = call(broken, "rollback")
@@ -95,6 +97,8 @@ with subtest("a trial nobody confirms reverts when its timer fires"):
     assert status == 0 and report["trial"]["phase"] == "rolled-back", (status, report)
     assert report["trial"]["decision"] == "rolling-back", report
     assert report["trial"]["rollback"]["clean"] is True, report
+    assert report["trial"]["rollback"]["cause"] == "time-limit", report
+    assert report["trial"]["message"] == "nobody confirmed it in time", report
 
 with subtest("a start after a timer rollback arms normally"):
     machine.sleep(1)
@@ -160,6 +164,8 @@ with subtest("an activation that hangs is rolled back at the activation timeout"
     machine.succeed("systemctl stop planted-reloads.service")
     report = settle(slow, 1, "rolled-back")
     assert report["trial"]["rollback"]["clean"] is True, report
+    assert report["trial"]["rollback"]["cause"] == "time-limit", report
+    assert "activation took longer" in report["trial"]["message"], report
     assert current() == before, current()
     machine.fail("systemctl is-active slow-start.service")
     machine.fail(f"systemctl is-active belay-trial-{trial['id']}.service")

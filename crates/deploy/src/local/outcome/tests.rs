@@ -170,19 +170,68 @@ fn a_rollback_on_a_terminal_starts_with_the_cause() {
         on_a_terminal(130, &report, &lines, &attempt(DeployGoal::Switch)),
         "* stopped: generation 1 runs again"
     );
-    // The activation took too long, so the way back had begun before the Ctrl-C.
-    let mut late = Activation::default();
-    late.back_first = true;
-    let trial = report.trial.as_ref().unwrap();
-    assert_eq!(
-        shown(&rolled_back(130, trial, Some(&late), &profile())),
-        "* rolled back: generation 1 runs again\n    \
-             full log   sudo journalctl -u belay-trial-T -u belay-rollback-T"
-    );
+}
+
+/// Rolled back for `cause`, with a check that had not passed.
+fn rolled_back_for(cause: &str, extra: &str) -> Report {
+    trial(
+        "rolled-back",
+        &format!(
+            r#","rollback":{{"clean":true,"cause":"{cause}"}},"checks":[{{"name":"api","unit":"a",
+               "state":"pending","message":"HTTP 503"}}]{extra}"#
+        ),
+    )
 }
 
 #[test]
-fn checks_that_did_not_pass_are_no_cause_unless_the_trial_says_so() {
+fn a_rollback_that_someone_asked_for_has_no_other_cause() {
+    // The activation did not get to its end, which is no failure then.
+    let lines = ["activating the configuration..."];
+    let asked = rolled_back_for("request", "");
+    let ending = |code| on_a_terminal(code, &asked, &lines, &attempt(DeployGoal::Switch));
+    assert_eq!(ending(130), "* stopped: generation 1 runs again");
+    let log = "full log        sudo journalctl -u belay-trial-T -u belay-rollback-T";
+    // From another terminal.
+    assert_eq!(
+        ending(1),
+        format!(
+            "* rolled back: generation 1 runs again\n    \
+                 why             someone asked for it, for example with `belay rollback`\n    \
+                 {log}\n    \
+                 without belay   {WAY_OUT}"
+        )
+    );
+    let undone = rolled_back(0, asked.trial.as_ref().unwrap(), None, &profile(), true);
+    assert_eq!(
+        undone.log,
+        ["rolled back: generation 1 (NixOS 26.11) runs again"]
+    );
+    let mut unclean = asked.clone();
+    let back = unclean.trial.as_mut().unwrap().rollback.as_mut().unwrap();
+    back.clean = false;
+    let text = on_a_terminal(4, &unclean, &lines, &attempt(DeployGoal::Switch));
+    assert!(text.contains("did not finish cleanly"), "{text}");
+    assert!(text.contains("someone asked for it"), "{text}");
+}
+
+#[test]
+fn a_time_limit_is_the_cause_whoever_pressed_ctrl_c_after_it() {
+    let late = rolled_back_for(
+        "time-limit",
+        r#","message":"the checks did not pass in time""#,
+    );
+    for code in [1, 130] {
+        let text = on_a_terminal(code, &late, &[], &attempt(DeployGoal::Switch));
+        assert!(text.starts_with("* rolled back: generation 1"), "{text}");
+        assert!(
+            text.contains("the checks did not pass in time; api: HTTP 503"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn an_engine_that_names_no_cause_leaves_it_open() {
     let report = trial(
         "rolled-back",
         r#","rollback":{"clean":true},"checks":[{"name":"api","unit":"a","state":"pending",
@@ -198,7 +247,7 @@ fn checks_that_did_not_pass_are_no_cause_unless_the_trial_says_so() {
         expected
     );
     // `belay rollback` of a switch that still runs.
-    let undone = rolled_back(0, report.trial.as_ref().unwrap(), None, &profile());
+    let undone = rolled_back(0, report.trial.as_ref().unwrap(), None, &profile(), true);
     assert_eq!(shown(&undone), expected);
     assert_eq!(
         undone.log.join("\n"),

@@ -278,6 +278,8 @@ rec {
               ExecStart = "${pkgs.coreutils}/bin/false";
             };
           };
+          # Its check never passes, so its trial waits until someone or the timer ends it.
+          unready.configuration.belay.checks.never.script = "false";
           no-engine.configuration.belay.enable = lib.mkForce false;
           inhibited.configuration.system.switch.inhibitors.critical = lib.mkForce "b";
           init-interface.configuration.system.systemBuilderCommands = lib.mkAfter ''

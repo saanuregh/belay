@@ -115,7 +115,7 @@ pub fn trial(dir: &TrialDir, state: &TrialState, files: &TrialFiles) -> Result<R
         stable_for: stable,
         decision: files.decision,
         checks,
-        rollback: files.rollback.as_ref().map(|record| record.report()),
+        rollback: files.rollback.as_ref().map(|record| record.report(state)),
         confirm_exit: files.confirm.as_ref().map(|record| record.exit),
         message: outcome::message(state, files),
     });

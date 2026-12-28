@@ -121,6 +121,8 @@ with subtest(
     assert recheck_state() == "inactive", recheck_state()
     status, report = call(base, "status")
     assert RECHECK not in report["failed_units"], report
+    assert report["trial"]["rollback"]["cause"] == "time-limit", report
+    assert report["trial"]["message"] == "the checks did not pass in time", report
     machine.succeed("echo 0 >/run/recheck-failures")
 
 with subtest("a rollback ends the check it interrupts and leaves it not failed"):

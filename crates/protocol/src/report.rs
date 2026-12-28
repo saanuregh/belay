@@ -164,6 +164,24 @@ pub struct RollbackReport {
     pub exit: Option<i32>,
     #[serde(default)]
     pub failed_units: Vec<String>,
+    /// What began it; absent when the engine does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<RollbackCause>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RollbackCause {
+    /// Someone asked for it: `belay rollback`, or a Ctrl-C.
+    Request,
+    /// The activation, the checks or the confirm took too long.
+    TimeLimit,
+    /// The trial itself: its activation, a check or a unit failed.
+    Trial,
+    /// The process that ran the trial died.
+    WorkerDied,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

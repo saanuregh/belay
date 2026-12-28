@@ -4,11 +4,12 @@
 //! activation's own lines, which were printed as they came.
 
 use belay_protocol::{
-    Phase, RefusalReason, Report, RestartReport, ResultKind, TrialReport, exit, units,
+    Phase, RefusalReason, Report, RestartReport, ResultKind, RollbackCause, TrialReport, exit,
+    units,
 };
 
 use crate::cli::DeployGoal;
-use crate::drive::words::{not_passing, unclean};
+use crate::drive::words::{ASKED_FOR, not_passing, unclean};
 use crate::engine::restart_owed;
 use crate::error::{Error, Result};
 use crate::interrupt;
@@ -131,7 +132,7 @@ pub fn tell_undone(ran: &Ran, profile: &Profile, palette: Palette) -> Result<i32
     let clean = trial.rollback.as_ref().is_some_and(|back| back.clean);
     let told = if trial.phase == Phase::RolledBack {
         let code = if clean { exit::OK } else { ran.code };
-        rolled_back(code, trial, ran.activation.as_ref(), profile)
+        rolled_back(code, trial, ran.activation.as_ref(), profile, true)
     } else {
         Told::new(
             ran.code,
@@ -240,8 +241,9 @@ fn verdict(
     match trial.phase {
         Phase::Confirmed => kept(code, report, trial, activation, attempt, profile, before),
         Phase::RolledBack => {
-            let mut told = rolled_back(code, trial, activation, profile);
-            if code != exit::INTERRUPTED {
+            let here = code == exit::INTERRUPTED;
+            let mut told = rolled_back(code, trial, activation, profile, here);
+            if !here {
                 told.log.push(format!(
                     "to switch anyway, without belay:\n  {}",
                     attempt.way_out
@@ -375,22 +377,27 @@ fn go_back(told: &mut Told, label: &str, before: Option<u64>) {
     );
 }
 
+/// `here` is whether this run of belay asked for it too.
 fn rolled_back(
     code: i32,
     trial: &TrialReport,
     activation: Option<&Activation>,
     profile: &Profile,
+    here: bool,
 ) -> Told {
     let old = profile.name(&trial.old);
     let short = profile.short(&trial.old);
     let clean = trial.rollback.as_ref().is_some_and(|back| back.clean);
+    let cause = trial.rollback.as_ref().and_then(|back| back.cause);
+    let asked = cause == Some(RollbackCause::Request);
     let checks = not_passing(&trial.checks);
-    // The report does not say who asked for the rollback. With a message the trial most likely decided it by
-    // itself, before the Ctrl-C, and with checks that did not pass the time may have been up.
     let stopped = code == exit::INTERRUPTED
-        && trial.message.is_none()
-        && checks.is_empty()
-        && !activation.is_some_and(|activation| activation.back_first);
+        && match cause {
+            // An engine that does not say. With a message the trial most likely decided it by itself, before
+            // the Ctrl-C, and with checks that did not pass the time may have been up.
+            None | Some(RollbackCause::Unknown) => trial.message.is_none() && checks.is_empty(),
+            Some(_) => asked,
+        };
     let mut told = if clean {
         let how = if stopped { "stopped" } else { "rolled back" };
         Told::new(code, format!("rolled back: {old} runs again"))
@@ -402,15 +409,22 @@ fn rolled_back(
         told.words("should run", &old);
         told
     };
-    // Without a message, someone may have ended it before the checks could pass.
-    let label = if trial.message.is_some() {
-        "why"
+    if asked {
+        // What the trial said until then is not the cause.
+        if !here {
+            told.swallowed(vec![("why".to_string(), ASKED_FOR.to_string())]);
+        }
     } else {
-        "not passing"
-    };
-    let facts: Vec<String> = trial.message.iter().cloned().chain(checks).collect();
-    if !facts.is_empty() {
-        told.swallowed(vec![(label.to_string(), facts.join("; "))]);
+        // Without a message, someone may have ended it before the checks could pass.
+        let label = if trial.message.is_some() {
+            "why"
+        } else {
+            "not passing"
+        };
+        let facts: Vec<String> = trial.message.iter().cloned().chain(checks).collect();
+        if !facts.is_empty() {
+            told.swallowed(vec![(label.to_string(), facts.join("; "))]);
+        }
     }
     if !clean {
         told.log.push(format!("it should run {old}"));
@@ -418,6 +432,7 @@ fn rolled_back(
     }
     if let Some(activation) = activation
         && !stopped
+        && !asked
     {
         told.swallowed(activation.failure());
     }

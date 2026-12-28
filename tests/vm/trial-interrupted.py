@@ -194,6 +194,7 @@ def rolled_back_after_death(trial):
     assert status == 1 and report["trial"]["id"] == trial["id"], (status, report)
     assert report["trial"]["rollback"]["clean"], report
     assert "the process that ran the trial died" in report["trial"]["message"], report
+    assert report["trial"]["rollback"]["cause"] == "worker-died", report
     wait_until_settled()
     assert profile() == base, profile()
 
@@ -215,6 +216,32 @@ with subtest("a worker killed during the activation is rolled back at once"):
     kill_worker(trial)
     rolled_back_after_death(trial)
     machine.fail("systemctl is-active slow-start.service")
+
+with subtest("a rollback that is killed still says that the worker died"):
+    machine.sleep(1)
+    trial = start(good, "--confirm", "remote", "--timeout", "600")
+    settle(good, 0, "awaiting-confirm")
+    # Holds the rollback up until it is killed, and keeps it from restarting the machine.
+    machine.succeed(
+        "systemd-run --quiet --unit=planted-lock --setenv=PATH=/run/current-system/sw/bin "
+        "flock /run/nixos/switch-to-configuration.lock sleep 600",
+        f"touch /run/belay/{trial['id']}/rebooted",
+    )
+    machine.wait_until_fails(
+        "flock --nonblock /run/nixos/switch-to-configuration.lock true"
+    )
+    kill_worker(trial)
+    rollback = f"belay-rollback-{trial['id']}.service"
+    machine.wait_until_succeeds(
+        f"journalctl --unit={rollback} --output=cat | grep -q 'Could not acquire lock'"
+    )
+    machine.succeed(f"systemctl kill --signal=KILL {rollback}")
+    status, report = call_in_time(good, "status", "--wait")
+    assert status == 4 and not report["trial"]["rollback"]["clean"], (status, report)
+    assert report["trial"]["rollback"]["cause"] == "worker-died", report
+    machine.succeed("systemctl stop planted-lock.service")
+    wait_until_settled()
+    machine.succeed(f"{base}/bin/switch-to-configuration test")
 
 with subtest("the next trial is kept"):
     status, report = call(good, "start", "--confirm", "self", "--wait")
