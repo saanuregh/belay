@@ -165,13 +165,35 @@ fn a_rollback_on_a_terminal_starts_with_the_cause() {
     assert!(late.starts_with("* rolled back:"), "{late}");
     assert!(late.contains("api        unknown key"), "{late}");
     // Ctrl-C was the user's own wish, so there is nothing to explain.
-    let report = trial(
-        "rolled-back",
-        r#","rollback":{"clean":true},"checks":[{"name":"api","unit":"a","state":"pending"}]"#,
-    );
+    let report = trial("rolled-back", r#","rollback":{"clean":true}"#);
     assert_eq!(
         on_a_terminal(130, &report, &lines, &attempt(DeployGoal::Switch)),
         "* stopped: generation 1 runs again"
+    );
+}
+
+#[test]
+fn checks_that_did_not_pass_are_no_cause_unless_the_trial_says_so() {
+    let report = trial(
+        "rolled-back",
+        r#","rollback":{"clean":true},"checks":[{"name":"api","unit":"a","state":"pending",
+           "message":"HTTP 503"}]"#,
+    );
+    let expected = "* rolled back: generation 1 runs again\n    \
+                        not passing   api: HTTP 503\n    \
+                        full log      sudo journalctl -u belay-trial-T -u belay-rollback-T";
+    // The time was up before the Ctrl-C, or the Ctrl-C ended the checks.
+    let lines = ["finished switching to system configuration /new"];
+    assert_eq!(
+        on_a_terminal(130, &report, &lines, &attempt(DeployGoal::Switch)),
+        expected
+    );
+    // `belay rollback` of a switch that still runs.
+    let undone = rolled_back(0, report.trial.as_ref().unwrap(), None, &profile());
+    assert_eq!(shown(&undone), expected);
+    assert_eq!(
+        undone.log.join("\n"),
+        "rolled back: generation 1 (NixOS 26.11) runs again\nnot passing: api: HTTP 503"
     );
 }
 

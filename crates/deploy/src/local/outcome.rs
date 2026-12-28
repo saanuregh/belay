@@ -384,9 +384,10 @@ fn rolled_back(
     let old = profile.name(&trial.old);
     let short = profile.short(&trial.old);
     let clean = trial.rollback.as_ref().is_some_and(|back| back.clean);
-    // With a message the trial most likely decided to roll back by itself, before the Ctrl-C. The report
-    // does not say who asked for it, so then the cause is shown rather than left out.
-    let stopped = code == exit::INTERRUPTED && trial.message.is_none();
+    let checks = not_passing(&trial.checks);
+    // The report does not say who asked for the rollback. With a message the trial most likely decided it by
+    // itself, before the Ctrl-C, and with checks that did not pass the time may have been up.
+    let stopped = code == exit::INTERRUPTED && trial.message.is_none() && checks.is_empty();
     let mut told = if clean {
         let how = if stopped { "stopped" } else { "rolled back" };
         Told::new(code, format!("rolled back: {old} runs again"))
@@ -398,16 +399,15 @@ fn rolled_back(
         told.words("should run", &old);
         told
     };
-    let mut why: Vec<String> = trial.message.clone().into_iter().collect();
-    let checks = not_passing(&trial.checks);
-    why.extend(checks.iter().cloned());
-    if !why.is_empty() {
-        let why = why.join("; ");
-        told.log.push(format!("why: {why}"));
-        // Checks that did not pass yet are not why the user stopped it.
-        if !stopped {
-            told.words("why", why);
-        }
+    // Without a message, someone may have ended it before the checks could pass.
+    let label = if trial.message.is_some() {
+        "why"
+    } else {
+        "not passing"
+    };
+    let facts: Vec<String> = trial.message.iter().cloned().chain(checks).collect();
+    if !facts.is_empty() {
+        told.swallowed(vec![(label.to_string(), facts.join("; "))]);
     }
     if !clean {
         told.log.push(format!("it should run {old}"));

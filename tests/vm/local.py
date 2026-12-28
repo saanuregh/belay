@@ -6,6 +6,8 @@ import shlex
 
 PASSWORD = {"wait": "password for ops:", "send": "ops-sudo-secret\n"}
 CTRL_C = "\x03"
+# The terminal takes no output from then on.
+CTRL_S = "\x13"
 FLAKE = "/home/ops/config"
 # The test's flake names a store path, which pure evaluation refuses.
 SWITCH = ["switch", "--flake", FLAKE]
