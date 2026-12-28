@@ -108,6 +108,9 @@ with subtest("a rollback that can write nothing settles the trial"):
     start(good, "--confirm", "remote")
     settle(good, 0, "awaiting-confirm")
     machine.wait_until_succeeds("mount -o remount,ro /run/belay")
+    # Nor can it warn about that, which must not come before the rollback.
+    machine.execute(f"timeout 90 {belay(good, 'rollback')} 2>/dev/full")
+    assert current() == base, current()
     status, report = call_in_time(good, "rollback")
     assert status == 4 and report["trial"]["phase"] == "rolled-back", (status, report)
     assert report["trial"]["rollback"]["clean"] is False, report
