@@ -184,3 +184,10 @@ fn wrap_indent_aligns_first_and_continuation_lines_to_width() {
         assert!(line.len() <= 80, "continuation exceeded 80 cols: {line:?}");
     }
 }
+
+#[test]
+fn a_limit_has_no_zero_seconds() {
+    for (seconds, text) in [(45, "45s"), (90, "1m 30s"), (300, "5m"), (3_600, "1h")] {
+        assert_eq!(format_limit(seconds), text);
+    }
+}

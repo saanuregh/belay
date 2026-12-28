@@ -67,7 +67,7 @@ class Deploy(unittest.TestCase):
         )
         self.assertEqual(run.code, 0, run.err)
         self.assertEqual(len(engine_calls(run, "check")), 3)
-        self.assertIn("web-1: waiting up to 300 s", run.err)
+        self.assertIn("web-1: waiting up to 5m", run.err)
         self.assertIn("drive: curl: (22) error: 502", run.err)
         self.assertIn("web-1: all checks pass after", run.err)
         self.assertNotIn("not passing", run.out)
@@ -87,9 +87,10 @@ class Deploy(unittest.TestCase):
             inventory=waiting("web-1"),
         )
         self.assertEqual(run.code, 0, run.out)
-        self.assertIn("web-1 waiting up to 5m 00s for 2 checks", run.out)
+        self.assertIn("web-1 waiting up to 5m for 2 checks", run.out)
         self.assertRegex(run.out, r"\n    drive      curl: \(22\) error: 502 *\n")
         self.assertRegex(run.out, r"\n    samba      samba-smbd.service is inactive")
+        self.assertRegex(run.out, r"waiting for 2 checks · \d+s of 5m · drive, samba")
         self.assertRegex(run.out, r"✓ web-1 all checks pass · \d+s")
 
     def test_a_check_that_stays_down_is_a_warning_and_later_waves_go_on(self):
@@ -103,7 +104,7 @@ class Deploy(unittest.TestCase):
         )
         self.assertEqual(run.code, 0, run.err)
         self.assertIn(
-            "canary: switched; not passing after 1 s: drive: curl: (22) error: 502",
+            "canary: switched; not passing after 1s: drive: curl: (22) error: 502",
             run.out,
         )
         self.assertEqual(ended(run)["canary"].word, "switched")
@@ -126,7 +127,7 @@ class Deploy(unittest.TestCase):
         )
         self.assertEqual(run.code, 0, run.err)
         self.assertEqual(ended(run)["web-1"].word, "restart needed")
-        self.assertIn("not passing after 1 s: drive", run.out)
+        self.assertIn("not passing after 1s: drive", run.out)
 
     def test_a_system_kept_for_the_next_boot_is_not_waited_for(self):
         fake = engine("web-1", start=answer(0, restart=KERNEL, boot=STAGED), check=DOWN)
@@ -196,4 +197,4 @@ class Restart(unittest.TestCase):
         )
         self.assertEqual(run.code, 0, run.out + run.err)
         self.assertIn("web-1: restarted", run.out)
-        self.assertIn("not passing after 1 s: drive", run.out)
+        self.assertIn("not passing after 1s: drive", run.out)

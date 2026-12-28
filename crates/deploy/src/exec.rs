@@ -32,7 +32,7 @@ use crate::root;
 use crate::session::Session;
 use crate::setup::OnDemand;
 use crate::ssh::{Stream, UNREACHABLE};
-use crate::ui::{Palette, errln};
+use crate::ui::{Palette, errln, notice};
 
 /// The environment variable that names a hook's end of the session.
 pub const ENV: &str = "BELAY_SESSION";
@@ -234,7 +234,7 @@ pub fn serve(session: &Session, socket: UnixStream, over: &AtomicBool) {
     let writer = match socket.try_clone() {
         Ok(writer) => Mutex::new(writer),
         Err(error) => {
-            errln!("belay: cannot serve the hooks' session: {error}");
+            notice!(Error, None, "cannot serve the hooks' session: {error}");
             return;
         }
     };

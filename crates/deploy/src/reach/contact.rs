@@ -107,11 +107,13 @@ pub fn try_contact(host: &Host, addresses: &[String], connection: Connection) ->
 
 /// The refusal of a host that SSH cannot connect to; `why` ends the sentence.
 fn unreachable(host: &Host, addresses: &[String], why: &str) -> Error {
-    Error::refused(format!(
-        "cannot reach {} at {} over SSH{why}",
-        host.name,
-        addresses.join(" or ")
-    ))
+    let name = &host.name;
+    let at = if addresses == std::slice::from_ref(name) {
+        String::new()
+    } else {
+        format!(" at {}", addresses.join(" or "))
+    };
+    Error::refused(format!("cannot reach {name}{at} over SSH{why}"))
 }
 
 /// Whether one address answered.

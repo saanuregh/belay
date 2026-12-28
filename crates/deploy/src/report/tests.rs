@@ -82,7 +82,7 @@ fn build_table_and_json_name_each_system_or_failure() {
     ];
     assert_eq!(
         render_build(&rows, Palette::plain()),
-        "host   build   system\ngw     target  /nix/store/g\nweb-1  local   failed\n"
+        "host   build        system\ngw     on the host  /nix/store/g\nweb-1  here         failed\n"
     );
     let line: serde_json::Value = serde_json::from_str(&build_json(&rows)).unwrap();
     assert_eq!(line["type"], "build");

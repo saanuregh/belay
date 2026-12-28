@@ -44,7 +44,7 @@ use crate::inventory::{Selection, Source};
 use crate::reach::{Reach, Reached};
 use crate::report::BuildRow;
 use crate::setup::{OnDemand, Setup};
-use crate::ui::errln;
+use crate::ui::notice;
 use crate::ui::{ColorMode, Palette};
 
 fn main() {
@@ -162,7 +162,7 @@ fn run(raw_args: Vec<std::ffi::OsString>) -> Result<i32> {
         match (found, &command) {
             (Ok((source, note)), _) => {
                 if let Some(note) = note {
-                    errln!("belay: {note}");
+                    notice!(Info, None, "{note}");
                 }
                 global.source = source;
                 source_known = true;
@@ -172,7 +172,7 @@ fn run(raw_args: Vec<std::ffi::OsString>) -> Result<i32> {
             (Err(error), Command::Status { selection, .. })
                 if here.is_some() && selection.selectors.is_empty() && !flake_named =>
             {
-                errln!("belay: showing only this machine: {error}");
+                notice!(Warning, None, "showing only this machine: {error}");
             }
             (Err(error), _) => return Err(error),
         }
@@ -237,21 +237,26 @@ fn plan(global: &Global, selection: &Selection, diff: bool) -> Result<i32> {
         ui::println_out(&report::plan::json_line(&rows, &refused));
     } else {
         let palette = Palette::stdout(global.color);
-        ui::print_out(&report::plan::render(&rows, global.verbose > 0, palette));
+        ui::print_out(&report::plan::render(
+            &rows,
+            refused.len(),
+            global.verbose > 0,
+            palette,
+        ));
         if diff {
             nix_ui::print_plan_diffs(&reached, &toplevels, global.verbose > 0, true, palette);
         }
     }
     let palette = Palette::stderr(global.color);
+    // Whether the count on the same terminal says that these are not in the plan.
+    let counted =
+        palette.styled && Palette::stdout(global.color).styled && !global.json && !rows.is_empty();
     for (host, error) in &refused {
-        if palette.styled {
-            let text = format!("not in this plan: {error}");
-            errln!(
-                "{}",
-                ui::host_line(palette, &palette.warn_mark(), host, &text)
-            );
+        if counted {
+            notice!(Warning, Some(host), "{error}");
         } else {
-            errln!("belay: not in this plan: {error}");
+            let host = palette.styled.then_some(host.as_str());
+            notice!(Warning, host, "not in this plan: {error}");
         }
     }
     let known = refused.is_empty() && rows.iter().all(|row| row.change.is_some());
@@ -307,7 +312,7 @@ fn build(global: &Global, selection: &Selection) -> Result<i32> {
                 },
                 Err(error) => {
                     failed = true;
-                    errln!("belay: {name}: {error}");
+                    notice!(Error, Some(name), "{error}");
                     BuildRow {
                         host: name.clone(),
                         build: reached.build.side.into(),

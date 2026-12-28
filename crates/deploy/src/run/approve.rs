@@ -27,7 +27,7 @@ pub(super) fn confirm_plan(
     let toplevels = build::known_or_say(source, &names);
     interrupt::check()?;
     let rows = report::plan::rows(reached, &toplevels);
-    ui::print_out(&report::plan::render(&rows, global.verbose > 0, palette));
+    ui::print_out(&report::plan::render(&rows, 0, global.verbose > 0, palette));
     nix_ui::print_plan_diffs(reached, &toplevels, global.verbose > 0, false, palette);
     let hosts = match reached {
         [only] => only.host.name.clone(),

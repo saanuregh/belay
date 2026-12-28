@@ -275,7 +275,8 @@ belay --version                                print version and protocol number
 
 - **Built-in Nix build graphs & package diffs**: `rom` (live build dependency graphs) and `dix`
   (package version diffs and closure size deltas) are compiled directly into `belay`. Local
-  switches, local builds, and local-lane fleet builds stream live build graphs on a TTY; `switch`,
+  switches, local builds, and local-lane fleet builds show the running builds and downloads on a TTY,
+  and with `-v` the whole dependency graph and the build logs; `switch`,
   `build`, `rollback`, `plan --diff`, and `deploy --ask` render structured package diffs (pass `-v`
   for full minor size/count diffs).
 - **Interactive prompts & fuzzy pickers**: **`belay deploy --ask`** previews the rollout plan (plus

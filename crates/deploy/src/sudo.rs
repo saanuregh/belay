@@ -23,7 +23,7 @@ use crate::interrupt;
 use crate::parallel;
 use crate::programs::Programs;
 use crate::ssh::{self, Connection, Target};
-use crate::ui::errln;
+use crate::ui::notice;
 
 pub use secret::Secret;
 
@@ -179,7 +179,7 @@ pub fn collect(
         interrupt::check()?;
         let (passwords, warnings) = parse_passwords(&output, &names);
         for warning in warnings {
-            errln!("belay: {warning}");
+            notice!(Warning, None, "{warning}");
         }
         batch = passwords;
     }
@@ -200,7 +200,11 @@ pub fn collect(
         let (login, candidate): (&Login, _) = tried?;
         let name = login.name;
         if candidate.is_none() && password_command.is_some() {
-            errln!("belay: the password command gave no sudo password for {name}");
+            notice!(
+                Warning,
+                None,
+                "the password command gave no sudo password for {name}"
+            );
         }
         let verify = |password: &Secret| verify(login, password);
         let password = settle(
@@ -413,7 +417,11 @@ pub fn settle(
         Some((password, Verdict::Accepted)) => return Ok(password),
         Some((_, Verdict::Forbidden(why))) => return Err(forbidden(why)),
         Some((_, Verdict::Rejected(why))) => {
-            errln!("belay: sudo on {host} rejected the password from the password command: {why}");
+            notice!(
+                Warning,
+                None,
+                "sudo on {host} rejected the password from the password command: {why}"
+            );
         }
         None => {}
     }
@@ -433,7 +441,11 @@ pub fn settle(
             Verdict::Rejected(why) => said = why,
         }
         if attempt < ATTEMPTS {
-            errln!("belay: sudo on {host} rejected the password ({said}); try again");
+            notice!(
+                Warning,
+                None,
+                "sudo on {host} rejected the password ({said}); try again"
+            );
         }
     }
     Err(Error::refused(format!(

@@ -8,8 +8,11 @@
 //! detection. When styling is off (piped output, scripts, tests, `--color=never`), every function
 //! emits plain text with zero escape sequences.
 
+pub mod notice;
 pub mod progress;
 pub mod screen;
+
+pub(crate) use notice::notice;
 
 use std::io::IsTerminal;
 use std::time::{Duration, SystemTime};
@@ -436,6 +439,14 @@ pub fn format_seconds(seconds: u64) -> String {
         60..3_600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
         _ => format!("{}h {:02}m", seconds / 3_600, (seconds % 3_600) / 60),
     }
+}
+
+/// A time limit, without zero seconds or minutes: `5m`, `1m 30s`, `1h`. A countdown takes
+/// [`format_seconds`], whose width stays the same.
+pub fn format_limit(seconds: u64) -> String {
+    let text = format_seconds(seconds);
+    let short = text.strip_suffix(" 00s").or(text.strip_suffix(" 00m"));
+    short.unwrap_or(&text).to_string()
 }
 
 /// The time of day here, as `14:02:11`.

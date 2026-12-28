@@ -95,7 +95,11 @@ pub fn render_build(rows: &[BuildRow], palette: Palette) -> String {
                 Some(path) => palette.marked(&palette.check_mark(), path),
                 None => palette.marked(&palette.cross_mark(), "failed"),
             };
-            vec![palette.bold(&row.host), word(&row.build), system]
+            vec![
+                palette.bold(&row.host),
+                row.build.words().to_string(),
+                system,
+            ]
         })
         .collect::<Vec<_>>();
     ui::table(palette, &["host", "build", "system"], &body, &["build"])

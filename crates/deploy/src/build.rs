@@ -7,8 +7,9 @@
 
 mod progress;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 
 use serde::Deserialize;
 
@@ -23,7 +24,7 @@ use crate::parallel;
 use crate::reach::{Reached, Side};
 use crate::ssh::{self, Connection, Target};
 use crate::ui::progress::{self as rows, HostsStep, Step};
-use crate::ui::{self, ColorMode, Palette, errln};
+use crate::ui::{self, ColorMode, Palette, errln, notice};
 
 /// What Nix prints when a store refuses a path for its signatures.
 const SIGNATURE_ERRORS: [&str; 3] = [
@@ -158,7 +159,7 @@ pub fn known_or_say(source: Result<Source>, names: &[String]) -> BTreeMap<String
     };
     if !interrupt::interrupted() {
         for (_, error) in &known.failed {
-            errln!("belay: cannot tell what would change: {error}");
+            notice!(Warning, None, "cannot tell what would change: {error}");
         }
     }
     known.systems
@@ -286,6 +287,7 @@ pub fn build_and_copy(
         color,
         live_local,
         builds: builds.as_ref(),
+        all_lines,
     };
     std::thread::scope(|scope| {
         let local = scope.spawn(|| {
@@ -345,6 +347,15 @@ fn say_where(local: &[&Reached], target: &[&Reached], palette: Palette) {
     }
 }
 
+/// The local lane after its build, for the row of the builds.
+fn copying(left: &BTreeSet<String>) -> String {
+    if left.is_empty() {
+        return "done".to_string();
+    }
+    let names: Vec<&str> = left.iter().map(String::as_str).collect();
+    format!("copying to {}", names.join(", "))
+}
+
 struct Lane<'a> {
     toplevels: &'a BTreeMap<String, Toplevel>,
     nix_sshopts: &'a str,
@@ -353,6 +364,7 @@ struct Lane<'a> {
     color: ColorMode,
     live_local: bool,
     builds: Option<&'a Builds>,
+    all_lines: bool,
 }
 
 impl Lane<'_> {
@@ -381,7 +393,9 @@ impl Lane<'_> {
             return run(otherwise);
         };
         let output = builds.watch(host, run)?;
-        if !output.success() && !interrupt::interrupted() {
+        if !output.success() {
+            // Its error says that the messages are above, so an interrupted build must not get that far.
+            interrupt::check()?;
             builds.explain(host, &output.stderr);
         }
         Ok(output)
@@ -404,14 +418,20 @@ impl Lane<'_> {
                 command
                     .args(&argv[1..])
                     .env("NIX_SSHOPTS", self.nix_sshopts);
-                nix_ui::run_monitored_nix(command, self.color)
+                nix_ui::run_monitored_nix(command, self.color, self.all_lines)
             } else {
                 self.build(None, Stderr::Inherit, |stderr| self.nix(&argv, stderr))
             }
         });
         if let Some(builds) = self.builds {
             let ok = built.as_ref().is_ok_and(Output::success);
-            builds.ended(None, if ok { "copying" } else { "failed" });
+            let names = hosts.iter().map(|reached| reached.host.name.clone());
+            let how = if ok {
+                copying(&names.collect())
+            } else {
+                "failed".to_string()
+            };
+            builds.ended(None, how);
         }
         let why = match built {
             Ok(output) if output.success() => {
@@ -446,14 +466,20 @@ impl Lane<'_> {
         is_built: impl Fn(&str) -> Result<()> + Sync,
     ) -> BTreeMap<String, Result<Built>> {
         let names = hosts.iter().map(|reached| reached.host.name.clone());
-        // A login that may ask something needs the terminal to itself.
-        let step =
-            (self.at_once > 1).then(|| HostsStep::start("copying systems", "still copying", names));
+        let left: Mutex<BTreeSet<String>> = Mutex::new(names.clone().collect());
+        // A login that may ask something needs the terminal to itself, and the builds have their own row.
+        let step = (self.at_once > 1 && self.builds.is_none())
+            .then(|| HostsStep::start("copying systems", "still copying", names));
         parallel::map(hosts.to_vec(), self.at_once, |reached| {
             let name = &reached.host.name;
             let copied = is_built(name).and_then(|()| self.copy(reached));
             if let Some(step) = &step {
                 step.done(name);
+            }
+            if let Some(builds) = self.builds {
+                let mut left = left.lock().unwrap_or_else(PoisonError::into_inner);
+                left.remove(name);
+                builds.ended(None, copying(&left));
             }
             (name.clone(), copied)
         })
@@ -481,8 +507,10 @@ impl Lane<'_> {
                 .find(|line| is_signature_error(line))
                 .unwrap_or_default()
                 .trim();
-            errln!(
-                "belay: {name}: the host rejected the copy's signatures ({rejection}); building \
+            notice!(
+                Warning,
+                Some(name),
+                "the host rejected the copy's signatures ({rejection}); building \
                  on the host instead"
             );
             let reason = format!("the host rejected the copy's signatures: {rejection}");
