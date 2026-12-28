@@ -20,6 +20,7 @@ with subtest("a slow beforeTrial hook does not use up the activation timeout"):
     settle(slow_hook, 0, "awaiting-confirm")
     status, report = call(slow_hook, "rollback")
     assert status == 1 and current() == before, (status, report)
+    assert report["trial"]["rollback"]["cause"] == "request", report
     wait_until_settled()
 
 with subtest("a failure before anything changed is refused, not a host in need"):
@@ -130,6 +131,7 @@ with subtest("a worker that started though systemd-run failed is rolled back"):
     assert status == 0 and json.loads(output)["result"] == "started", (status, output)
     report = settle(slow, 1, "rolled-back")
     assert report["trial"]["rollback"]["clean"], report
+    assert "cause" not in report["trial"]["rollback"], report
     assert current() == base, current()
     wait_until_settled()
     # A worker that certainly did not start leaves nothing to roll back.

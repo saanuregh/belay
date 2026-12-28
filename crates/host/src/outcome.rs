@@ -86,9 +86,10 @@ pub struct RollbackRecord {
     pub boot_ok: bool,
     /// The trial's worker had ended without deciding the trial when the rollback began.
     pub worker_died: bool,
-    /// The timer that started the rollback, empty without one; `None` in the record of an engine that
-    /// does not note it.
+    /// The timer that started the rollback, when one did and systemd named it.
     pub trigger: Option<String>,
+    /// Someone asked for the rollback before anything had begun it.
+    pub asked: bool,
     pub failed_units: Vec<String>,
 }
 
@@ -106,6 +107,7 @@ impl RollbackRecord {
                 "boot" => record.boot_ok = value == "ok",
                 "worker" => record.worker_died = value == "died",
                 "trigger" => record.trigger = Some(value.to_string()),
+                "asked" => record.asked = value == "yes",
                 "failed" if !value.is_empty() && !is_login_session(value) => {
                     record.failed_units.push(value.to_string());
                 }
@@ -139,8 +141,8 @@ pub struct TrialFiles {
     pub rollback: Option<RollbackRecord>,
 }
 
-/// What began the rollback, and that in words where the worker did not say it. `None` when the record
-/// does not tell, because another engine wrote it.
+/// What began the rollback, and that in words where the worker did not say it. `None` when nothing
+/// shows it: systemd names a timer only as far as it can, so a missing name proves no request.
 fn began(
     state: &TrialState,
     record: &RollbackRecord,
@@ -149,11 +151,11 @@ fn began(
         let died = "the process that ran the trial died before the trial was decided";
         return Some((RollbackCause::WorkerDied, Some(died)));
     }
-    let trigger = record.trigger.as_deref()?;
-    let late = |what| (RollbackCause::TimeLimit, Some(what));
-    Some(if trigger == units::rollback_activation_timer(&state.id) {
+    let started_by = |timer: String| record.trigger.as_ref() == Some(&timer);
+    let late = |what| Some((RollbackCause::TimeLimit, Some(what)));
+    if started_by(units::rollback_activation_timer(&state.id)) {
         late("the activation took longer than its time limit")
-    } else if trigger == units::rollback_confirm_timer(&state.id) {
+    } else if started_by(units::rollback_confirm_timer(&state.id)) {
         late(match state.phase {
             Phase::AwaitingConfirm => "nobody confirmed it in time",
             // It confirms itself.
@@ -162,10 +164,10 @@ fn began(
         })
     } else if state.phase == Phase::RollingBack {
         // Only the worker writes this phase, before it starts the rollback.
-        (RollbackCause::Trial, None)
+        Some((RollbackCause::Trial, None))
     } else {
-        (RollbackCause::Request, None)
-    })
+        record.asked.then_some((RollbackCause::Request, None))
+    }
 }
 
 /// What the report says about the trial: the confirm's words, else the worker's last ones, after the

@@ -51,7 +51,8 @@ with subtest("confirm refuses once the rollback has run"):
         report,
     )
     assert report["trial"]["rollback"]["clean"] is True, report
-    assert report["trial"]["rollback"]["cause"] == "request", report
+    # Nobody asked belay for it.
+    assert "cause" not in report["trial"]["rollback"], report
     assert profile() == good, profile()
     machine.succeed("grep -qx rolled-back /run/belay-test/after-rollback")
     wait_until_settled()
@@ -153,7 +154,7 @@ with subtest("an activation that hangs is rolled back at the activation timeout"
     # Each switch reloads systemd, and so may anything else: that must not postpone the timer.
     machine.succeed(
         "systemd-run --quiet --unit=planted-reloads --setenv=PATH=/run/current-system/sw/bin "
-        "sh -c 'while sleep 5; do systemctl daemon-reload; done'"
+        "sh -c 'while sleep 1; do systemctl daemon-reload; done'"
     )
     trial = start(slow, "--confirm", "remote")
     status, report = call(good, "start", "--confirm", "remote")

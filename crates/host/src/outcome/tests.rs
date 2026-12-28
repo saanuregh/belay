@@ -35,7 +35,7 @@ const CLEAN: &str = "exit=0\nlock=acquired\nhooks=ok\n";
 #[test]
 fn rollback_records_parse_and_judge_cleanliness() {
     let record = RollbackRecord::parse(
-        "exit=4\nlock=acquired\nhooks=ok\nworker=ended\ntrigger=\nfailed=a.service\nfailed=session-c1.scope\nfailed=b.service\nreboot=no\n",
+        "exit=4\nlock=acquired\nhooks=ok\nworker=ended\nfailed=a.service\nfailed=session-c1.scope\nfailed=b.service\nreboot=no\n",
     );
     assert_eq!(
         record,
@@ -45,7 +45,8 @@ fn rollback_records_parse_and_judge_cleanliness() {
             hooks_ok: true,
             boot_ok: true,
             worker_died: false,
-            trigger: Some(String::new()),
+            trigger: None,
+            asked: false,
             failed_units: vec!["a.service".into(), "b.service".into()],
         }
     );
@@ -128,8 +129,14 @@ fn what_began_a_rollback() {
             ),
         ),
         // The worker writes this phase, and its reason, before it starts the rollback.
-        (Phase::RollingBack, "trigger=\n", (Some(Trial), None)),
-        (Phase::Checking, "trigger=\n", (Some(Request), None)),
+        (Phase::RollingBack, "", (Some(Trial), None)),
+        (Phase::Checking, "asked=yes\n", (Some(Request), None)),
+        // Someone asked when the timer had begun it already.
+        (
+            Phase::AwaitingConfirm,
+            &format!("asked=yes\n{confirm}"),
+            (Some(TimeLimit), because("nobody confirmed it in time")),
+        ),
         (
             Phase::Checking,
             "worker=died\ntrigger=belay-rollback-t-confirm.timer\n",
@@ -138,7 +145,7 @@ fn what_began_a_rollback() {
                 because("the process that ran the trial died before the trial was decided"),
             ),
         ),
-        // Another engine's record does not say.
+        // Neither systemd nor anyone else said, so nobody is blamed.
         (Phase::Checking, "worker=ended\n", (None, None)),
     ] {
         assert_eq!(began(phase, record), expected, "{phase:?} {record}");

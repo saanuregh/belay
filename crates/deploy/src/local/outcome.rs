@@ -393,7 +393,7 @@ fn rolled_back(
     let checks = not_passing(&trial.checks);
     let stopped = code == exit::INTERRUPTED
         && match cause {
-            // An engine that does not say. With a message the trial most likely decided it by itself, before
+            // The engine does not say. With a message the trial most likely decided it by itself, before
             // the Ctrl-C, and with checks that did not pass the time may have been up.
             None | Some(RollbackCause::Unknown) => trial.message.is_none() && checks.is_empty(),
             Some(_) => asked,

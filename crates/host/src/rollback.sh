@@ -25,7 +25,11 @@ worker=ended
 
 # The decision link: whoever creates it first decides the trial.
 claim() {
-  error=$(ln -s rolling-back "$dir/decision" 2>&1) && exit 0
+  if error=$(ln -s rolling-back "$dir/decision" 2>&1); then
+    # Only now: a reload of systemd before `run` makes it forget the timer that started this unit.
+    [ -z "${TRIGGER_UNIT-}" ] || echo "$TRIGGER_UNIT" >"$dir/trigger"
+    exit 0
+  fi
   if ! decision=$(readlink "$dir/decision"); then
     # /run is full or read-only. Nobody else decided: a confirm needs the link too, and one that comes
     # later sees that this unit ran.
@@ -210,8 +214,12 @@ record() {
     echo "hooks=$hooks"
     echo "boot=$boot"
     echo "worker=$worker"
-    # systemd names the timer that started this unit; empty when no timer did.
-    echo "trigger=${TRIGGER_UNIT-}"
+    if [ -e "$dir/trigger" ]; then
+      read -r trigger <"$dir/trigger"
+      echo "trigger=$trigger"
+    fi
+    # `belay-host rollback` leaves it.
+    [ -e "$dir/asked" ] && echo "asked=yes"
     systemctl list-units --state=failed --plain --no-legend --full | cut -d ' ' -f 1 |
       while IFS= read -r unit; do [ -n "$unit" ] && echo "failed=$unit"; done
     echo "reboot=$reboot"
