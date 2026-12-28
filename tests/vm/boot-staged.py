@@ -54,6 +54,7 @@ with subtest("goal boot stages a configuration-only change and owes a restart"):
 
 with subtest("the shim's boot of another system replaces the earlier stage"):
     config_shim = candidates["config-shim"]
+    machine.succeed(f"cp {PLAN} /root/plan-before")
     machine.succeed(f"nix-env -p {PROFILE} --set {config_shim}")
     machine.succeed(f"{config_shim}/bin/switch-to-configuration boot")
     assert staged()["system"] == config_shim, staged()
@@ -61,9 +62,12 @@ with subtest("the shim's boot of another system replaces the earlier stage"):
         "the shim's boot made a system that never ran the default"
     )
     assert armed_entry(), "no one-time entry armed"
+    # As an install that was cut short after its record leaves it, or another tool's.
+    machine.succeed(f"mv /root/plan-before {PLAN}")
     restart()
     assert booted() == config_shim, "the next boot did not try the latest stage"
-    wait_for_boot_check()
+    report = wait_for_boot_check()
+    assert report["boot"]["proof"] == [], "it reports the plan of an earlier system"
     assert boot_default() == config_shim and staged() is None, staged()
     base = booted()
 

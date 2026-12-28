@@ -326,13 +326,19 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// The system that `counting` has on trial as of this plan, which knows it before the staged record does.
+    pub fn on_trial(&self) -> Option<&str> {
+        let counting = self.boot.protection == Protection::Counting;
+        self.boot
+            .staged
+            .as_deref()
+            .filter(|&staged| counting && staged == self.system)
+    }
+
     /// The boot trial of `booted` when its install ended before it wrote the staged record, which comes
     /// after `counting` made it the default. `target` is what the system profile points at for it.
     pub fn cut_short(&self, booted: &str, target: String) -> Option<Staged> {
-        let on_trial = self.system == booted
-            && self.boot.protection == Protection::Counting
-            && self.boot.staged.as_deref() == Some(booted);
-        on_trial.then(|| Staged {
+        (self.on_trial() == Some(booted)).then(|| Staged {
             system: booted.to_string(),
             target,
             default: booted.to_string(),
