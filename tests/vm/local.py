@@ -56,13 +56,14 @@ machine.start()
 machine.wait_for_unit("multi-user.target")
 machine.wait_for_unit("belay-boot-check.service")
 base = current()
-one, two, slow, broken, no_engine, inhibited, init_interface = (
+one, two, slow, broken, unready, no_engine, inhibited, init_interface = (
     machine.succeed(f"readlink -f {base}/specialisation/{name}").strip()
     for name in [
         "one",
         "two",
         "slow",
         "broken",
+        "unready",
         "no-engine",
         "inhibited",
         "init-interface",

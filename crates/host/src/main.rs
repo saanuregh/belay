@@ -522,6 +522,7 @@ mod tests {
             clean: false,
             exit: Some(4),
             failed_units: vec!["a.service".into(), "b.service".into()],
+            cause: None,
         };
         assert_eq!(
             rollback_trouble(&rollback),

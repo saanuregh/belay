@@ -199,7 +199,7 @@ class Engine:
         trial = self.state["trial"]
         if trial and trial["phase"] == "activating":
             if (self.folder / "unhealthy").exists():
-                return self.rollback()
+                return self.rollback("trial")
             trial["phase"] = "awaiting-confirm"
         settled = not trial or trial["phase"] != "activating"
         return self.answer(0 if settled else 75)
@@ -227,10 +227,15 @@ class Engine:
         code, report = self.answer(0)
         return code, {**report, "checks": []}
 
-    def rollback(self):
+    def rollback(self, cause="request"):
         trial = self.state["trial"]
         trial["phase"] = "rolled-back"
-        trial["rollback"] = {"clean": True, "exit": 0, "failed_units": []}
+        trial["rollback"] = {
+            "clean": True,
+            "exit": 0,
+            "failed_units": [],
+            "cause": cause,
+        }
         trial.pop("seconds_left", None)
         return self.answer(1)
 

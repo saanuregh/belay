@@ -392,7 +392,8 @@ fn run_rollback(
     std::fs::create_dir_all(&dir).unwrap();
     // `cat` too, because `/dev/full` never ends when read.
     for (program, text) in [
-        ("systemctl", "exit 0"),
+        // The trial's worker has not failed.
+        ("systemctl", "case $* in *is-failed*) exit 1 ;; esac"),
         ("cat", "exit 0"),
         (
             "switch",

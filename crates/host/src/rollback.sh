@@ -210,6 +210,8 @@ record() {
     echo "hooks=$hooks"
     echo "boot=$boot"
     echo "worker=$worker"
+    # systemd names the timer that started this unit; empty when no timer did.
+    echo "trigger=${TRIGGER_UNIT-}"
     systemctl list-units --state=failed --plain --no-legend --full | cut -d ' ' -f 1 |
       while IFS= read -r unit; do [ -n "$unit" ] && echo "failed=$unit"; done
     echo "reboot=$reboot"
@@ -239,6 +241,8 @@ run() {
   # Asked before the stop, which makes a worker that still runs a failed one too.
   if systemctl --quiet is-failed @TRIAL_SERVICE@; then
     worker=died
+    # For the `stop-post` of a rollback that is killed.
+    touch "$dir/worker-died"
     echo "the process that ran the trial died"
   fi
   systemctl stop @TRIAL_SERVICE@ || echo "could not stop the trial's worker" >&2
@@ -324,6 +328,9 @@ stop_post() {
   if [ -e "$dir/boot-started" ]; then
     boot=failed
     loader=unknown
+  fi
+  if [ -e "$dir/worker-died" ]; then
+    worker=died
   fi
   record "${EXIT_STATUS:-killed}"
 }

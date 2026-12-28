@@ -373,7 +373,7 @@ fn explain(state: &TrialState, files: &TrialFiles) {
                 state.old,
                 record.as_ref().map_or_else(
                     || "it left no record".to_string(),
-                    |record| crate::rollback_trouble(&record.report())
+                    |record| crate::rollback_trouble(&record.report(state))
                 )
             ),
         },

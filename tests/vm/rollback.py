@@ -27,6 +27,8 @@ with subtest(
     assert "[y/N]" not in output, output
     wait_until_settled()
     expect_state(two, two)
+    first = "journalctl --unit=first --output=cat"
+    machine.wait_until_succeeds(f"{first} | grep -q 'why: someone asked for it'")
 
 with subtest("a third system"):
     status, output = switch(slow, PASSWORD)

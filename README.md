@@ -113,8 +113,7 @@ CHANGED (1)
 - **When it goes back**, belay says why, with the last words of the service that failed and the command for the
   whole log.
 - **Ctrl-C** goes back to the old system. With `--goal boot` it may come too late, which belay then says.
-  A second Ctrl-C does not wait for the rollback, which goes on by itself. Checks that had not passed by then
-  are named, since the time for them may have been up.
+  A second Ctrl-C does not wait for the rollback, which goes on by itself.
   A closed terminal does not go back: the switch finishes or rolls itself back, and `belay status` says
   which. So a switch may restart your desktop.
 - **`--ask`** asks after the package diff. **`--goal boot`** uses the new system from the next boot on.

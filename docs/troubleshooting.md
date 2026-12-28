@@ -66,8 +66,14 @@ belay names the `belay doctor` that says how to fix what refused the hosts.
 
 ## A good system is rolled back
 
-- A check that needs longer than `belay.timeout` (180 s) never passes in time: raise the timeout, or make it
-  `required = false`.
+- "The checks did not pass in time": a check needs longer than `belay.timeout` (180 s). Raise the timeout, or make it
+  `required = false`. A checked service that restarts every few seconds ends the same way, because it has to run for
+  `belay.stableSeconds`: look at its log.
+- "The activation took longer than its time limit": a service took too long to start. Raise `belay.activationTimeout`.
+- "Nobody confirmed it in time": the belay that deployed ended or lost the host, or its new login or a check from
+  there did not pass, which it says.
+- "The confirm did not finish in time": the checks passed, but the host could not keep the system.
+  `journalctl -b -u 'belay-confirm-*'` shows why.
 - A unit that failed for another reason counts too. `belay.failedUnits = "warn"` keeps the system and says so.
 - "The process that ran the trial died" means that the host rolled back because nothing watched the new system
   any more. It was killed, for example because memory ran out or somebody ran `systemctl isolate`, or it hit an
