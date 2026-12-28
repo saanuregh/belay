@@ -74,6 +74,8 @@ belay records the staged system before it arms the entry. So a power cut at any 
 the old system as the next boot, or a boot into the new one that is judged and can go back. While a
 system is staged, links in `/nix/var/nix/gcroots` (`belay-staged` and `belay-default`) keep it and the
 system to go back to from garbage collection.
+`counting` makes the new system the default at once, so belay first records that it is on trial. If the install
+is cut short, a failed boot check still goes back.
 
 `configurationLimit = 1` leaves no room for the new system beside the old one; evaluation warns about it.
 

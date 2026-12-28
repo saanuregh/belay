@@ -326,3 +326,49 @@ fn a_rollback_leaves_the_loader_alone_only_when_it_starts_another_tested_system(
         assert!(leaves(default, true, true));
     }
 }
+
+#[test]
+fn an_install_that_was_cut_short_is_on_trial() {
+    let on_trial = |system: &str, protection, staged: Option<&str>| {
+        let plan = Plan {
+            system: system.into(),
+            boot: BootReport {
+                protection,
+                resolved_from: None,
+                staged: staged.map(str::to_string),
+                armed: false,
+                proof: Vec::new(),
+                warnings: Vec::new(),
+            },
+        };
+        plan.cut_short("/new", "/target".into())
+            .map(|staged| (staged.system, staged.target, staged.protection))
+    };
+    assert_eq!(
+        on_trial("/new", P::Counting, Some("/new")),
+        Some(("/new".into(), "/target".into(), P::Counting))
+    );
+    // It was kept without a trial, or passed it.
+    assert_eq!(on_trial("/new", P::Counting, None), None);
+    assert_eq!(on_trial("/other", P::Counting, Some("/other")), None);
+    // The other methods write the record before anything can start the new system.
+    assert_eq!(on_trial("/new", P::Oneshot, Some("/new")), None);
+}
+
+#[test]
+fn a_failed_boot_led_to_the_system_that_the_host_fell_back_to() {
+    let led_to = |previous: &str, system| {
+        FailedBoot {
+            system: "/failed".into(),
+            target: "/failed".into(),
+            previous: previous.into(),
+            boot_id: String::new(),
+            message: String::new(),
+        }
+        .led_to(system)
+    };
+    assert!(led_to("/back", "/back"));
+    assert!(!led_to("/back", "/other"));
+    // It could not go back.
+    assert!(!led_to("/failed", "/failed"));
+}

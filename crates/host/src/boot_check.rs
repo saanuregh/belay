@@ -98,7 +98,9 @@ pub fn boot_check(toplevel: &Path) -> Result<i32, Error> {
         return Ok(exit::OK);
     }
     let (passed, checks) = judge(&config);
-    let trial = staged.filter(|staged| staged.system == booted);
+    let trial = staged
+        .filter(|staged| staged.system == booted)
+        .or_else(|| cut_short(&booted));
     if passed {
         boot::remove_record(FALLBACK_MARKER)?;
         let failed: Option<FailedBoot> = boot::read_record(FAILED_FILE)?;
@@ -165,10 +167,20 @@ fn judge(config: &BelayConfig) -> (bool, Vec<CheckSample>) {
     }
 }
 
+/// The trial of a booted system whose install did not get to its staged record.
+fn cut_short(booted: &str) -> Option<Staged> {
+    let plan: Option<Plan> = boot::read_record(PLAN_FILE).unwrap_or_else(|error| {
+        eprintln!("belay-host: {error}; {booted} is not taken for a system on trial");
+        None
+    });
+    plan?.cut_short(booted, loader::profile_target(Path::new(booted)))
+}
+
 /// A staged system passed its boot check: it becomes the boot default. Under `counting`,
 /// `systemd-bless-boot` marks it good once `boot-complete.target` is reached.
 fn commit(staged: &Staged, kind: LoaderKind) -> Result<(), Error> {
-    let mut plan: Option<Plan> = boot::read_record(PLAN_FILE)?;
+    // Another system's plan says that it is on trial, should it boot after all.
+    let mut plan = boot::read_record(PLAN_FILE)?.filter(|plan: &Plan| plan.system == staged.system);
     if staged.protection != Protection::Counting {
         let proof = loader::commit(&staged.system, &staged.target, kind, &[])?;
         println!("committed {}: {}", staged.system, proof.join("; "));
@@ -177,7 +189,11 @@ fn commit(staged: &Staged, kind: LoaderKind) -> Result<(), Error> {
         }
     }
     loader::remove_staged()?;
-    boot::remove_record(FAILED_FILE)?;
+    // Why the host runs this system stays known.
+    let failed: Option<FailedBoot> = boot::read_record(FAILED_FILE)?;
+    if failed.is_some_and(|failed| !failed.led_to(&staged.system)) {
+        boot::remove_record(FAILED_FILE)?;
+    }
     if let Some(plan) = plan.as_mut() {
         plan.boot.staged = None;
         plan.boot.armed = false;
@@ -220,10 +236,15 @@ fn note_given_up(staged: Option<&Staged>, booted: &str, boot_id: &str) -> Result
     Ok(true)
 }
 
-/// Records a failed boot trial, and forgets the staged system and the plan to boot it.
+/// Records a failed boot trial, and forgets the plan to boot that system and the staged record. When its
+/// install was cut short, the record is that of an earlier system. It stays if the host falls back to that
+/// one, which is still on trial.
 fn record_failure(failed: &FailedBoot) -> Result<(), Error> {
     boot::write_record(FAILED_FILE, failed)?;
     boot::remove_record(PLAN_FILE)?;
+    if loader::staged().is_some_and(|staged| failed.led_to(&staged.system)) {
+        return Ok(());
+    }
     loader::remove_staged()
 }
 

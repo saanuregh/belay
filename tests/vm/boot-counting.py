@@ -30,6 +30,39 @@ with subtest("auto resolves to counting"):
     assert report["boot"]["protection"] == "counting", report
     assert report["boot"].get("resolved_from") == "auto", report
 
+
+def cut_short(system):
+    """Keeps `system` for the next boot, and kills the engine once `system` is the boot default."""
+    machine.succeed(
+        "cp /boot/loader/loader.conf /tmp/loader.conf",
+        # What it cannot say holds the engine up before it writes the record.
+        "systemd-run --quiet --collect --unit=cut-short sh -c "
+        f"'{system}/bin/belay-host start --confirm remote --goal boot 2>{stuck()}'",
+        "timeout 60 sh -c "
+        "'while cmp -s /boot/loader/loader.conf /tmp/loader.conf; do sleep 0.05; done; "
+        "systemctl kill --signal=KILL cut-short.service'",
+    )
+    assert systemd_boot_default() == system
+
+
+def fails_its_boot_check(system, back):
+    """Reboots into `system`, which must go back to `back` by itself; returns the report there."""
+    machine.succeed("systemd-run --quiet --on-active=1 systemctl reboot")
+    await_reboot()
+    assert booted() == system
+    await_reboot()
+    assert booted() == back, "the host did not go back"
+    report = wait_for_boot_check()
+    [warning] = report["boot"]["warnings"]
+    assert warning.startswith(system) and "checks not passing: boot" in warning, warning
+    return report
+
+
+with subtest("an install that was cut short is on trial too"):
+    cut_short(candidates["cut"])
+    assert staged() is None, staged()
+    fails_its_boot_check(candidates["cut"], base)
+
 with subtest("a failing boot check goes back to the newest system, not the booted one"):
     # Changes nothing a restart would, so it runs and is the default without having booted.
     config = candidates["config"]
@@ -125,7 +158,6 @@ with subtest("trying the failed system again gives it new tries"):
     assert not any("failed" in w for w in report["boot"].get("warnings", [])), report
 
 with subtest("goal boot leaves its record though nothing takes its words"):
-    # Without the record a failing boot check would not go back.
     for name, stderr in (("goal", LOST), ("rolled", stuck())):
         new = candidates[name]
         code, report = call(
@@ -135,3 +167,17 @@ with subtest("goal boot leaves its record though nothing takes its words"):
         assert systemd_boot_default() == new
         assert entry_name(new).endswith("+3.conf"), entry_name(new)
         assert staged()["system"] == new and staged()["armed"], staged()
+
+with subtest("a cut short install leaves the trial of the system before it"):
+    last = systemd_boot_default()
+    waiting = candidates["waiting"]
+    code, report = call(waiting, "start", "--confirm", "remote", "--goal", "boot")
+    assert code == 0 and staged()["system"] == waiting, (code, report)
+    cut_short(candidates["cut-again"])
+    assert staged()["system"] == waiting, staged()
+    machine.succeed("systemd-run --quiet --on-active=1 systemctl reboot")
+    for system in (candidates["cut-again"], waiting, last):
+        await_reboot()
+        assert booted() == system, (booted(), system)
+    wait_for_boot_check()
+    assert staged() is None, staged()

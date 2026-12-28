@@ -249,11 +249,17 @@ pub fn keep(
         set_profile(target)?;
         list_in_menu(&[&previous_target, target], new, kind)?;
     }
+    let on_trial = changes_boot && report.protection == Protection::Counting;
+    if on_trial {
+        // The commit makes it the default. Should nothing after that run any more, its boot check finds
+        // here that it is on trial.
+        report.staged = Some(new.to_string());
+        write_plan(new, &report)?;
+    }
     report.proof = commit(new, target, kind, environment)?;
-    if changes_boot && report.protection == Protection::Counting {
+    if on_trial {
         let name = counted_entry(new)?;
         report.armed = name.is_some();
-        report.staged = Some(new.to_string());
         if let Some(name) = name {
             report
                 .proof
@@ -277,15 +283,17 @@ fn finish(new: &str, boot: BootReport, boot_change: bool) -> Result<Kept, Error>
     // The profile link and the loader's files must survive a power cut as the records do.
     // SAFETY: sync has no preconditions.
     unsafe { libc::sync() };
-    boot::write_record(
-        PLAN_FILE,
-        &Plan {
-            system: new.to_string(),
-            boot: boot.clone(),
-        },
-    )?;
+    write_plan(new, &boot)?;
     let message = (boot_change && !boot.warnings.is_empty()).then(|| boot.warnings.join("; "));
     Ok(Kept { boot, message })
+}
+
+fn write_plan(new: &str, boot: &BootReport) -> Result<(), Error> {
+    let plan = Plan {
+        system: new.to_string(),
+        boot: boot.clone(),
+    };
+    boot::write_record(PLAN_FILE, &plan)
 }
 
 /// The shim's `boot`: keeps a changed system for the next boot ([`keep`], staged when the

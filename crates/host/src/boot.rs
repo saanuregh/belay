@@ -238,7 +238,7 @@ pub const STATE_DIR: &str = "/var/lib/belay";
 pub const STAGED_FILE: &str = "/var/lib/belay/staged.json";
 /// The last boot trial that failed its boot check or never got that far.
 pub const FAILED_FILE: &str = "/var/lib/belay/failed.json";
-/// The boot plan of the last commit or stage, for the system it was made for.
+/// How the next boot of the system that was kept last is protected ([`Plan`]).
 pub const PLAN_FILE: &str = "/var/lib/belay/boot.json";
 /// This boot's boot check verdict.
 pub const BOOT_CHECK_FILE: &str = "/run/belay/boot-check.json";
@@ -298,6 +298,11 @@ pub struct FailedBoot {
 }
 
 impl FailedBoot {
+    /// Whether the host fell back to `system`.
+    pub fn led_to(&self, system: &str) -> bool {
+        self.previous == system && self.system != system
+    }
+
     pub fn warning(&self) -> String {
         let now = if self.previous == self.system {
             "the host could not go back and stayed on it".to_string()
@@ -311,11 +316,34 @@ impl FailedBoot {
     }
 }
 
-/// `boot.json`: how the last commit or stage protected the restart into `system`.
+/// `boot.json`: how the last commit or stage protected the restart into `system`. With `counting` it is
+/// written before the installer runs, and while its `staged` names `system`, the next boot of that is a
+/// trial.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     pub system: String,
     pub boot: BootReport,
+}
+
+impl Plan {
+    /// The boot trial of `booted` when its install ended before it wrote the staged record, which comes
+    /// after `counting` made it the default. `target` is what the system profile points at for it.
+    pub fn cut_short(&self, booted: &str, target: String) -> Option<Staged> {
+        let on_trial = self.system == booted
+            && self.boot.protection == Protection::Counting
+            && self.boot.staged.as_deref() == Some(booted);
+        on_trial.then(|| Staged {
+            system: booted.to_string(),
+            target,
+            default: booted.to_string(),
+            // Not known. Only a loader whose files do not say what starts next would need it.
+            previous: booted.to_string(),
+            protection: Protection::Counting,
+            loader: LoaderKind::SystemdBoot,
+            armed: false,
+            staged_at: 0,
+        })
+    }
 }
 
 /// Reads a JSON record; `None` when it does not exist.
