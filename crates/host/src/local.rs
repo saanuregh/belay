@@ -25,6 +25,7 @@ use serde_json::json;
 
 use crate::journal::{self, Relay};
 use crate::systemd::{self, Ran};
+use crate::tell::tell;
 use crate::trial::TrialDir;
 use crate::{Failure, Options, shim};
 
@@ -84,12 +85,13 @@ fn print(line: &str) {
     let _ = write!(std::io::stdout(), "{begin}{line}");
 }
 
-/// Prints a line for the user. The terminal may be gone, which must not end this process.
+/// Prints a line for the user. A terminal that is gone or takes no output must not keep this process from
+/// seeing a Ctrl-C.
 fn say(text: &str) {
     if ENTRIES.load(Ordering::SeqCst) {
         print(&format!("{}\n", json!({"MESSAGE": text})));
     } else {
-        let _ = writeln!(std::io::stderr(), "{text}");
+        tell(text.to_string());
     }
 }
 

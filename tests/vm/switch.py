@@ -151,11 +151,17 @@ with subtest("a second Ctrl-C leaves at once, and the rollback goes on"):
 
 with subtest("Ctrl-C goes back though the terminal takes no output"):
     build_next(slow)
+    # Holds up the engine's `start` for a moment, as a round of checks does, so that it says something.
+    machine.succeed(
+        "systemd-run --quiet --setenv=PATH=/run/current-system/sw/bin flock /run/belay/lock "
+        "sh -c 'until pgrep -f \"belay-host star[t]\"; do sleep 0.1; done; sleep 1'"
+    )
     # As root nothing stands between the engine and the terminal, which closes only after the switch would
     # have been kept.
     status, output = terminal(
         [*SWITCH, "-v", *IMPURE],
-        {"wait": "activating the configuration", "stall": True, "send": CTRL_C},
+        {"wait": "Switching in a trial", "stall": True},
+        {"wait": "", "pause": 4, "send": CTRL_C},
         {"wait": "", "pause": 15, "close": True},
         root=True,
     )

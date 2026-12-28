@@ -39,7 +39,7 @@ try:
             child.send(step["send"])
         elif "signal" in step:
             child.kill(getattr(signal, step["signal"]))
-        else:
+        elif step.get("close"):
             child.close(force=False)
             break
     else:
