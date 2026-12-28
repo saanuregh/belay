@@ -23,12 +23,16 @@ fn systems(items: &[&str]) -> Vec<String> {
 #[test]
 fn probe_reads_the_login_keys_and_the_engines_status() {
     let text = format!(
-        "uid=1000\ntrusted-public-keys=cache:a op-1:b\nengine=0\n{}\n",
+        "uid=1000\nengine-path=/nix/store/e/bin/belay-host\ntrusted-public-keys=cache:a op-1:b\nengine=0\n{}\n",
         report(r#","boot":{"protection":"oneshot","armed":false}"#)
     );
     let probe = parse_probe(&text).unwrap();
     assert_eq!(probe.uid, 1000);
     assert_eq!(probe.trusted_keys, Ok(systems(&["cache:a", "op-1:b"])));
+    assert_eq!(
+        probe.engine_path.as_deref(),
+        Some("/nix/store/e/bin/belay-host")
+    );
     let (code, engine) = probe.engine.unwrap();
     assert_eq!(code, Some(0));
     assert_eq!(engine.boot.unwrap().protection, Protection::Oneshot);

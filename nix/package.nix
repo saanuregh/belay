@@ -12,11 +12,6 @@
 }:
 let
   workspace = lib.importTOML ../Cargo.toml;
-in
-rustPlatform.buildRustPackage {
-  pname = "belay";
-  inherit (workspace.workspace.package) version;
-
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -25,6 +20,15 @@ rustPlatform.buildRustPackage {
       ../crates
     ];
   };
+in
+rustPlatform.buildRustPackage {
+  pname = "belay";
+  inherit (workspace.workspace.package) version;
+
+  inherit src;
+
+  # Lets `belay doctor` tell this belay from another one of the same version.
+  env.BELAY_SOURCE = import ../crates/deploy/src/source-id.nix src;
 
   cargoLock.lockFile = ../Cargo.lock;
   cargoBuildFlags = [ "--package=belay" ];

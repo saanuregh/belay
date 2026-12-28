@@ -74,6 +74,28 @@ pub struct Flake {
     pub url: String,
     pub revision: Option<String>,
     pub place: Place,
+    /// Its input named `belay`, as the lock file has it.
+    pub belay: Option<Box<LockedInput>>,
+}
+
+/// An input of a flake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedInput {
+    /// When the locked commit was made, in seconds since 1970.
+    pub made: i64,
+    /// The source that the flake names, as attributes of a flake reference.
+    pub original: serde_json::Value,
+}
+
+/// The input `name` of the flake whose locks `nix flake metadata` printed.
+fn locked_input(locks: &serde_json::Value, name: &str) -> Option<LockedInput> {
+    let root = &locks["nodes"][locks["root"].as_str()?];
+    // One that follows another flake's input is a path and not a name.
+    let node = &locks["nodes"][root["inputs"][name].as_str()?];
+    Some(LockedInput {
+        made: node["locked"]["lastModified"].as_i64()?,
+        original: node.get("original")?.clone(),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +156,8 @@ impl Flake {
             url: String,
             resolved: Resolved,
             revision: Option<String>,
+            #[serde(default)]
+            locks: serde_json::Value,
         }
         #[derive(Deserialize)]
         struct Resolved {
@@ -151,6 +175,7 @@ impl Flake {
             url,
             resolved,
             revision,
+            locks,
         } = serde_json::from_str(json).map_err(|source| {
             Error::failed("cannot read the output of `nix flake metadata`").with_source(source)
         })?;
@@ -174,6 +199,7 @@ impl Flake {
             url,
             revision,
             place,
+            belay: locked_input(&locks, "belay").map(Box::new),
         })
     }
 

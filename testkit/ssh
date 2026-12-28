@@ -7,7 +7,8 @@ null when `nix config show` fails), `engine` (null without belay-host, else `{"e
 `delay` as below),
 `sudo` (`"nopasswd"` or the password `sudo --stdin` accepts), `sudo_error` (what sudo says instead of
 accepting any password), `unreachable`, `asks` (it only lets in a login that may ask), and `holds` (the seconds
-until somebody approves its first login, of which the fake waits four at most). Remote builds
+until somebody approves its first login, of which the fake waits four at most), `forgets` (it wants that approval
+at every later login, and nobody gives it), and `engine_path` (where its engine is in the store). Remote builds
 print `build_log` on stderr, then the output path STUB_TOPLEVELS names for the derivation, after
 `build_delay` seconds; `build_exit` fails them.
 
@@ -70,6 +71,12 @@ if host.get("asks") and "BatchMode=yes" in options:
     print(f"{address}: Permission denied (publickey).", file=sys.stderr)
     sys.exit(255)
 
+if host.get("forgets"):
+    logins = os.path.join(os.environ["STUB_STATE"], address + ".logins")
+    if os.path.exists(logins):
+        host["holds"] = 1000
+    open(logins, "w").close()
+
 approved = os.path.join(os.environ.get("STUB_STATE", ""), address + ".approved")
 if host.get("holds") and not os.path.exists(approved):
     sys.stderr.write("# To authenticate, visit: https://login.example.net/a/1")
@@ -86,6 +93,7 @@ if host.get("holds") and not os.path.exists(approved):
 folder = host.get("folder")
 if command[:2] == ["sh", "-c"] and command[2].startswith("printf 'uid="):
     print(f"uid={host['uid']}")
+    print(f"engine-path={host.get('engine_path', '')}")
     if host.get("keys") is not None:
         print("trusted-public-keys=" + " ".join(host["keys"]))
     else:

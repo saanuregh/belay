@@ -5,6 +5,7 @@ mod check;
 mod child;
 mod cli;
 mod commands;
+mod doctor;
 mod drive;
 mod engine;
 mod error;
@@ -186,6 +187,7 @@ fn run(raw_args: Vec<std::ffi::OsString>) -> Result<i32> {
         Command::Switch(options) => local::switch(&global, &options),
         Command::BuildHere(options) => local::build(&global, &options),
         Command::RollbackHere { to, pick } => local::rollback(&global, source, to, pick),
+        Command::Doctor(selection) => doctor::doctor(&global, &selection, here),
         Command::Plan { selection, diff } => plan(&global, &selection, diff),
         Command::Build(selection) => build(&global, &selection),
         Command::Deploy(selection, options) => run::deploy(&global, &selection, &options),

@@ -62,6 +62,8 @@ pub enum Command {
         long: bool,
     },
     Version,
+    /// Without a selector: every machine.
+    Doctor(Selection),
     Plan {
         selection: Selection,
         diff: bool,
@@ -422,6 +424,10 @@ fn finalize(
                 return Ok(Command::CheckHere);
             }
             Ok(Command::Check(make_selection(c.selectors, c.all)?))
+        }
+        RawCommand::Doctor(d) => {
+            forbid_dd("doctor")?;
+            Ok(Command::Doctor(make_selection(d.selectors, false)?))
         }
         RawCommand::Plan(p) => {
             forbid_dd("plan")?;
