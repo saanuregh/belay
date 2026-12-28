@@ -101,9 +101,9 @@ fn leave(color: ColorMode, json: bool) {
     std::process::exit(code);
 }
 
-/// Ends belay without a word, because its terminal takes none. What it started goes on by itself.
+/// Ends belay without a word, because its terminal takes none. What it started goes on by itself, and may
+/// need the run's folder, whose link keeps a system that is being installed from garbage collection.
 fn give_up() {
-    hooks::RunDir::remove_all();
     std::process::exit(exit::INTERRUPTED);
 }
 
