@@ -352,18 +352,23 @@ mod tests {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut pipe = child.stdout.take().unwrap();
         let ended = AtomicBool::new(false);
-        child.wait().unwrap();
-        ended.store(true, Ordering::Release);
         let mut read = 0;
-        drain(&mut pipe, &ended, |bytes| {
-            if read == 0 {
-                std::thread::sleep(Duration::from_millis(1200));
-            }
-            read += bytes.len();
-        })
-        .unwrap();
+        std::thread::scope(|scope| {
+            let mut pipe = child.stdout.take().unwrap();
+            // A pipe may be too small for all of it, so the program ends only while it is read.
+            scope.spawn(|| {
+                child.wait().unwrap();
+                ended.store(true, Ordering::Release);
+            });
+            drain(&mut pipe, &ended, |bytes| {
+                if read == 0 {
+                    std::thread::sleep(Duration::from_millis(1200));
+                }
+                read += bytes.len();
+            })
+            .unwrap();
+        });
         assert_eq!(read, 60_000, "and nothing of what it left behind");
     }
 
