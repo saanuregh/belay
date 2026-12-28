@@ -21,7 +21,7 @@ use crate::settle;
 use crate::setup::OnDemand;
 use crate::terminal;
 use crate::ui::errln;
-use crate::ui::progress::HostJob;
+use crate::ui::progress::{self, HostJob};
 use crate::ui::{self, Palette};
 
 /// How `belay restart` left one host.
@@ -213,9 +213,16 @@ fn restart_one(global: &Global, on_demand: &OnDemand, host: &Host) -> Ended {
     let Some(owed) = engine::restart_owed(&report) else {
         return Ended::new(Status::NotNeeded, Some(report), None);
     };
-    errln!("belay: {name}: restart needed: {}", restart::why(owed));
-    if let Some(why) = restart::unprotected(report.boot.as_ref()) {
-        errln!("belay: {name}: warning: {why}");
+    let palette = progress::marks();
+    if palette.styled {
+        let mark = palette.warn_mark();
+        let block = restart::block(palette, &mark, name, "needs a restart", &report);
+        errln!("{block}");
+    } else {
+        errln!("belay: {name}: restart needed: {}", restart::summary(owed));
+        if let Some(why) = restart::unprotected(report.boot.as_ref()) {
+            errln!("belay: {name}: warning: {why}");
+        }
     }
     let job = HostJob::alone(name, "restarting", !asks);
     let ended = match restart::restart(&session, host, engine::CURRENT, &report, &job) {

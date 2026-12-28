@@ -2,25 +2,78 @@
 
 use std::time::Instant;
 
+use belay_protocol::Report;
+
 use super::HostRun;
 use crate::cli::{DeployOptions, Global};
 use crate::drive::{Driven, words};
 use crate::engine;
 use crate::interrupt;
+use crate::inventory::{Host, RestartWhen};
 use crate::report::ending::Look;
 use crate::report::{Outcome, RestartStep};
-use crate::restart::{self, Plan, Restarted};
+use crate::restart::{self, Answer, Plan, Restarted};
 use crate::session::Session;
 use crate::settle;
+use crate::ui::errln;
+use crate::ui::progress;
+
+/// Whether the restarts of this run are asked for.
+pub(super) struct Asking {
+    when: Option<RestartWhen>,
+    /// The operator said yes to every protected restart of this run.
+    all: bool,
+}
+
+impl Asking {
+    pub(super) fn new(options: &DeployOptions) -> Asking {
+        Asking {
+            when: options.restart,
+            all: false,
+        }
+    }
+
+    fn when(&self, host: &Host) -> RestartWhen {
+        self.when.unwrap_or(host.deploy.restart.when)
+    }
+
+    /// Whether [`restart::Answer::All`] could spare a question about this host.
+    pub(super) fn may_spare(&self, host: &HostRun) -> bool {
+        let config = &host.reached.host;
+        host.settled.is_none()
+            && self.when(config) == RestartWhen::Ask
+            && config.deploy.restart.message.is_none()
+    }
+
+    fn agreed(&mut self, host: &Host, report: &Report, offer_all: bool) -> bool {
+        if self.all && restart::needs_no_question(host, report) {
+            let palette = progress::marks();
+            let text = "restarting without asking, as you chose";
+            let mark = palette.active_mark();
+            let block = restart::block(palette, &mark, &host.name, text, report);
+            errln!("\n{block}");
+            return true;
+        }
+        match restart::ask(host, report, offer_all && !self.all) {
+            Answer::Yes => true,
+            Answer::No => false,
+            Answer::All => {
+                self.all = true;
+                true
+            }
+        }
+    }
+}
 
 /// Handles the restart a kept host owes, after its wave settled. `lost` is a host of the wave that did
-/// not come back from its own.
+/// not come back from its own; `offer_all` says that a later host may owe a restart too.
 pub(super) fn restart_host(
     global: &Global,
-    options: &DeployOptions,
+    asking: &mut Asking,
     session: &Session,
     host: &mut HostRun,
     lost: Option<&str>,
+    offer_all: bool,
 ) {
     let Some(settled) = host.settled.as_mut() else {
         return;
@@ -32,8 +85,7 @@ pub(super) fn restart_host(
         return;
     }
     let config = &host.reached.host;
-    let when = options.restart.unwrap_or(config.deploy.restart.when);
-    let decision = match restart::plan(when, &report) {
+    let decision = match restart::plan(asking.when(config), &report) {
         Plan::NotNeeded => None,
         Plan::Owed(why) => Some(Err(why)),
         Plan::Ask | Plan::Restart if interrupt::interrupted() => {
@@ -45,7 +97,7 @@ pub(super) fn restart_host(
         Plan::Ask if global.non_interactive => {
             Some(Err("not asked with --non-interactive".to_string()))
         }
-        Plan::Ask if restart::ask(config, &report) => Some(Ok(())),
+        Plan::Ask if asking.agreed(config, &report, offer_all) => Some(Ok(())),
         Plan::Ask => Some(Err("not restarted now".to_string())),
         Plan::Restart => Some(Ok(())),
     };
@@ -53,7 +105,7 @@ pub(super) fn restart_host(
         let reasons = report
             .restart
             .as_ref()
-            .map(restart::why)
+            .map(restart::summary)
             .unwrap_or_default();
         let runs = match settled.trial {
             "staged" => "kept for the next boot, not running yet",
@@ -96,6 +148,8 @@ pub(super) fn restart_host(
                     settled.details.insert(0, why);
                     settled.details.extend(after.as_ref().map(words::state));
                     settled.report = after;
+                    // What went wrong here may go wrong on the next host too.
+                    asking.all = false;
                     RestartStep::Failed
                 }
                 Restarted::Interrupted(why) => {
@@ -114,7 +168,12 @@ pub(super) fn restart_host(
 
 /// Waits for the checks that do not decide, on a host where this run activated or booted the new
 /// system.
-pub(super) fn settle_host(session: &Session, host: &mut HostRun, since: Instant) {
+pub(super) fn settle_host(
+    asking: &mut Asking,
+    session: &Session,
+    host: &mut HostRun,
+    since: Instant,
+) {
     let restarted = host.restart == RestartStep::Done;
     let Some(settled) = host.settled.as_mut() else {
         return;
@@ -123,5 +182,6 @@ pub(super) fn settle_host(session: &Session, host: &mut HostRun, since: Instant)
         && (settled.trial == "kept" || restarted);
     if runs_new && let Some(warning) = settle::wait(session, &host.reached.host, since, &host.job) {
         settled.details.push(warning);
+        asking.all = false;
     }
 }

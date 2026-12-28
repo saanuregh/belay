@@ -5,7 +5,17 @@
 import json
 import unittest
 
-from harness import answer, belay, deploying, ended, engine, engine_calls, new
+from harness import (
+    answer,
+    belay,
+    deploying,
+    ended,
+    engine,
+    engine_calls,
+    inventory,
+    new,
+    on_terminal,
+)
 
 PROTECTED = {"protection": "oneshot", "resolved_from": "auto", "armed": True}
 
@@ -263,3 +273,126 @@ class Command(unittest.TestCase):
         self.assertEqual(run.code, 0, run.err)
         self.assertEqual(engine_calls(run, "restart"), [])
         self.assertIn("no restart needed", run.out)
+
+
+def owes(host, services=9, comes_back=True, **boot):
+    """An engine whose new system owes a restart that goes back by itself, unless `boot` says otherwise."""
+    boot = {**PROTECTED, "staged": new(host), **boot}
+    units = [{"kind": "unit", "name": f"held{n}.service"} for n in range(services)]
+    reasons = [{"kind": "kernel"}, *units, {"kind": "module-options"}]
+    fake = engine(host, restart={"needed": True, "reasons": reasons}, boot=boot)
+    fake["restart"] = answer(0, boot=boot)
+    booted = new(host) if comes_back else "/nix/store/r"
+    fake["status"]["restart"] = [
+        answer(
+            0,
+            boot_id="b2",
+            running=booted,
+            booted=booted,
+            boot_default=booted,
+            boot_check={"state": "passed"},
+        )
+    ]
+    return fake
+
+
+class Question(unittest.TestCase):
+    """`restart.when = "ask"` on a terminal. canary is in a wave before web-1 and web-2."""
+
+    def deploy(self, *answers, message=None, waits=None, options=(), **engines):
+        evaluated = inventory()
+        if waits:
+            evaluated[waits].update(optionalChecks=True, bootCheckTimeout=1)
+        evaluated["canary"]["deploy"]["restart"]["when"] = "ask"
+        evaluated["web-2"]["deploy"]["restart"]["message"] = message
+        engines = {host.replace("_", "-"): fake for host, fake in engines.items()}
+        fixture = deploying(**{h.replace("-", "_"): f for h, f in engines.items()})
+        return on_terminal(
+            "deploy",
+            *engines,
+            *options,
+            answers=[(f"Restart {host} now?", f"{key}\n") for host, key in answers],
+            fixture=fixture,
+            inventory=evaluated,
+        )
+
+    def restarted(self, run):
+        return [address for address, *_ in engine_calls(run, "restart")]
+
+    def test_it_is_short_and_says_what_a_failed_boot_does(self):
+        run = self.deploy(("web-1", "n"), web_1=owes("web-1"))
+        self.assertEqual(run.code, 0, run.out)
+        self.assertIn("▲ web-1 needs a restart", run.out)
+        self.assertIn("changed    kernel, module options, 9 services", run.out)
+        self.assertIn("a failed boot goes back to the old system", run.out)
+        self.assertIn("Restart web-1 now? [y/N]", run.out)
+        self.assertNotIn("held0.service", run.out)
+        self.assertEqual(self.restarted(run), [])
+        run = self.deploy(("web-1", "y"), web_1=owes("web-1", services=1))
+        self.assertIn("kernel, module options, unit held0.service", run.out)
+        self.assertEqual(self.restarted(run), ["web-1"])
+
+    def test_all_covers_the_later_hosts_that_go_back_by_themselves(self):
+        run = self.deploy(("canary", "a"), canary=owes("canary"), web_1=owes("web-1"))
+        self.assertEqual(run.code, 0, run.out)
+        self.assertEqual(self.restarted(run), ["canary", "web-1"])
+        self.assertIn("web-1 restarting without asking, as you chose", run.out)
+        self.assertNotIn("Restart web-1 now?", run.out)
+
+    def test_all_still_asks_where_a_restart_needs_a_look(self):
+        unprotected = {"protection": "none", "armed": False}
+        for later in (
+            {"web_1": owes("web-1", **unprotected)},
+            {"web_1": owes("web-1", armed=False)},
+            {"web_1": owes("web-1", staged=None)},
+        ):
+            run = self.deploy(
+                ("canary", "a"), ("web-1", "n"), canary=owes("canary"), **later
+            )
+            self.assertIn("Restart web-1 now?", run.out)
+            self.assertEqual(self.restarted(run), ["canary"], run.out)
+        run = self.deploy(
+            ("canary", "a"),
+            ("web-2", "n"),
+            message="Unlock its disk at the console.",
+            canary=owes("canary"),
+            web_1=owes("web-1"),
+            web_2=owes("web-2"),
+        )
+        self.assertIn("Unlock its disk at the console.", run.out)
+        self.assertEqual(self.restarted(run), ["canary", "web-1"], run.out)
+
+    def test_all_ends_when_a_restart_fails(self):
+        run = self.deploy(
+            ("canary", "a"),
+            ("web-1", "n"),
+            options=["--keep-going"],
+            canary=owes("canary", comes_back=False),
+            web_1=owes("web-1"),
+        )
+        self.assertEqual(run.code, 4, run.out)
+        self.assertEqual(self.restarted(run), ["canary"])
+
+    def test_all_ends_when_checks_stay_down(self):
+        down = {"name": "samba", "unit": "s.service", "state": "pending"}
+        canary = {**owes("canary"), "check": answer(75, checks=[down])}
+        run = self.deploy(
+            ("canary", "a"),
+            ("web-1", "n"),
+            waits="canary",
+            canary=canary,
+            web_1=owes("web-1"),
+        )
+        self.assertIn("not passing after 1 s: samba", run.out)
+        self.assertEqual(self.restarted(run), ["canary"], run.out)
+
+    def test_all_is_offered_only_while_a_later_host_may_ask(self):
+        run = self.deploy(
+            ("canary", "n"),
+            ("web-1", "a"),
+            canary=owes("canary"),
+            web_1=owes("web-1"),
+        )
+        self.assertIn("Restart canary now? [y]es, [N]o, [a]ll", run.out)
+        self.assertIn("Restart web-1 now? [y/N]", run.out)
+        self.assertEqual(self.restarted(run), [], run.out)

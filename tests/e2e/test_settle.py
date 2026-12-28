@@ -17,6 +17,7 @@ from harness import (
     engine_calls,
     inventory,
     new,
+    on_terminal,
     prepared,
     repository,
 )
@@ -68,8 +69,28 @@ class Deploy(unittest.TestCase):
         self.assertEqual(len(engine_calls(run, "check")), 3)
         self.assertIn("web-1: waiting up to 300 s", run.err)
         self.assertIn("drive: curl: (22) error: 502", run.err)
+        self.assertIn("web-1: all checks pass after", run.err)
         self.assertNotIn("not passing", run.out)
         self.assertEqual(ended(run)["web-1"].word, "switched")
+
+    def test_a_terminal_shows_each_check_on_its_own_line(self):
+        down = checked(
+            75,
+            app=None,
+            drive="belay-check-drive.service ended with exit-code: curl: (22) error: 502",
+            samba="samba-smbd.service is inactive (dead)",
+        )
+        run = on_terminal(
+            "deploy",
+            "web-1",
+            fixture=deploying(web_1=engine("web-1", check=[down, HEALTHY])),
+            inventory=waiting("web-1"),
+        )
+        self.assertEqual(run.code, 0, run.out)
+        self.assertIn("web-1 waiting up to 5m 00s for 2 checks", run.out)
+        self.assertRegex(run.out, r"\n    drive      curl: \(22\) error: 502 *\n")
+        self.assertRegex(run.out, r"\n    samba      samba-smbd.service is inactive")
+        self.assertRegex(run.out, r"✓ web-1 all checks pass · \d+s")
 
     def test_a_check_that_stays_down_is_a_warning_and_later_waves_go_on(self):
         fake = engine("canary", check=DOWN)

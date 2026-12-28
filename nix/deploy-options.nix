@@ -101,7 +101,10 @@ in
       message = mkOption {
         type = types.nullOr types.str;
         default = null;
-        description = "Shown before asking to restart this host.";
+        description = ''
+          Shown before asking to restart this host. Such a host is always asked about, also after
+          the answer that covers all protected hosts.
+        '';
       };
       timeout = mkOption {
         type = types.ints.positive;

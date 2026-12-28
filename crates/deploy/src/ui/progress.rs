@@ -70,8 +70,9 @@ pub fn nix_stderr() -> Stderr<'static> {
     }
 }
 
-/// For the marks of the rows, which are drawn without colour too (`NO_COLOR`).
-fn marks() -> Palette {
+/// How stderr is styled: for the marks of the rows, which are drawn without colour too (`NO_COLOR`), and
+/// for the lines beside them.
+pub fn marks() -> Palette {
     Palette {
         styled: COLOURED.load(Ordering::Acquire),
     }

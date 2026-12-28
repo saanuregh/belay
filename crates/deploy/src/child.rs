@@ -32,6 +32,8 @@ pub enum Stderr<'a> {
     Forward(Option<&'a str>),
     /// This function, as it comes. It is captured too.
     To(&'a (dyn Fn(&[u8]) + Sync)),
+    /// This function, line by line, without escape sequences. It is captured too.
+    Lines(&'a (dyn Fn(&str) + Sync)),
     Capture,
 }
 
@@ -232,7 +234,9 @@ pub fn capture_within(
         .stdout(Stdio::piped())
         .stderr(match stderr {
             Stderr::Inherit => Stdio::inherit(),
-            Stderr::Forward(_) | Stderr::To(_) | Stderr::Capture => Stdio::piped(),
+            Stderr::Forward(_) | Stderr::To(_) | Stderr::Lines(_) | Stderr::Capture => {
+                Stdio::piped()
+            }
         });
     let mut child = command
         .spawn()
@@ -261,6 +265,7 @@ pub fn capture_within(
                     match stderr {
                         Stderr::Forward(Some(name)) => errln!("{name} | {line}"),
                         Stderr::Forward(None) => errln!("{line}"),
+                        Stderr::Lines(listen) => listen(&line),
                         Stderr::Inherit | Stderr::To(_) | Stderr::Capture => {}
                     }
                     text.push_str(&line);

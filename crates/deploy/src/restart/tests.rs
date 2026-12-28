@@ -83,14 +83,14 @@ fn auto_refuses_a_system_staged_without_its_one_time_entry() {
 fn reasons_in_words() {
     let owed = report(OWED, "");
     assert_eq!(
-        reasons(owed.restart.as_ref().unwrap()),
+        reasons(owed.restart.as_ref().unwrap(), 3),
         "kernel, unit held.service"
     );
     let kept = report(
         r#"{"needed":true,"reasons":[{"kind":"not-activated"}]}"#,
         "",
     );
-    assert_eq!(reasons(kept.restart.as_ref().unwrap()), "not-activated");
+    assert_eq!(reasons(kept.restart.as_ref().unwrap(), 3), "not-activated");
 }
 
 #[test]

@@ -16,30 +16,36 @@ pub fn present() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
-/// Asks a `[y/N]` question on `/dev/tty`: the one way belay asks for a yes. No terminal, Ctrl-C, or any
-/// answer other than yes means no.
+/// Asks a `[y/N]` question on `/dev/tty`. No terminal, Ctrl-C, or any answer other than yes means no.
 pub fn yes(question: &str) -> bool {
+    answer(&format!("{question} [y/N]")).is_some_and(|reply| is(&reply, "yes"))
+}
+
+/// Whether `reply` is `word` or its first letter.
+pub fn is(reply: &str, word: &str) -> bool {
+    reply.eq_ignore_ascii_case(word) || reply.eq_ignore_ascii_case(&word[..1])
+}
+
+/// Asks on `/dev/tty` and returns the line typed: the one way belay asks for a yes. `None` without a
+/// terminal or after Ctrl-C.
+pub fn answer(question: &str) -> Option<String> {
     let _pause = crate::ui::progress::PauseGuard::acquire();
-    let Ok(mut tty) = OpenOptions::new().read(true).write(true).open("/dev/tty") else {
-        return false;
-    };
+    let mut tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
     // What was typed before the question does not answer it.
     let _ = tcflush(&tty, FlushArg::TCIFLUSH);
-    let asked = tty
-        .write_all(format!("{question} [y/N] ").as_bytes())
-        .and_then(|()| tty.flush());
-    if asked.is_err() {
-        return false;
-    }
+    tty.write_all(format!("{question} ").as_bytes())
+        .and_then(|()| tty.flush())
+        .ok()?;
     // One read is one line. Read directly, because a buffered reader retries a read that Ctrl-C
     // interrupted.
     let mut answer = [0; 64];
-    let Ok(length) = tty.read(&mut answer) else {
-        return false;
-    };
-    let reply = answer[..length].trim_ascii();
-    !interrupt::interrupted()
-        && (reply.eq_ignore_ascii_case(b"y") || reply.eq_ignore_ascii_case(b"yes"))
+    let length = tty.read(&mut answer).ok()?;
+    let reply = String::from_utf8_lossy(answer[..length].trim_ascii()).into_owned();
+    (!interrupt::interrupted()).then_some(reply)
 }
 
 /// Restores terminal cursor visibility and `belay`'s non-`SA_RESTART` `SIGINT` handler after any
