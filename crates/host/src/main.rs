@@ -90,6 +90,14 @@ fn main() {
     let json = args.iter().any(|arg| arg == "--json");
     let restart = args.first().map(String::as_str) == Some("restart");
     let code = match dispatch(&args) {
+        Ok((report, code, lines)) if restart => {
+            // The reboot does not depend on who reads the report. A failed print ends only that thread.
+            tell::patiently(move || {
+                print_report(&report, json, &lines);
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            });
+            code
+        }
         Ok((report, code, lines)) => {
             print_report(&report, json, &lines);
             code
@@ -113,8 +121,6 @@ fn main() {
         }
     };
     if restart && code == exit::OK {
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
         std::process::exit(boot_check::reboot_now());
     }
     std::process::exit(code);
