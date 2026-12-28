@@ -9,6 +9,7 @@ mod local;
 mod report;
 mod shim;
 mod systemd;
+mod tell;
 mod trial;
 mod worker;
 

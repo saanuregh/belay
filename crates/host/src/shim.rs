@@ -23,6 +23,7 @@ use belay_host::outcome::{self, TrialFiles};
 use belay_host::state::TrialState;
 use belay_protocol::{Goal, Phase, RefusalReason, ResultKind, exit, units};
 
+use crate::tell::tell;
 use crate::trial::{self, StartOptions, TrialDir, read_optional};
 use crate::worker::ACTIVATION_FILE;
 use crate::{Failure, journal, systemd};
@@ -301,10 +302,10 @@ fn next_boot(toplevel: &Path) -> Result<i32, Failure> {
         crate::loader::Activated::No,
     )?;
     crate::loader::tell_kept(&new, &kept);
-    eprintln!(
+    tell(format!(
         "belay: nothing was activated: {new} has another init interface, so it runs only after \
          a reboot"
-    );
+    ));
     Ok(exit::NEEDS_REBOOT)
 }
 

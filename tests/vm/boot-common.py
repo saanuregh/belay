@@ -40,9 +40,26 @@ def boot_id():
     return sh("cat /proc/sys/kernel/random/boot_id")
 
 
-def call(system, *arguments):
+# A stderr that refuses every word, as after a lost connection.
+LOST = "/dev/full"
+
+
+def stuck():
+    """A stderr that takes no word and refuses none, as a terminal after Ctrl-S: a full pipe."""
+    machine.succeed(
+        "mkfifo /tmp/stuck",
+        "systemd-run --quiet --setenv=PATH=/run/current-system/sw/bin "
+        "sh -c 'exec sleep infinity <>/tmp/stuck'",
+    )
+    machine.execute("timeout 1 cat /dev/zero >/tmp/stuck")
+    return "/tmp/stuck"
+
+
+def call(system, *arguments, stderr=None):
     """Runs a system's belay-host and returns its exit status and JSON report."""
     command = f"{system}/bin/belay-host {' '.join(arguments)} --json"
+    if stderr is not None:
+        command = f"timeout 120 {command} 2>{stderr}"
     status, output = machine.execute(command)
     try:
         return status, json.loads(output)

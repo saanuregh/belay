@@ -123,3 +123,15 @@ with subtest("trying the failed system again gives it new tries"):
     report = status()
     assert report["boot"]["armed"] and report["boot_default"] == panic, report
     assert not any("failed" in w for w in report["boot"].get("warnings", [])), report
+
+with subtest("goal boot leaves its record though nothing takes its words"):
+    # Without the record a failing boot check would not go back.
+    for name, stderr in (("goal", LOST), ("rolled", stuck())):
+        new = candidates[name]
+        code, report = call(
+            new, "start", "--confirm", "remote", "--goal", "boot", stderr=stderr
+        )
+        assert code == 0 and report["result"] == "ok", (code, report)
+        assert systemd_boot_default() == new
+        assert entry_name(new).endswith("+3.conf"), entry_name(new)
+        assert staged()["system"] == new and staged()["armed"], staged()

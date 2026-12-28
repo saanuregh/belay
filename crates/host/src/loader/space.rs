@@ -16,12 +16,15 @@ use belay_host::config::BelayConfig;
 use belay_protocol::Protection;
 
 use super::{BootPlan, booted, fallback, menu_limit, plan, profile_target};
+use crate::tell::tell;
 use crate::trial::profile::{generation_target, newest_systems, profile_points_at};
 
 /// Why `new` does not fit on the boot partition, when that is certain.
 pub fn shortage(new: &str) -> Option<String> {
     look(new).unwrap_or_else(|error| {
-        eprintln!("belay-host: {error}; the room on the boot partition is not known");
+        tell(format!(
+            "belay-host: {error}; the room on the boot partition is not known"
+        ));
         None
     })
 }
