@@ -32,6 +32,8 @@ belay exec HOST --sudo -- belay-host check                        # run every ch
 
 ## A deploy that is refused
 
+belay names the `belay doctor` that says how to fix what refused the hosts.
+
 - **A trial is in progress.** Wait for it, or settle it with `belay confirm HOST` or `belay rollback HOST`.
 - **An inhibitor.** NixOS refuses to replace something it cannot replace at run time, such as D-Bus. Use
   `belay deploy --goal boot HOST` and restart.

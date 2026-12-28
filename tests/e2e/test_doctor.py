@@ -236,3 +236,22 @@ class Doctor(unittest.TestCase):
         run = during("doctor", "web-1", when=checked, act=act, fixture=fleet(), env=env)
         self.assertEqual(run.code, 130, run.err)
         self.assertLess(time.monotonic() - started, 10)
+
+    def test_a_refused_deploy_names_the_doctor_of_the_refused_hosts(self):
+        fixture = fleet(
+            web_1={"unreachable": True}, canary={"engine": awaiting_confirm()}
+        )
+        run = belay(
+            "deploy", "--all", "--file", "x.nix", "--attr", "all", fixture=fixture
+        )
+        self.assertEqual(run.code, 3, run.err)
+        self.assertTrue(
+            run.err.endswith(
+                "  see: belay doctor canary web-1 --file x.nix --attr all\n"
+            ),
+            run.err,
+        )
+        # Doctor looks at the addresses of the flake, so it says nothing about this one.
+        run = belay("deploy", "web-1", "--address", "web-1=deny", fixture=fixture)
+        self.assertEqual(run.code, 3, run.err)
+        self.assertNotIn("belay doctor", run.err)

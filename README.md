@@ -38,7 +38,7 @@ belay tries a new system before keeping it:
 - **Builds from your machine:** a host takes them when the login is root or in its `nix.settings.trusted-users`,
   or when it trusts your [signing key](#operator-settings). Otherwise belay builds on the host.
 - **Every selected host reachable:** `deploy` refuses the whole run, before any change, when one is not.
-  `belay plan` shows which.
+  `belay plan` shows which, and the refusal names the `belay doctor` that says how to fix it.
 
 Before a deploy, `belay doctor` checks the logins and where each host can be built, and says how to fix what is
 wrong.
