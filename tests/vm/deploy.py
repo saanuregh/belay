@@ -77,7 +77,7 @@ with subtest("both waves deploy in order with the password command's passwords")
     status, hosts, lines = deploy("deploy", "--all")
     assert status == 0, (status, hosts)
     assert [line["host"] for line in lines[:-1]] == ["alpha", "beta"], lines
-    assert "not passing after 6 s: extra: " in hosts["alpha"]["message"], hosts
+    assert "not passing after 6s: extra: " in hosts["alpha"]["message"], hosts
     assert "no extra" in hosts["alpha"]["message"], hosts
     assert "message" not in hosts["beta"], hosts
     for name, machine in TARGETS.items():
