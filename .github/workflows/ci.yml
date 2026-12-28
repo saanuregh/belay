@@ -39,22 +39,25 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
-          # One build at a time keeps a single test's VMs on the runner (the deploy test's four
-          # take 5 GB). The VM that builds a test's disk image sometimes hangs without output when
-          # several run at once; max-silent-time fails that build instead of waiting for the job
-          # limit.
+          # `.github/checks.py` says how many builds run at once. The VM that builds a test's disk image
+          # sometimes hangs without output; max-silent-time fails that build instead of waiting for the
+          # job limit.
           extra_nix_config: |
             system-features = nixos-test benchmark big-parallel kvm
             max-jobs = 1
             max-silent-time = 900
+      # Which derivations passed before. A pull request reads what `main` saved and what it saved itself.
+      # `gh cache delete --all` makes the next run build everything again, and so does a change in `.github`:
+      # no derivation holds the runner's setup. A fork's earlier commits could write the list, so it is not
+      # read there.
+      - if: ${{ !github.event.pull_request.head.repo.fork }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-passed
+          key: passed-${{ matrix.nixpkgs }}-${{ matrix.shard }}-${{ hashFiles('.github/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: passed-${{ matrix.nixpkgs }}-${{ matrix.shard }}-${{ hashFiles('.github/**') }}-
       - name: Evaluate and build the checks
-        # `nix flake check` evaluates every check in one process, which peaks at 15 GB and keeps
-        # that memory while the VM tests run: the runner ran out and GitHub lost contact with it.
-        # Here each check is evaluated in its own process (at most 2.6 GB), and the builds start
-        # once all of them have exited. The overlay and the modules are evaluated through the
-        # checks that use them.
         env:
-          SHARD: ${{ matrix.shard }}
           NIXPKGS: ${{ matrix.nixpkgs }}
           VM_SHARDS: 7
         run: |
@@ -62,33 +65,13 @@ jobs:
           while sleep 30; do
             echo "resources: disk $(df -h --output=avail / | tail -n 1) free, memory $(free -m | awk '/^Mem:/ {print $7}') MB available"
           done &
-          override=()
-          if [ "$NIXPKGS" != unstable ]; then
-            override=(--override-input nixpkgs "github:NixOS/nixpkgs/nixos-$NIXPKGS")
-          fi
-          names=$(nix eval --raw "${override[@]}" .#checks.x86_64-linux \
-            --apply 'checks: toString (builtins.attrNames checks)')
-          attrs=()
-          vm=0
-          for name in $names; do
-            if [[ $name == vm-* ]]; then
-              shard=vm-$((vm % VM_SHARDS + 1))
-              vm=$((vm + 1))
-            else
-              shard=quick
-            fi
-            if [ "$shard" = "$SHARD" ]; then attrs+=("checks.x86_64-linux.$name"); fi
-          done
-          if [ "$SHARD" = quick ]; then
-            attrs+=(devShells.x86_64-linux.default formatter.x86_64-linux packages.x86_64-linux.options-reference)
-          fi
-          drvs=()
-          for attr in "${attrs[@]}"; do
-            echo "evaluating $attr"
-            drv=$(nix eval --raw "${override[@]}" ".#$attr.drvPath")
-            drvs+=("$drv^*")
-          done
-          nix build -L --no-link "${drvs[@]}"
+          python3 .github/checks.py ${{ matrix.shard }} .ci-passed/derivations
+      # Also after a failure: a run again then builds only what failed.
+      - if: ${{ !cancelled() }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-passed
+          key: passed-${{ matrix.nixpkgs }}-${{ matrix.shard }}-${{ hashFiles('.github/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   aarch64:
     name: aarch64 packages

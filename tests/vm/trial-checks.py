@@ -114,7 +114,8 @@ with subtest(
         assert (
             recheck["state"] == "pending" and "not ready yet" in recheck["message"]
         ), report
-    wait_for_running(before)
+    bring_timer_near(3)
+    wait_for_running(before, timeout=30)
     wait_until_settled()
     assert profile() == before, profile()
     assert recheck_state() == "inactive", recheck_state()
@@ -174,6 +175,13 @@ with subtest("a unit failed before the trial is only a warning"):
 with subtest("a crash-looping unit never becomes stable and is rolled back"):
     machine.sleep(1)
     start(crashloop, "--confirm", "remote", "--timeout", "60")
+    wait_for_running(crashloop, timeout=60)
+    machine.wait_until_succeeds(
+        f'({belay(crashloop, "status")} || true) | grep -q \'"phase":"checking"\'',
+        timeout=60,
+    )
+    # Twice as long as the checks have to pass (`stableSeconds` is 10).
+    bring_timer_near(20)
     settle(crashloop, 1, "rolled-back")
     assert current() == good, current()
     assert profile() == good, profile()

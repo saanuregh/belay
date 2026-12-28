@@ -6,6 +6,14 @@ let
   inherit (pkgs) lib;
 in
 rec {
+  # What a test VM can do without. A boot counts as done only with a DHCP lease, which takes 6 s, and the
+  # belay command takes minutes to compile; most tests need only the engine, and so run again only when
+  # that changes.
+  lean = {
+    networking.dhcpcd.enable = false;
+    belay.command.enable = lib.mkDefault false;
+  };
+
   # `candidates` are other systems for the same VM, each the machine plus one module; they are in
   # the machine's store, and the scripts find them in `values["candidates"]`. A machine whose
   # values come from its own config sets `system.build.belayTestValues`, merged into `values`.
@@ -25,6 +33,7 @@ rec {
         {
           imports = [
             self.nixosModules.engine
+            lean
             machine
           ];
           system.stateVersion = "26.11";
@@ -95,8 +104,9 @@ rec {
         enable = lib.mkDefault true;
         activationTimeout = 60;
         timeout = 60;
-        stableSeconds = 2;
-        bootCheck.timeout = 20;
+        # A round of checks takes 2 s, so this is two rounds.
+        stableSeconds = 1;
+        bootCheck.timeout = 12;
         checks.boot = {
           script = ''
             if grep -qw belay-test-hang /proc/cmdline; then sleep 1000; fi
@@ -196,6 +206,7 @@ rec {
         # What the README recommends for a laptop.
         belay = {
           enable = true;
+          command.enable = true;
           deploy.enable = false;
           stableSeconds = 0;
           failedUnits = "warn";

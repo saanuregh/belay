@@ -27,3 +27,17 @@ def wait_for_running(system, timeout=150):
     machine.wait_until_succeeds(
         f'test "$(readlink -f /run/current-system)" = {system}', timeout=timeout
     )
+
+
+def bring_timer_near(seconds):
+    """Lets the confirm timer of the trial that runs fire `seconds` from now, instead of after the 60 or
+    more that belay allows. It is the engine's own timer: systemd counts `OnActiveSec=` anew after a
+    reload (`timer` in crates/host/src/script.rs)."""
+    timer = machine.succeed(
+        "ls /run/systemd/system/belay-rollback-*-confirm.timer"
+    ).strip()
+    assert len(timer.split()) == 1, timer
+    machine.succeed(
+        f"sed -i 's/^OnActiveSec=.*/OnActiveSec={seconds}/' {timer}",
+        "systemctl daemon-reload",
+    )
