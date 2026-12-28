@@ -26,7 +26,7 @@ use crate::interrupt;
 use crate::inventory::{self, BuildOn, Selection};
 use crate::left::{self, Standing};
 use crate::parallel;
-use crate::reach::{self, Reached, Side};
+use crate::reach::{self, Reach, Reached, Side};
 use crate::report::ending::{self, Ending};
 use crate::report::next::Typed;
 use crate::report::{self, HostOutcome, Outcome, RestartStep};
@@ -237,8 +237,12 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
     interrupt::check()?;
 
     let operator = reach::operator(settings)?;
-    let (reached, at_once) =
-        reach::reach_all(&ordered, &operator, options.build_on, &options.addresses)?.complete()?;
+    let reach = reach::reach_all(&ordered, &operator, options.build_on, &options.addresses)?;
+    let doctor = doctor_for(&reach, &options.addresses);
+    let (reached, at_once) = reach.complete().map_err(|error| match doctor {
+        Some(command) => error.with_see(command),
+        None => error,
+    })?;
     for host in &reached {
         session.reached(&host.host.name, host.target.clone());
     }
@@ -325,6 +329,18 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
         );
     }
     Ok(code)
+}
+
+/// The `belay doctor` that says how to fix what refused the hosts. It looks at their own addresses, so it
+/// knows nothing about one that `--address` named.
+fn doctor_for(reach: &Reach, addresses: &BTreeMap<String, String>) -> Option<String> {
+    let hosts: Vec<&str> = reach
+        .refused
+        .iter()
+        .map(|(host, _)| host.as_str())
+        .filter(|host| !addresses.contains_key(*host))
+        .collect();
+    (!hosts.is_empty()).then(|| Typed::now().doctor(&hosts))
 }
 
 /// Builds and copies every host still in the run; returns when all copies are done.
