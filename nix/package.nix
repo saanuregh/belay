@@ -60,6 +60,9 @@ rustPlatform.buildRustPackage {
   # them.
   doCheck = false;
 
+  # The engine that `belay-host` links to, for `belay doctor`.
+  passthru = { inherit belay-host; };
+
   meta = {
     description = "Safety-first deploys for NixOS hosts you can't afford to lose";
     # The command is GPL-3.0-only, with `rom` under the EUPL-1.2; the engine beside it is MIT.

@@ -6,7 +6,8 @@ STUB_HOSTS is a JSON file keyed by address: `uid`, `keys` (the live trusted-publ
 null when `nix config show` fails), `engine` (null without belay-host, else `{"exit", "report"}`, and
 `delay` as below),
 `sudo` (`"nopasswd"` or the password `sudo --stdin` accepts), `sudo_error` (what sudo says instead of
-accepting any password), `unreachable`, `asks` (it only lets in a login that may ask), and `holds` (the seconds
+accepting any password), `unreachable`, `asks` (it only lets in a login that may ask),
+`denies` (it refuses the key of every login), and `holds` (the seconds
 until somebody approves its first login, of which the fake waits four at most), `forgets` (it wants that approval
 at every later login, and nobody gives it), and `engine_path` (where its engine is in the store). Remote builds
 print `build_log` on stderr, then the output path STUB_TOPLEVELS names for the derivation, after
@@ -67,7 +68,7 @@ host = fleet.hosts().get(address)
 if host is None or host.get("unreachable"):
     print(f"ssh: connect to host {address}: Connection refused", file=sys.stderr)
     sys.exit(255)
-if host.get("asks") and "BatchMode=yes" in options:
+if host.get("denies") or (host.get("asks") and "BatchMode=yes" in options):
     print(f"{address}: Permission denied (publickey).", file=sys.stderr)
     sys.exit(255)
 

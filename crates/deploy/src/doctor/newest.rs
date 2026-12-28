@@ -171,9 +171,8 @@ fn finding(level: Level, text: String, advice: Vec<Advice>) -> Finding {
     }
 }
 
-/// Looks up the newest commit of the input's source, unless the input names one commit. Asks nothing on the terminal, where the hosts'
-/// logins may ask at the same time.
-/// Ends once `stop` is set.
+/// Looks up the newest commit of the input's source, unless the input names one commit. Ends once `stop`
+/// is set. Asks nothing on the terminal, where the hosts' logins may ask at the same time.
 pub fn look_up(input: &LockedInput, stop: &AtomicBool) -> Newest {
     let locked = input.made;
     if input.original.get("rev").is_some() {

@@ -1,6 +1,6 @@
 # What `belay doctor` reads from the host configurations (`doctor.rs`): the inventory of the `chosen` ones,
-# what the flake holds for this machine, the source of the belay command that it installs, and with `engines` where the engine of each
-# chosen host will be in the store. It builds nothing.
+# what the flake holds for this machine, the source of the belay command that it installs, and with
+# `engines` where the engine of each chosen host will be in the store. It builds nothing.
 {
   inventory,
   sourceId,
@@ -19,8 +19,17 @@ let
   inherit (configurations.${builtins.head installs}.config) belay;
   # An older belay has one package for both.
   command = belay.command.package or belay.package;
-  # `belay.package` may be the command, whose engine is a link into another package.
-  separate = name: (configurations.${name}.config.belay.package.meta.mainProgram or null) != "belay";
+  # The package of the engine that a host's `belay-host` links to: the installed command brings its own. Null
+  # when a command does not say which.
+  engineOf =
+    name:
+    let
+      inherit (configurations.${name}.config) belay;
+      installed =
+        if belay.command.enable or false then belay.command.package or belay.package else belay.package;
+    in
+    installed.belay-host
+      or (if (installed.meta.mainProgram or null) == "belay" then null else installed);
 in
 {
   hosts = inventory chosen;
@@ -42,8 +51,8 @@ in
       builtins.listToAttrs (
         map (name: {
           inherit name;
-          value = builtins.unsafeDiscardStringContext configurations.${name}.config.belay.package.outPath;
-        }) (builtins.filter separate hosts)
+          value = builtins.unsafeDiscardStringContext (engineOf name).outPath;
+        }) (builtins.filter (name: engineOf name != null) hosts)
       )
     else
       { };

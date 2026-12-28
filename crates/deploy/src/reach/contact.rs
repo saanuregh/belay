@@ -72,9 +72,21 @@ pub fn contact_each(
         .iter()
         .zip(unattended)
         .map(|(host, contacted)| match contacted? {
-            Contact::Silent { may_ask, .. } if !may_ask.is_empty() => {
+            Contact::Silent {
+                may_ask,
+                ran_out: first,
+                ..
+            } if !may_ask.is_empty() => {
                 at_once = 1;
-                try_contact(host, &may_ask, Connection::Login)
+                let mut contact = try_contact(host, &may_ask, Connection::Login)?;
+                // The retry leaves out the addresses that ran out of time, but one of them may have asked
+                // for an approval.
+                if let Contact::Silent { ran_out, .. } = &mut contact
+                    && ran_out.is_none()
+                {
+                    *ran_out = first.filter(|(_, how)| how.asked);
+                }
+                Ok(contact)
             }
             settled => Ok(settled),
         })
