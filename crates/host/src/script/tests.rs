@@ -423,9 +423,11 @@ fn run_rollback(name: &str, prepare: fn(&std::path::Path)) -> Ran {
             "PATH='/nix/store/old/sw/bin'",
             &format!("PATH={}:$PATH", bin.display()),
         );
-    // systemd was reloaded before `run`, so it does not name the timer again.
-    let timer = "belay-rollback-T-activation.timer";
-    let [claim, run] = [("claim", Some(timer)), ("run", None)].map(|(step, trigger)| {
+    // systemd was reloaded before `run`, so it does not name the timer again, unless the test has planted
+    // the file.
+    let timer = Some("belay-rollback-T-activation.timer");
+    let again = timer.filter(|_| bin.join("named-again").exists());
+    let [claim, run] = [("claim", timer), ("run", again)].map(|(step, trigger)| {
         let output = std::process::Command::new("sh")
             .args(["-c", &script, "rollback.sh", step])
             .env_remove("TRIGGER_UNIT")
@@ -458,12 +460,20 @@ fn run_rollback(name: &str, prepare: fn(&std::path::Path)) -> Ran {
 
 #[test]
 fn the_rollback_record_says_what_began_it() {
+    let timer = "\ntrigger=belay-rollback-T-activation.timer\n";
     let Ran { record, .. } = run_rollback("timer", |_| {});
-    assert!(
-        record.contains("\ntrigger=belay-rollback-T-activation.timer\n"),
-        "{record}"
-    );
+    assert!(record.contains(timer), "{record}");
     assert!(!record.contains("asked"), "{record}");
+    // The first step could not note the timer, as when /run is full, but systemd still names it.
+    let Ran { record, .. } = run_rollback("timer-not-noted", |dir| {
+        use std::os::unix::fs::PermissionsExt;
+
+        let noted = dir.join("trigger");
+        std::fs::write(&noted, "").unwrap();
+        std::fs::set_permissions(&noted, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::write(dir.with_file_name("bin").join("named-again"), "").unwrap();
+    });
+    assert!(record.contains(timer), "{record}");
     let Ran { record, .. } = run_rollback("asked", |dir| {
         std::fs::write(dir.join("asked"), "").unwrap();
     });

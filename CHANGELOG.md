@@ -8,8 +8,8 @@ First version.
   anything changes until the trial is decided, health checks declared in Nix (units, scripts and URLs) judged over a stability
   window, host hooks, a rollback that needs neither the engine nor the new closure, and a reboot
   when the rollback itself fails. When the process that watches a trial dies, the host rolls back at once
-  instead of waiting for the timer. The report says what began a rollback: a request, a time limit, the trial itself or the
-  death of that process. A oneshot check's unit is not left running or failed when a
+  instead of waiting for the timer. The report says what began a rollback, when the host knows it: a request, a time limit, the
+  trial itself or the death of that process. A oneshot check's unit is not left running or failed when a
   trial, a boot check or `belay-host check` ends.
 - Boot protection: systemd-boot boot counting, one-time entries for systemd-boot, Limine and
   GRUB, opt-in kexec. A system with new boot inputs, or kept for the next boot, is staged and

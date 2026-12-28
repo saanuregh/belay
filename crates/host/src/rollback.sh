@@ -214,10 +214,10 @@ record() {
     echo "hooks=$hooks"
     echo "boot=$boot"
     echo "worker=$worker"
-    if [ -e "$dir/trigger" ]; then
-      read -r trigger <"$dir/trigger"
-      echo "trigger=$trigger"
-    fi
+    # The first step noted it, unless /run was full.
+    trigger=${TRIGGER_UNIT-}
+    [ -s "$dir/trigger" ] && read -r trigger <"$dir/trigger"
+    [ -n "$trigger" ] && echo "trigger=$trigger"
     # `belay-host rollback` leaves it.
     [ -e "$dir/asked" ] && echo "asked=yes"
     systemctl list-units --state=failed --plain --no-legend --full | cut -d ' ' -f 1 |

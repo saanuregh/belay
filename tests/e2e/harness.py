@@ -457,7 +457,7 @@ def engine(host, statuses=("awaiting-confirm",), restart=None, boot=None, **extr
 
 
 def rolled_back(host, clean=True, cause=None, **extra):
-    """`cause` is absent from the answer of an older engine; `extra` is more of the trial."""
+    """`cause` is absent when the engine does not know it; `extra` is more of the trial."""
     rollback = {"clean": clean, "exit": 0 if clean else 4, "failed_units": []}
     if cause:
         rollback["cause"] = cause
