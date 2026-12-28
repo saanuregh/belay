@@ -119,7 +119,6 @@ with subtest("a rollback that can write nothing settles the trial"):
     end_small_run_belay()
 
 with subtest("a worker that started though systemd-run failed is rolled back"):
-    machine.sleep(1)
     # The engine of `slow` with a systemd-run that loses the reply once the activation runs.
     systemd_run = machine.succeed("readlink -f $(command -v systemd-run)").strip()
     machine.succeed(
@@ -128,15 +127,22 @@ with subtest("a worker that started though systemd-run failed is rolled back"):
         f"printf '#!/bin/sh\\n{systemd_run} \"$@\"\\nsleep 8\\nexit 1\\n' >/root/lost/systemd-run",
         "chmod +x /root/lost/*",
     )
-    status, output = machine.execute(
-        "/root/lost/belay-host start --confirm remote --json"
-    )
-    assert status == 0 and json.loads(output)["result"] == "started", (status, output)
-    report = settle(slow, 1, "rolled-back")
-    assert report["trial"]["rollback"]["clean"], report
-    assert "cause" not in report["trial"]["rollback"], report
-    assert current() == base, current()
-    wait_until_settled()
+    for stderr in ("", " 2>/dev/full"):
+        # The second time it cannot say that it rolls back.
+        machine.sleep(1)
+        status, output = machine.execute(
+            f"/root/lost/belay-host start --confirm remote --json{stderr}"
+        )
+        assert status == 0 and json.loads(output)["result"] == "started", (
+            status,
+            output,
+        )
+        report = settle(slow, 1, "rolled-back")
+        assert report["trial"]["rollback"]["clean"], report
+        # The cause would name the timer, had that done it.
+        assert "cause" not in report["trial"]["rollback"], report
+        assert current() == base, current()
+        wait_until_settled()
     # A worker that certainly did not start leaves nothing to roll back.
     machine.succeed("printf '#!/bin/sh\\nexit 1\\n' >/root/lost/systemd-run")
     status, output = machine.execute("/root/lost/belay-host start --confirm remote")
