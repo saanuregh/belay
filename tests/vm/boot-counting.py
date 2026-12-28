@@ -61,6 +61,14 @@ def fails_its_boot_check(system, back):
 with subtest("an install that was cut short is on trial too"):
     cut_short(candidates["cut"])
     assert staged() is None, staged()
+    for user in ("root", "nobody"):
+        _, text = machine.execute(
+            f"runuser -u {user} -- {running()}/bin/belay-host status --json"
+        )
+        report = json.loads(text)
+        assert report["restart"]["needed"], (user, report)
+        assert report["boot"]["staged"] == candidates["cut"], (user, report)
+        assert report["boot"]["armed"], (user, report)
     fails_its_boot_check(candidates["cut"], base)
 
 with subtest("a failing boot check goes back to the newest system, not the booted one"):

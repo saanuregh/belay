@@ -8,6 +8,7 @@ import time
 
 PROFILE = "/nix/var/nix/profiles/system"
 STAGED = "/var/lib/belay/staged.json"
+PLAN = "/var/lib/belay/boot.json"
 EFI_VARS = "/sys/firmware/efi/efivars"
 LOADER_GUID = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
 ONESHOT_VAR = f"{EFI_VARS}/LoaderEntryOneShot-{LOADER_GUID}"

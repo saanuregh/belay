@@ -557,7 +557,25 @@ pub fn boot_report() -> Option<BootReport> {
     let booted = booted();
     let staged = staged();
     let failed: Option<FailedBoot> = boot::read_record(FAILED_FILE).ok().flatten();
-    let plan: Option<Plan> = boot::read_record(PLAN_FILE).ok().flatten();
+    // Another tool may have made another system the next one, which the plan knows nothing of.
+    let plan = boot::read_record(PLAN_FILE)
+        .ok()
+        .flatten()
+        .filter(|plan: &Plan| match &staged {
+            Some(staged) => staged.system == plan.system,
+            None => boots_next(&plan.system, &profile_target(Path::new(&plan.system))),
+        });
+    let on_trial = match (staged, plan.as_ref().and_then(Plan::on_trial)) {
+        (Some(staged), _) => Some((staged.system, staged.armed)),
+        // Its install was cut short before the staged record, but the loader starts it.
+        (None, Some(system)) => {
+            // Without root the loader's files mostly look empty, which is no answer.
+            let readable = matches!(default_system(LoaderKind::SystemdBoot), Ok(Some(_)));
+            let no_tries = readable && matches!(counted_entry(system), Ok(None));
+            Some((system.to_string(), !no_tries))
+        }
+        (None, None) => None,
+    };
     let mut report = match plan {
         Some(plan) if plan.system != booted => plan.boot,
         _ => {
@@ -574,8 +592,8 @@ pub fn boot_report() -> Option<BootReport> {
             .report()
         }
     };
-    report.staged = staged.as_ref().map(|staged| staged.system.clone());
-    report.armed = staged.is_some_and(|staged| staged.armed);
+    report.armed = on_trial.as_ref().is_some_and(|(_, armed)| *armed);
+    report.staged = on_trial.map(|(system, _)| system);
     if let Some(failed) = failed {
         report.warnings.push(failed.warning());
     }

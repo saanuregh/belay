@@ -6,6 +6,8 @@ vm.mkTest {
   machine = {
     imports = [ (vm.bootMachine { loader = "systemd-boot"; }) ];
     boot.loader.systemd-boot.bootCounting.enable = true;
+    # As NixOS mounts it on an installed machine: only root can read it.
+    virtualisation.fileSystems."/boot".options = [ "umask=0077" ];
     # Checks that pass only once the boot check no longer holds up multi-user.target.
     belay.checks = {
       booted.unit = "multi-user.target";
