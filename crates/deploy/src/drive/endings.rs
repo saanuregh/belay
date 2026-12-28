@@ -73,15 +73,17 @@ pub(super) fn rolled_back(
             _ => not_passing.to_vec(),
         };
         causes.extend(checks.iter().map(words::failed_check));
-        // The engine's words, unless they only name the checks again.
-        let more = matches!(
+        // The engine's words, unless they only name the checks again, which these two never do.
+        let says_more_than_checks = matches!(
             cause,
             Some(RollbackCause::TimeLimit | RollbackCause::WorkerDied)
         );
         causes.extend(
             trial
                 .and_then(|trial| trial.message.clone())
-                .filter(|said| more || !checks.iter().any(|check| said.contains(&check.name))),
+                .filter(|said| {
+                    says_more_than_checks || !checks.iter().any(|check| said.contains(&check.name))
+                }),
         );
     }
     if causes.is_empty() {

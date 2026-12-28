@@ -71,7 +71,8 @@ belay names the `belay doctor` that says how to fix what refused the hosts.
   `belay.stableSeconds`: look at its log.
 - "The activation took longer than its time limit": a service took too long to start. Raise `belay.activationTimeout`.
 - "Nobody confirmed it in time": the belay that deployed ended or lost the host, or its new login or a check from
-  there did not pass, which it says.
+  there did not pass, which it says. With `belay.shim.confirm = "remote"`, nobody ran the `belay-host confirm`
+  command that the switch printed.
 - "The confirm did not finish in time": the checks passed, but the host could not keep the system.
   `journalctl -b -u 'belay-confirm-*'` shows why.
 - A unit that failed for another reason counts too. `belay.failedUnits = "warn"` keeps the system and says so.
