@@ -26,7 +26,7 @@ use crate::report::ending::Look;
 use crate::session::Session;
 use crate::ssh::{self, Connection};
 use crate::ui::progress::HostJob;
-use crate::ui::{clock, format_seconds, notice};
+use crate::ui::{self, clock, format_seconds, notice};
 
 /// How often a trial is polled.
 pub const POLL: Duration = Duration::from_secs(3);
@@ -159,10 +159,8 @@ impl Trial<'_> {
                 None => self.broken_start("the engine started no trial", start.report),
             },
             (Some(exit::NEEDS_REBOOT), _) if goal == DeployGoal::Switch => {
-                notice!(
-                    Info,
-                    Some(self.name()),
-                    "the new system takes effect only after a reboot; keeping it for the next boot"
+                self.print(
+                    "the new system takes effect only after a reboot; keeping it for the next boot",
                 );
                 self.drive(DeployGoal::Boot)
             }
@@ -318,8 +316,14 @@ impl Trial<'_> {
     /// Prints a step where no live row shows it.
     fn say(&self, what: &str) {
         if !self.progress.is_live() {
-            notice!(Info, Some(self.name()), "{}", what.replace('\n', " | "));
+            self.print(&what.replace('\n', " | "));
         }
+    }
+
+    /// Prints a line about the host, which does not wait for a terminal that takes none.
+    fn print(&self, line: &str) {
+        let (host, line) = (self.name().to_string(), line.to_string());
+        ui::patiently(move || notice!(Info, Some(host.as_str()), "{line}"));
     }
 
     /// Prints what a check says, once for each thing it says.

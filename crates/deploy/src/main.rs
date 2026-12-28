@@ -64,7 +64,7 @@ fn main() {
     ui::progress::allow(color, json);
     let result = sudo::protect_process()
         .and_then(|()| interrupt::install())
-        .and_then(|()| interrupt::on_second(move || leave(color, json)))
+        .and_then(|()| interrupt::on_second(move || leave(color, json), give_up))
         .and_then(|()| run(raw_args));
     let code = match &result {
         // A host that needs a human does so also after a Ctrl-C.
@@ -91,11 +91,20 @@ fn tell(error: &Error, code: i32, color: ColorMode, json: bool) {
 /// rollback that a host was just told to do still reaches it.
 fn leave(color: ColorMode, json: bool) {
     let error = left::error();
-    ui::screen::leave();
-    ui::progress::leave();
-    tell(&error, error.exit, color, json);
+    let code = error.exit;
+    ui::patiently(move || {
+        ui::screen::leave();
+        ui::progress::leave();
+        tell(&error, code, color, json);
+    });
     hooks::RunDir::remove_all();
-    std::process::exit(error.exit);
+    std::process::exit(code);
+}
+
+/// Ends belay without a word, because its terminal takes none. What it started goes on by itself.
+fn give_up() {
+    hooks::RunDir::remove_all();
+    std::process::exit(exit::INTERRUPTED);
 }
 
 fn run(raw_args: Vec<std::ffi::OsString>) -> Result<i32> {

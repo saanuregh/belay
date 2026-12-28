@@ -313,8 +313,8 @@ def during(*args, when, act, timeout=60, stderr=subprocess.PIPE, **options):
 
 def on_terminal(*args, answers=(), size=(40, 120), timeout=60, **options):
     """Runs belay on a terminal of its own. `answers` are (text, keys): the keys are typed once the text
-    is on the screen, one pair after the other; a third value is how many seconds later. `out` is all that was drawn, `raw` with its escape
-    sequences."""
+    is on the screen, one pair after the other; a third value is how many seconds later. Instead of keys, a
+    function gets the terminal. `out` is all that was drawn, `raw` with its escape sequences."""
     with prepared(**options) as (environment, log):
         environment = {**environment, "TERM": "xterm-256color"}
         folder = repository(log)
@@ -340,7 +340,10 @@ def on_terminal(*args, answers=(), size=(40, 120), timeout=60, **options):
                 _, keys, *later = answers.pop(0)
                 time.sleep(later[0] if later else 0.3)
                 seen = len(raw)
-                os.write(terminal, keys.encode())
+                if callable(keys):
+                    keys(terminal)
+                else:
+                    os.write(terminal, keys.encode())
             if time.monotonic() > deadline:
                 os.kill(child, signal.SIGKILL)
                 break
@@ -354,6 +357,15 @@ def on_terminal(*args, answers=(), size=(40, 120), timeout=60, **options):
         r"\x1b(\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\))", "", text
     )
     return run
+
+
+def ctrl_c_while_stalled(terminal):
+    """Types Ctrl-C on a terminal that takes no output, as over a stalled connection. After Ctrl-S it would
+    take output again."""
+    stalled = os.open(os.ptsname(terminal), os.O_RDWR | os.O_NOCTTY)
+    termios.tcflow(stalled, termios.TCOOFF)
+    os.close(stalled)
+    os.write(terminal, b"\x03")
 
 
 def ctrl_c(process):

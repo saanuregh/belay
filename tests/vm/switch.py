@@ -149,6 +149,33 @@ with subtest("a second Ctrl-C leaves at once, and the rollback goes on"):
     wait_until_settled()
     expect_state(one, one)
 
+with subtest("Ctrl-C goes back though the terminal takes no output"):
+    build_next(slow)
+    # As root nothing stands between the engine and the terminal, which closes only after the switch would
+    # have been kept.
+    status, output = terminal(
+        [*SWITCH, "-v", *IMPURE],
+        {"wait": "activating the configuration", "stall": True, "send": CTRL_C},
+        {"wait": "", "pause": 15, "close": True},
+        root=True,
+    )
+    assert status is None, (status, output)
+    wait_until_settled()
+    expect_state(one, one)
+
+with subtest("a second Ctrl-C leaves a terminal that takes no output"):
+    machine.succeed("touch /tmp/hold-rollback")
+    status, output = switch(
+        slow,
+        PASSWORD,
+        {"wait": "activating ·", "stall": True, "send": CTRL_C},
+        {"wait": "", "pause": 2, "send": CTRL_C},
+    )
+    assert status == 130, (status, output)
+    machine.succeed("rm /tmp/hold-rollback")
+    wait_until_settled()
+    expect_state(one, one)
+
 with subtest("a closed terminal leaves the switch to finish"):
     status, output = switch(slow, PASSWORD, {"wait": "activating ·", "close": True})
     assert status is None, (status, output)

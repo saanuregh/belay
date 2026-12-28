@@ -300,12 +300,14 @@ impl RunDir {
         Ok(RunDir { _dir: dir, path })
     }
 
-    /// Removes them without a drop, for a process that ends in the middle.
+    /// Removes them without a drop, for a process that ends in the middle, also where its terminal takes no
+    /// output.
     pub fn remove_all() {
         let dirs = RUN_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
         for dir in dirs.iter().filter(|dir| dir.exists()) {
             if let Err(error) = std::fs::remove_dir_all(dir) {
-                notice!(Warning, None, "cannot remove {}: {error}", dir.display());
+                let kept = format!("cannot remove {}: {error}", dir.display());
+                ui::patiently(move || notice!(Warning, None, "{kept}"));
             }
         }
     }

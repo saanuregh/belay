@@ -12,6 +12,7 @@ from harness import (
     answer,
     belay,
     ctrl_c,
+    ctrl_c_while_stalled,
     deploying,
     during,
     ended,
@@ -27,6 +28,7 @@ from harness import (
 )
 
 ACTIVATING = engine("canary", statuses=["activating"])
+API = {"name": "api", "unit": "a.service", "state": "pending", "message": "HTTP 503"}
 
 
 def seen(verb):
@@ -351,6 +353,44 @@ class SecondInterrupt(unittest.TestCase):
         self.assertEqual(run.code, 130, run.out)
         self.assertIn("canary: told to roll back", run.out)
         self.assertGreater(run.raw.rfind("\x1b[?25h"), run.raw.rfind("\x1b[?25l"))
+
+    def test_a_terminal_that_takes_no_output_does_not_hold_it(self):
+        run = on_terminal(
+            "deploy",
+            "canary",
+            answers=[
+                ("activating", "\x03"),
+                ("Ctrl-C again", ctrl_c_while_stalled, 1.5),
+            ],
+            fixture=deploying(canary=SLOW_ROLLBACK),
+        )
+        self.assertEqual(run.code, 130, run.out)
+
+    def test_a_host_is_told_though_the_terminal_takes_no_line(self):
+        def ctrl_c_twice_while_stalled(terminal):
+            ctrl_c_while_stalled(terminal)
+            time.sleep(2.5)
+            os.write(terminal, b"\x03")
+
+        run = on_terminal(
+            "deploy",
+            "canary",
+            answers=[("not passing yet", ctrl_c_twice_while_stalled)],
+            env={"CLX_NO_PROGRESS": "1"},
+            fixture=deploying(
+                canary={
+                    **engine(
+                        "canary",
+                        statuses=[
+                            answer(75, trial=trial("canary", "checking", checks=[API]))
+                        ],
+                    ),
+                    "rollback": SLOW_ROLLBACK["rollback"],
+                }
+            ),
+        )
+        self.assertEqual(run.code, 130, run.out)
+        self.assertEqual(len(engine_calls(run, "rollback")), 1)
 
 
 class LostContact(unittest.TestCase):
