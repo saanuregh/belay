@@ -121,20 +121,30 @@ pub fn restore_ctrl_c() {
 /// The terminal's cursor, which live rows hide.
 const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
 
-/// Ends belay as the signal does by default, with the cursor back.
+/// Ends belay as the signal does by default, with the cursor back when the terminal takes it at once. One
+/// that Ctrl-S or a stalled SSH connection holds up does not.
 extern "C" fn on_end(signal: libc::c_int) {
     let drawing = crate::ui::progress::is_active();
-    // SAFETY: `write`, `signal` and `raise` are async-signal-safe. The signal is held back until this
-    // returns, and has its default action by then.
+    let mut terminal = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `signal`, `poll`, `write` and `raise` are async-signal-safe, and `terminal` is one valid
+    // pollfd. This thread holds the signal back until this returns.
     unsafe {
-        if drawing {
+        // First, so that another signal ends belay should the write wait after all.
+        libc::signal(signal, libc::SIG_DFL);
+        if drawing
+            && libc::poll(&raw mut terminal, 1, 0) == 1
+            && terminal.revents & libc::POLLOUT != 0
+        {
             libc::write(
                 libc::STDERR_FILENO,
                 SHOW_CURSOR.as_ptr().cast(),
                 SHOW_CURSOR.len(),
             );
         }
-        libc::signal(signal, libc::SIG_DFL);
         libc::raise(signal);
     }
 }

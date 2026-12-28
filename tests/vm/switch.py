@@ -161,6 +161,19 @@ with subtest("SIGTERM ends belay, not the switch"):
     wait_until_settled()
     expect_state(slow, slow)
 
+with subtest("SIGTERM ends belay while the terminal takes no output"):
+    status, output = switch(two, PASSWORD)
+    assert status == 0, (status, output)
+    status, output = switch(
+        slow,
+        PASSWORD,
+        {"wait": "activating ·", "send": CTRL_S},
+        {"wait": "", "pause": 2, "signal": "SIGTERM"},
+    )
+    assert status == -15, (status, output)
+    wait_until_settled()
+    expect_state(slow, slow)
+
 with subtest("a refused switch changes nothing"):
     status, output = switch(inhibited, PASSWORD)
     assert status == 3, (status, output)
