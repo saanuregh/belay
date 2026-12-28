@@ -55,7 +55,7 @@ belay names the `belay doctor` that says how to fix what refused the hosts.
   ```
 
   When that fails because not a single byte is free, first delete what an interrupted copy left on the partition: files
-  whose names contain `.tmp`, in `/boot/nixos`, `/boot/kernels`, `/boot/limine/kernels` or `/boot/EFI/nixos`.
+  or folders whose names contain `.tmp`, in `/boot/nixos`, `/boot/kernels`, `/boot/limine/kernels` or `/boot/EFI/nixos`.
 
   A lower `configurationLimit` of the boot loader keeps the partition from filling up again. Deploy it before the next
   new kernel; 2 is the least that [boot protection](boot-protection.md#staging) works with.
