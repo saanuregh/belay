@@ -71,6 +71,32 @@ rec {
         + lib.concatMapStrings builtins.readFile (lib.toList script);
     };
 
+  # A VM with a small `/boot`, where `loader` installs what `settings` of `boot.loader` say. QEMU boots the
+  # kernel itself, so nothing restarts.
+  mkSpaceTest =
+    loader: settings:
+    mkTest {
+      name = "boot-space-${loader}";
+      machine = {
+        boot.loader = settings;
+        system.switch.enable = true;
+        belay = {
+          enable = true;
+          stableSeconds = 1;
+          shim.enable = true;
+        };
+      };
+      candidates = {
+        initrd.boot.initrd.kernelModules = [ "dummy" ];
+        other.boot.initrd.kernelModules = [ "loop" ];
+      };
+      values = { inherit loader; };
+      script = [
+        ./boot-common.py
+        ./boot-space.py
+      ];
+    };
+
   # A VM that boots through a real boot loader, with one check that passes while the system runs
   # but fails after a boot into a system whose kernel parameters contain `belay-test-bad`, and hangs
   # after one with `belay-test-hang`. The
@@ -151,6 +177,8 @@ rec {
       environment.etc."belay-test-config".text = name;
     })
     // {
+      # An initrd of its own, which has to be copied to the boot partition.
+      initrd.boot.initrd.kernelModules = [ "dummy" ];
       # The boot inputs of `good` with another configuration.
       good-config = {
         boot.kernelParams = [ "belay-test-good" ];

@@ -14,6 +14,8 @@ First version.
   GRUB, opt-in kexec. A system with new boot inputs, or kept for the next boot, is staged and
   committed only after a boot check passes; if the one-time entry cannot be armed, the old default
   stays and the restart is refused as unprotected.
+- A new system whose kernel, initrd or device trees do not fit on the boot partition is refused before anything
+  changes, with systemd-boot, GRUB, Limine and extlinux.
 - Deploy command (`belay`, `belay.deploy.*` options, `belaySettings` flake output): `plan`, `build`,
   `deploy`, `status`, `restart`, `confirm`, `rollback`, `exec`; waves, outside-in checks over a
   fresh login, sudo passwords on stdin only, operator hooks with `belay exec` through

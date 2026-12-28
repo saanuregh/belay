@@ -291,6 +291,9 @@ fn shim(args: &[String]) -> Result<i32, Failure> {
 /// asks for a reboot.
 fn next_boot(toplevel: &Path) -> Result<i32, Failure> {
     let new = toplevel.to_string_lossy().into_owned();
+    if let Some(why) = crate::loader::shortage(&new) {
+        return Err(Failure::Refused(why));
+    }
     let kept = crate::loader::keep(
         &new,
         &crate::loader::profile_target(toplevel),

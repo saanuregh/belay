@@ -488,6 +488,18 @@ fn look<'a>(toplevel: &Path, options: &'a StartOptions) -> Result<Look<'a>, Fail
         result = ResultKind::Unconfirmed;
         old = loader::boot_default().unwrap_or(running);
     }
+    // `test` leaves the boot loader alone.
+    if options.goal != Goal::Test
+        && let Some(why) = loader::shortage(&new)
+    {
+        return refused(
+            ResultKind::Refused,
+            RefusalReason::BootSpace,
+            why,
+            exit::REFUSED,
+        )
+        .map(ControlFlow::Break);
+    }
     let trial = Arm {
         result,
         new,
