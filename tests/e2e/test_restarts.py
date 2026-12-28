@@ -303,7 +303,8 @@ class Question(unittest.TestCase):
         evaluated = inventory()
         if waits:
             evaluated[waits].update(optionalChecks=True, bootCheckTimeout=1)
-        evaluated["canary"]["deploy"]["restart"]["when"] = "ask"
+        for host in ("canary", "web-2"):
+            evaluated[host]["deploy"]["restart"]["when"] = "ask"
         evaluated["web-2"]["deploy"]["restart"]["message"] = message
         engines = {host.replace("_", "-"): fake for host, fake in engines.items()}
         fixture = deploying(**{h.replace("-", "_"): f for h, f in engines.items()})
@@ -326,6 +327,7 @@ class Question(unittest.TestCase):
         self.assertIn("changed    kernel, module options, 9 services", run.out)
         self.assertIn("a failed boot goes back to the old system", run.out)
         self.assertIn("Restart web-1 now? [y/N]", run.out)
+        self.assertEqual(run.raw.count("\x07"), 1)
         self.assertNotIn("held0.service", run.out)
         self.assertEqual(self.restarted(run), [])
         run = self.deploy(("web-1", "y"), web_1=owes("web-1", services=1))
@@ -383,8 +385,17 @@ class Question(unittest.TestCase):
             canary=canary,
             web_1=owes("web-1"),
         )
-        self.assertIn("not passing after 1 s: samba", run.out)
+        self.assertIn("not passing after 1s: samba", run.out)
         self.assertEqual(self.restarted(run), ["canary"], run.out)
+        # Also between two hosts of one wave.
+        run = self.deploy(
+            ("web-1", "a"),
+            ("web-2", "n"),
+            waits="web-1",
+            web_1={**owes("web-1"), "check": answer(75, checks=[down])},
+            web_2=owes("web-2"),
+        )
+        self.assertEqual(self.restarted(run), ["web-1"], run.out)
 
     def test_all_is_offered_only_while_a_later_host_may_ask(self):
         run = self.deploy(

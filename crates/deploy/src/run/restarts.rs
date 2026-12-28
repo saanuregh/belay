@@ -33,6 +33,11 @@ impl Asking {
         }
     }
 
+    /// Whether later hosts may restart without a question.
+    pub(super) fn all(&self) -> bool {
+        self.all
+    }
+
     fn when(&self, host: &Host) -> RestartWhen {
         self.when.unwrap_or(host.deploy.restart.when)
     }
@@ -137,6 +142,7 @@ pub(super) fn restart_host(
                 }
                 Restarted::Refused(why) => {
                     owed(settled, &why);
+                    asking.all = false;
                     RestartStep::Owed
                 }
                 Restarted::NeedsHuman(after, why) => {

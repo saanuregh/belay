@@ -4,6 +4,7 @@
 use std::sync::{Mutex, PoisonError};
 
 use crate::child::Stderr;
+use crate::nix_ui::store_name;
 use crate::ui::errln;
 use crate::ui::progress::{self, Step};
 
@@ -16,7 +17,8 @@ struct Work {
     fetching: usize,
     /// What it started last.
     newest: String,
-    ended: Option<&'static str>,
+    /// How it ended, or what follows it.
+    ended: Option<String>,
 }
 
 impl Work {
@@ -30,7 +32,7 @@ impl Work {
             return;
         };
         *counted += 1;
-        if let Some(name) = line.split('\'').nth(1).and_then(name_of) {
+        if let Some(name) = line.split('\'').nth(1).and_then(store_name) {
             self.newest = name.to_string();
         }
     }
@@ -40,8 +42,8 @@ impl Work {
     }
 
     fn done_so_far(&self) -> String {
-        if let Some(ended) = self.ended {
-            return ended.to_string();
+        if let Some(ended) = &self.ended {
+            return ended.clone();
         }
         let counts: Vec<String> = [(self.building, "started"), (self.fetching, "fetched")]
             .into_iter()
@@ -54,12 +56,6 @@ impl Work {
             counts.join(", ")
         }
     }
-}
-
-/// `etc` of `/nix/store/<hash>-etc.drv`.
-fn name_of(path: &str) -> Option<&str> {
-    let (_, name) = path.strip_prefix("/nix/store/")?.split_once('-')?;
-    Some(name.strip_suffix(".drv").unwrap_or(name))
 }
 
 fn row(works: &[Work]) -> String {
@@ -110,14 +106,21 @@ impl Builds {
 
     fn update(&self, host: Option<&str>, change: impl FnOnce(&mut Work)) {
         let mut works = self.works.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(work) = works.iter_mut().find(|work| work.host.as_deref() == host) {
-            change(work);
-        }
+        let known = works.iter().position(|work| work.host.as_deref() == host);
+        // A host that refused the copy of a system built here builds it after all.
+        let index = known.unwrap_or_else(|| {
+            works.push(Work {
+                host: host.map(str::to_string),
+                ..Work::default()
+            });
+            works.len() - 1
+        });
+        change(&mut works[index]);
         self.step.say(row(&works));
     }
 
-    pub fn ended(&self, host: Option<&str>, how: &'static str) {
-        self.update(host, |work| work.ended = Some(how));
+    pub fn ended(&self, host: Option<&str>, how: impl Into<String>) {
+        self.update(host, |work| work.ended = Some(how.into()));
     }
 
     fn shows(&self, line: &str) -> bool {
@@ -174,7 +177,7 @@ mod tests {
             "building on web-1 · 2 started, 1 fetched · etc"
         );
         let here = Work {
-            ended: Some("done"),
+            ended: Some("done".to_string()),
             ..Work::default()
         };
         assert_eq!(

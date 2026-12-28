@@ -77,8 +77,8 @@ fn change(engine: Option<&Report>, system: &str) -> Change {
 }
 
 /// The table, then why belay builds on a host by its own choice (with `reasons` where it
-/// builds each), then the counts.
-pub fn render(rows: &[PlanRow], reasons: bool, palette: Palette) -> String {
+/// builds each), then the counts, with the `left_out` hosts that are not in the plan.
+pub fn render(rows: &[PlanRow], left_out: usize, reasons: bool, palette: Palette) -> String {
     let body: Vec<Vec<String>> = rows
         .iter()
         .map(|row| {
@@ -128,7 +128,7 @@ pub fn render(rows: &[PlanRow], reasons: bool, palette: Palette) -> String {
         out.push_str(&format!("\n{told}"));
     }
     if palette.styled && !rows.is_empty() {
-        out.push_str(&counts(rows));
+        out.push_str(&counts(rows, left_out));
     }
     out
 }
@@ -148,7 +148,7 @@ fn protection(protection: Option<Protection>, palette: Palette) -> String {
     }
 }
 
-fn counts(rows: &[PlanRow]) -> String {
+fn counts(rows: &[PlanRow], left_out: usize) -> String {
     let count = |change| rows.iter().filter(|row| row.change == change).count();
     let parts = [
         (count(Some(Change::Yes)), "to update"),
@@ -160,11 +160,15 @@ fn counts(rows: &[PlanRow]) -> String {
     .map(|(count, words)| format!("{count} {words}"))
     .join(", ");
     let waves = rows.iter().map(|row| row.wave).unique().count();
-    format!(
-        "\n{} in {}: {parts}\n",
-        ui::counted(rows.len(), "host"),
-        ui::counted(waves, "wave")
-    )
+    let waves = ui::counted(waves, "wave");
+    if left_out == 0 {
+        return format!(
+            "\n{} in {waves}: {parts}\n",
+            ui::counted(rows.len(), "host")
+        );
+    }
+    let hosts = ui::counted(rows.len() + left_out, "host");
+    format!("\n{hosts}: {parts} in {waves}, {left_out} not in this plan\n")
 }
 
 /// `plan --json`: one `{"type":"plan","hosts":[…]}` line, with the hosts that a deploy would refuse now

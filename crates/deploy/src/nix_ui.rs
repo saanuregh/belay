@@ -2,6 +2,8 @@
 //! closure package diffs and size deltas). Both crates are compiled directly into `belay`, so
 //! users need no external `rom` or `dix` binaries installed.
 
+mod tails;
+
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
@@ -13,14 +15,20 @@ use dix::{DiffReport, DiffStatus, RenderOptions, Size, Store};
 use rom::cache::BuildReportCache;
 use rom::display::format_log;
 use rom::terminal::LiveTerminal;
-use rom::{EngineConfig, FilesystemResolver, Output, RenderConfig, StreamEngine};
+use rom::{
+    DisplayFormat, EngineConfig, FilesystemResolver, LogPrefixStyle, Output, RenderConfig,
+    StreamEngine, Theme,
+};
+
+use tails::Tails;
+pub use tails::store_name;
 
 use crate::build::Toplevel;
 use crate::child::{self, Limits};
 use crate::error::{Error, Result};
 use crate::interrupt;
 use crate::reach::Reached;
-use crate::ui::errln;
+use crate::ui::notice;
 use crate::ui::progress::PauseGuard;
 use crate::ui::{self, ColorMode, Palette};
 
@@ -36,8 +44,13 @@ pub fn use_live_monitor(color: ColorMode) -> bool {
 }
 
 /// Runs a `nix build` command (already given `--log-format internal-json --verbose`), rendering
-/// its build dependency graph live on stderr through `rom` while capturing stdout.
-pub fn run_monitored_nix(mut command: Command, color: ColorMode) -> Result<child::Output> {
+/// what it does live on stderr through `rom` while capturing stdout: the builds and downloads that run now,
+/// or with `everything` the whole dependency graph and what every builder prints.
+pub fn run_monitored_nix(
+    mut command: Command,
+    color: ColorMode,
+    everything: bool,
+) -> Result<child::Output> {
     let _pause = PauseGuard::acquire();
     let limits = Limits::default();
     let mut child = command
@@ -80,7 +93,7 @@ pub fn run_monitored_nix(mut command: Command, color: ColorMode) -> Result<child
             }
         });
 
-        drive_rom_loop(rx, Palette::stderr(color).styled);
+        drive_rom_loop(rx, Palette::stderr(color).styled, everything);
 
         let out = child::joined(out_handle);
         let _ = err_handle.join();
@@ -100,8 +113,35 @@ pub fn run_monitored_nix(mut command: Command, color: ColorMode) -> Result<child
     })
 }
 
-fn drive_rom_loop(rx: mpsc::Receiver<Vec<u8>>, ansi: bool) {
-    let mut engine = StreamEngine::new(EngineConfig::default());
+/// A tree cut to a few rows hides what runs, so the calm view is `rom`'s flat one.
+fn render_config(ansi: bool, everything: bool) -> RenderConfig {
+    let theme = Theme::default();
+    RenderConfig {
+        ansi,
+        format: if everything {
+            DisplayFormat::Tree
+        } else {
+            DisplayFormat::Plain
+        },
+        theme: Theme {
+            planned: theme.muted,
+            ..theme
+        },
+        ..RenderConfig::default()
+    }
+}
+
+fn drive_rom_loop(rx: mpsc::Receiver<Vec<u8>>, ansi: bool, everything: bool) {
+    let mut tails = Tails::default();
+    let mut engine = StreamEngine::new(EngineConfig {
+        // The calm view finds a failed builder's lines by its whole name.
+        log_prefix_style: if everything {
+            LogPrefixStyle::Short
+        } else {
+            LogPrefixStyle::Full
+        },
+        ..EngineConfig::default()
+    });
     engine
         .engine_mut()
         .set_resolver(FilesystemResolver::with_store("/nix/store"));
@@ -114,10 +154,7 @@ fn drive_rom_loop(rx: mpsc::Receiver<Vec<u8>>, ansi: bool) {
     if let Some(cache) = &history {
         engine.engine_mut().load_history(cache);
     }
-    let render_cfg = RenderConfig {
-        ansi,
-        ..RenderConfig::default()
-    };
+    let render_cfg = render_config(ansi, everything);
     let mut term = LiveTerminal::new(io::stderr());
     let interval = term.frame_interval();
     let mut last_render = Instant::now();
@@ -130,7 +167,13 @@ fn drive_rom_loop(rx: mpsc::Receiver<Vec<u8>>, ansi: bool) {
                 match engine.push_at(&chunk, now) {
                     Ok(processed) => {
                         dirty |= processed.changed || !processed.output.is_empty();
-                        emit_outputs(&mut term, processed.output, &render_cfg);
+                        emit_outputs(
+                            &mut term,
+                            processed.output,
+                            &render_cfg,
+                            everything,
+                            &mut tails,
+                        );
                     }
                     Err(_) => {
                         let _ = term.write_passthrough(&chunk);
@@ -154,7 +197,13 @@ fn drive_rom_loop(rx: mpsc::Receiver<Vec<u8>>, ansi: bool) {
 
     let now = rom::state::current_time();
     if let Ok(processed) = engine.finish_at(now) {
-        emit_outputs(&mut term, processed.output, &render_cfg);
+        emit_outputs(
+            &mut term,
+            processed.output,
+            &render_cfg,
+            everything,
+            &mut tails,
+        );
     }
     if term.is_retired() {
         let _ = term.append_final(engine.engine().state(), &render_cfg, now);
@@ -171,15 +220,23 @@ fn emit_outputs(
     term: &mut LiveTerminal<io::Stderr>,
     outputs: Vec<Output>,
     render_cfg: &RenderConfig,
+    everything: bool,
+    tails: &mut Tails,
 ) {
     for item in outputs {
         match item {
             Output::Passthrough(bytes) => {
                 let _ = term.write_passthrough(&bytes);
             }
+            // What a builder prints comes with its name; Nix's own errors and warnings have none.
+            Output::Log(line) if !everything && !line.prefix.is_empty() => {
+                tails.keep(line.prefix.trim_end_matches("> "), &line.plain);
+            }
             Output::Log(line) => {
+                let missing = tails.missing_from(&line.plain).unwrap_or_default();
                 let mut text = format_log(&line, render_cfg);
                 text.push('\n');
+                text.push_str(&missing);
                 let _ = term.write_passthrough(text.as_bytes());
             }
         }
@@ -320,7 +377,11 @@ pub fn print_local_diff(old: &Path, new: &str, full: bool, palette: Palette) {
                 ui::println_out(&palette.dim(&note));
             }
         }
-        Err(err) => errln!("belay: warning: cannot show the package diff: {err}"),
+        Err(err) => notice!(
+            Warning,
+            None,
+            "warning: cannot show the package diff: {err}"
+        ),
     }
 }
 
@@ -373,9 +434,10 @@ pub fn print_plan_diffs(
                 }
             }
             Err(err) if explicit_diff => {
-                errln!(
-                    "belay: {}: warning: cannot compute package diff: {err}",
-                    host.host.name
+                notice!(
+                    Warning,
+                    Some(&host.host.name),
+                    "warning: cannot compute package diff: {err}"
                 );
             }
             Err(_) => {}

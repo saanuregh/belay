@@ -15,7 +15,7 @@ use crate::child::{self, Output, Stderr};
 use crate::error::{Error, Result};
 use crate::inventory::Source;
 use crate::source::{Flake, Place};
-use crate::ui::errln;
+use crate::ui::{errln, notice};
 
 /// The commit a deploy builds.
 #[derive(Debug)]
@@ -111,8 +111,10 @@ pub fn last_commit(flake: &Flake) -> Result<Option<Source>> {
     let head = git.read(&["rev-parse", "HEAD"])?;
     let head = head.trim();
     if !git.changes()?.is_empty() {
-        errln!(
-            "belay: comparing with commit {}, without the uncommitted changes",
+        notice!(
+            Info,
+            None,
+            "comparing with commit {}, without the uncommitted changes",
             &head[..head.len().min(8)]
         );
     }
@@ -213,8 +215,10 @@ impl Snapshot {
         let short = &self.revision[..self.revision.len().min(8)];
         let left_out = self.git().differing()?;
         if !left_out.is_empty() {
-            errln!(
-                "belay: not in this deploy, changed since it started: {}",
+            notice!(
+                Warning,
+                None,
+                "not in this deploy, changed since it started: {}",
                 left_out.join(", ")
             );
         }
@@ -222,8 +226,10 @@ impl Snapshot {
         if changed.is_empty() {
             return Ok(self.flake.at(&self.revision));
         }
-        errln!(
-            "belay: building {short} plus what its hooks changed: {}",
+        notice!(
+            Info,
+            None,
+            "building {short} plus what its hooks changed: {}",
             Vec::from_iter(changed).join(", ")
         );
         let tree = self.git().read(&["write-tree"])?;
@@ -247,8 +253,10 @@ impl Snapshot {
         if changed.is_empty() {
             return Ok(());
         }
-        errln!(
-            "belay: these files changed during this run; commit or undo them, or the next deploy \
+        notice!(
+            Warning,
+            None,
+            "these files changed during this run; commit or undo them, or the next deploy \
              is refused:"
         );
         for path in changed {

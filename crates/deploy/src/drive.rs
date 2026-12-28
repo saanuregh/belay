@@ -26,7 +26,7 @@ use crate::report::ending::Look;
 use crate::session::Session;
 use crate::ssh::{self, Connection};
 use crate::ui::progress::HostJob;
-use crate::ui::{clock, errln, format_seconds};
+use crate::ui::{clock, format_seconds, notice};
 
 /// How often a trial is polled.
 pub const POLL: Duration = Duration::from_secs(3);
@@ -95,7 +95,7 @@ impl Trial<'_> {
         match engine::call(self.session, self.name(), connection, self.new, args, root) {
             Ok(answer) => Some(answer),
             Err(error) => {
-                errln!("belay: {}: {error}", self.name());
+                notice!(Error, Some(self.name()), "{error}");
                 None
             }
         }
@@ -159,10 +159,10 @@ impl Trial<'_> {
                 None => self.broken_start("the engine started no trial", start.report),
             },
             (Some(exit::NEEDS_REBOOT), _) if goal == DeployGoal::Switch => {
-                errln!(
-                    "belay: {}: the new system takes effect only after a reboot; keeping it for the next \
-                     boot",
-                    self.name()
+                notice!(
+                    Info,
+                    Some(self.name()),
+                    "the new system takes effect only after a reboot; keeping it for the next boot"
                 );
                 self.drive(DeployGoal::Boot)
             }
@@ -318,7 +318,7 @@ impl Trial<'_> {
     /// Prints a step where no live row shows it.
     fn say(&self, what: &str) {
         if !self.progress.is_live() {
-            errln!("belay: {}: {}", self.name(), what.replace('\n', " | "));
+            notice!(Info, Some(self.name()), "{}", what.replace('\n', " | "));
         }
     }
 

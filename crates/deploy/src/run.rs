@@ -36,7 +36,7 @@ use crate::snapshot::{self, Pinned, Snapshot};
 use crate::source::Flake;
 use crate::sudo::{self, Login};
 use crate::terminal;
-use crate::ui::errln;
+use crate::ui::notice;
 use crate::ui::progress::{HostJob, PauseGuard, RunBlock};
 use crate::ui::{self, Palette};
 
@@ -80,7 +80,7 @@ impl HostRun {
             );
             return;
         }
-        errln!("belay: {}: {error}", self.name());
+        notice!(Warning, Some(self.name()), "{error}");
         self.untouched(Outcome::Refused, "refused", error.to_string());
     }
 
@@ -201,8 +201,10 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
     let run_dir = RunDir::create(&run_id)?;
     let setup = Setup::load(&global.source, flake, &run_dir)?;
     if !setup.declared {
-        errln!(
-            "belay: {} sets no belaySettings; using the defaults",
+        notice!(
+            Info,
+            None,
+            "{} sets no belaySettings; using the defaults",
             global.source
         );
     }
@@ -316,7 +318,11 @@ pub fn deploy(global: &Global, selection: &Selection, options: &DeployOptions) -
     let _ = runner.run(Point::AfterRun, None, None, Some(summary));
     // The hosts are settled: a failing reminder only warns.
     if let Some(Err(error)) = snapshot.map(Snapshot::remind) {
-        errln!("belay: warning: cannot tell which files changed during this run: {error}");
+        notice!(
+            Warning,
+            None,
+            "warning: cannot tell which files changed during this run: {error}"
+        );
     }
     Ok(code)
 }
@@ -351,7 +357,7 @@ fn build_all(
             }
             Some(Err(error)) if interrupt::interrupted() => {
                 if error.exit != exit::INTERRUPTED {
-                    errln!("belay: {}: {error}", host.name());
+                    notice!(Error, Some(host.name()), "{error}");
                 }
                 let builds_on = match host.reached.build.side {
                     Side::Local => "",
@@ -361,7 +367,7 @@ fn build_all(
                 host.untouched(Outcome::Skipped, "skipped", why);
             }
             Some(Err(error)) => {
-                errln!("belay: {}: {error}", host.name());
+                notice!(Error, Some(host.name()), "{error}");
                 host.build = report::word(&BuildOn::from(host.reached.build.side));
                 host.untouched(Outcome::BuildFailed, "build-failed", error.to_string());
             }
@@ -409,7 +415,8 @@ fn drive_waves(
         } else {
             drive_wave(options, session, runner, hosts);
             let mut lost: Option<String> = None;
-            for (index, host) in hosts.iter_mut().enumerate() {
+            for index in 0..hosts.len() {
+                let host = &mut hosts[index];
                 let later = spared[first + index + 1..].contains(&true);
                 let lost_here = lost.as_deref();
                 restarts::restart_host(global, &mut asking, session, host, lost_here, later);
@@ -417,13 +424,12 @@ fn drive_waves(
                 if host.restart == RestartStep::Failed && !options.keep_going {
                     lost = lost.or_else(|| Some(host.name().to_string()));
                 }
+                // Checks that stay down end the answer for all, so they come before the next host.
+                if asking.all() {
+                    settle(&mut asking, session, &mut hosts[..=index]);
+                }
             }
-            // From one moment for the whole wave: the hosts' services start side by side.
-            let since = Instant::now();
-            for host in hosts.iter_mut() {
-                restarts::settle_host(&mut asking, session, host, since);
-                finish_host_job(host);
-            }
+            settle(&mut asking, session, hosts);
         }
         for host in hosts.iter_mut() {
             let outcome = host.outcome();
@@ -449,6 +455,16 @@ fn drive_waves(
         if hosts.iter().any(HostRun::failed) {
             failed_wave = failed_wave.or(Some(wave));
         }
+    }
+}
+
+/// Waits for the checks of the hosts that have not ended yet, from one moment for all of them: their
+/// services start side by side.
+fn settle(asking: &mut restarts::Asking, session: &Session, hosts: &mut [HostRun]) {
+    let since = Instant::now();
+    for host in hosts.iter_mut().filter(|host| !host.row_ended) {
+        restarts::settle_host(asking, session, host, since);
+        finish_host_job(host);
     }
 }
 

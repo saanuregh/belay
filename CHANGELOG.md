@@ -33,7 +33,9 @@ First version.
   hosts a deploy would change.
 - The question before a restart says in short what changed and what a failed boot does. Its answer `a` also
   restarts the later hosts of the run, except those that need a look first. On a terminal, builds on hosts
-  are one live row, and each failing check has a line of its own.
+  are one live row, and each failing check has a line of its own. The terminal's bell rings with the question.
+- A local build shows only the builds and downloads that run now, and Nix's errors and warnings. `-v` shows
+  the whole dependency graph and what the builders print.
 - Local switch: `belay switch`, and `build` and `rollback` without a host or with its own name, act on the
   machine belay runs on, without SSH or `belaySettings`. Ctrl-C undoes the trial; a closed terminal does not.
   `belay.switch.before` commands run on the caller's terminal first, and `belay.deploy.enable = false`

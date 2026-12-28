@@ -35,7 +35,7 @@ use crate::programs::Programs;
 use crate::session::Session;
 use crate::settings::{Hook, Hooks};
 use crate::snapshot::Snapshot;
-use crate::ui::{self, errln};
+use crate::ui::{self, errln, notice};
 
 /// The environment variable that names the run's private directory.
 pub const RUN_DIR_ENV: &str = "BELAY_RUN_DIR";
@@ -163,13 +163,13 @@ impl Runner<'_> {
             let error = Error::refused(format!("the {} hook `{name}`{on} failed", point.name()))
                 .with_source(error);
             if point.stops() && interrupt::interrupted() {
-                errln!("belay: {error}");
+                notice!(Error, None, "{error}");
                 return Err(interrupt::error());
             }
             if point.stops() {
                 return Err(error);
             }
-            errln!("belay: warning: {error}");
+            notice!(Warning, None, "warning: {error}");
         }
         Ok(())
     }
@@ -228,7 +228,11 @@ impl Runner<'_> {
                     && let Err(error) = stdin.write_all(input.as_bytes())
                     && error.kind() != std::io::ErrorKind::BrokenPipe
                 {
-                    errln!("belay: writing the {name} hook's input failed: {error}");
+                    notice!(
+                        Warning,
+                        None,
+                        "writing the {name} hook's input failed: {error}"
+                    );
                 }
             });
             scope.spawn(|| prefix_lines(&label, stderr, &ended));
@@ -258,7 +262,11 @@ fn prefix_lines(label: &str, pipe: Option<impl Read + AsFd>, ended: &AtomicBool)
     if let Err(error) = child::drain_lines(&mut pipe, ended, |line| {
         errln!("{label} {}", ui::plain_text(line));
     }) {
-        errln!("belay: reading the output of the hook {label} failed: {error}");
+        notice!(
+            Warning,
+            None,
+            "reading the output of the hook {label} failed: {error}"
+        );
     }
 }
 
@@ -297,7 +305,7 @@ impl RunDir {
         let dirs = RUN_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
         for dir in dirs.iter().filter(|dir| dir.exists()) {
             if let Err(error) = std::fs::remove_dir_all(dir) {
-                errln!("belay: cannot remove {}: {error}", dir.display());
+                notice!(Warning, None, "cannot remove {}: {error}", dir.display());
             }
         }
     }

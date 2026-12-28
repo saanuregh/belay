@@ -21,7 +21,7 @@ use crate::session::Session;
 use crate::ssh::{self, Connection};
 use crate::terminal;
 use crate::ui::progress::{self, HostJob};
-use crate::ui::{self, Palette, errln};
+use crate::ui::{self, Palette, format_limit, format_seconds, notice};
 
 /// How long past `bootCheck.timeout` the deployer waits for the boot check's verdict.
 const BOOT_CHECK_GRACE: u64 = 30;
@@ -196,6 +196,9 @@ fn goes_back(boot: Option<&BootReport>) -> bool {
     falls_back(boot) && unprotected(boot).is_none()
 }
 
+/// The question may come minutes after the operator last looked.
+const BELL: char = '\x07';
+
 /// What the operator says to a restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
@@ -227,7 +230,10 @@ pub fn ask(host: &Host, report: &Report, offer_all: bool) -> Answer {
     } else {
         "[y/N]"
     };
-    let question = format!("\n{message}{block}\n  Restart {} now? {choices}", host.name);
+    let question = format!(
+        "{BELL}\n{message}{block}\n  Restart {} now? {choices}",
+        host.name
+    );
     match terminal::answer(&question) {
         Some(reply) if terminal::is(&reply, "yes") => Answer::Yes,
         Some(reply) if offer_all && terminal::is(&reply, "all") => Answer::All,
@@ -250,7 +256,7 @@ pub fn restart(
     }
     job.message("restarting…");
     if !job.is_live() {
-        errln!("belay: {name}: restarting");
+        notice!(Info, Some(name), "restarting");
     }
     left::set(name, Standing::Restarting);
     let answer = match engine::call(session, name, Connection::Fresh, system, &["restart"], true) {
@@ -297,9 +303,9 @@ pub fn restart(
     let come_back = started + Duration::from_secs(host.deploy.restart.timeout);
     let report = loop {
         job.message(&format!(
-            "waiting for new boot ({}s / {}s)…",
-            started.elapsed().as_secs(),
-            host.deploy.restart.timeout
+            "waiting for new boot · {} of {}",
+            format_seconds(started.elapsed().as_secs()),
+            format_limit(host.deploy.restart.timeout)
         ));
         if !interrupt::sleep(POLL) {
             return Restarted::Interrupted("interrupted while the host restarted".to_string());
@@ -311,8 +317,8 @@ pub fn restart(
             return Restarted::NeedsHuman(
                 None,
                 format!(
-                    "the host did not answer with a new boot within {} s; {}",
-                    host.deploy.restart.timeout,
+                    "the host did not answer with a new boot within {}; {}",
+                    format_limit(host.deploy.restart.timeout),
                     if falls_back(before.boot.as_ref()) {
                         "a failed boot goes back to the old system by itself"
                     } else {
@@ -323,9 +329,11 @@ pub fn restart(
         }
     };
     if !job.is_live() {
-        progress::log_stderr(&format!(
-            "belay: {name}: back with a new boot; waiting for its boot check"
-        ));
+        notice!(
+            Info,
+            Some(name),
+            "back with a new boot; waiting for its boot check"
+        );
     }
     let check_started = Instant::now();
     let verdict = check_started + Duration::from_secs(host.boot_check_timeout + BOOT_CHECK_GRACE);
@@ -366,8 +374,8 @@ pub fn restart(
             );
         }
         job.message(&format!(
-            "back with new boot · waiting for boot check ({}s)…",
-            check_started.elapsed().as_secs()
+            "back with new boot · waiting for boot check · {}",
+            format_seconds(check_started.elapsed().as_secs())
         ));
         if !interrupt::sleep(POLL) {
             return Restarted::Interrupted(

@@ -11,7 +11,7 @@
 - `store info --store ssh-ng://[user@]address --json` reports `trusted` from STUB_HOSTS.
 - `build` prints the output paths of the `^out` derivations (exit STUB_NIX_BUILD_EXIT, or 1 with one of
   a host in STUB_NIX_BUILD_FAIL); with `--out-link` it only links the settings. `path-info` succeeds
-  unless that build failed.
+  unless that build failed. STUB_NIX_BUILD_LOG is printed on stderr first, and the build then takes 1.5 s.
 - `copy` succeeds, except a closure copy to an address with `rejects_signatures` in STUB_HOSTS.
 """
 
@@ -19,6 +19,7 @@ import json
 import os
 import platform
 import sys
+import time
 
 import fleet
 from fleet import load
@@ -94,6 +95,10 @@ if "build" in argv and "--out-link" in argv:
     sys.exit(0)
 
 if "build" in argv:
+    # What Nix logs, then the time to look at it.
+    if "STUB_NIX_BUILD_LOG" in os.environ:
+        print(os.environ["STUB_NIX_BUILD_LOG"], file=sys.stderr, flush=True)
+        time.sleep(1.5)
     exit_code = int(os.environ.get("STUB_NIX_BUILD_EXIT", "0"))
     if exit_code:
         print("error: stub build failed", file=sys.stderr)

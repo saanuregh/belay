@@ -19,7 +19,7 @@ use crate::report::word;
 use crate::root;
 use crate::setup::OnDemand;
 use crate::ssh::Connection;
-use crate::ui::errln;
+use crate::ui::notice;
 use crate::ui::{self, Palette};
 use crate::{local, parallel};
 
@@ -80,7 +80,10 @@ pub fn remote(global: &Global, selection: &Selection) -> Result<i32> {
         match found.and_then(|found| engine_of(host, &found.1).map(|_| found)) {
             Ok(found) => contacted.push((host.name.as_str(), found)),
             Err(error) => {
-                errln!("belay: {error}");
+                let text = error.to_string();
+                // Most errors name the host themselves.
+                let named = text.starts_with(&host.name).then_some(&*host.name);
+                notice!(Warning, named, "{text}");
                 codes.push(error.exit);
                 if global.json {
                     ui::println_out(&not_checked_json(&host.name, &error));
@@ -117,7 +120,7 @@ pub fn remote(global: &Global, selection: &Selection) -> Result<i32> {
                 exit::NEEDS_HUMAN,
                 format!("{name}: check gave no report ({})", answer.why()),
             );
-            errln!("belay: {error}");
+            notice!(Error, Some(name), "{error}");
             if global.json {
                 ui::println_out(&not_checked_json(name, &error));
             }

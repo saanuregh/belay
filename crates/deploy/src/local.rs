@@ -23,8 +23,8 @@ use crate::inventory::Source;
 use crate::left::{self, Standing};
 use crate::reach::ENGINE;
 use crate::source::{Flake, Place};
-use crate::ui::errln;
 use crate::ui::{self, Palette};
+use crate::ui::{errln, notice};
 use crate::{engine, interrupt, setup, terminal};
 
 use generations::{Generation, HostContext, Profile};
@@ -54,6 +54,7 @@ pub fn switch(global: &Global, options: &SwitchOptions) -> Result<i32> {
         &options.build.nix_args,
         &run_dir,
         global.color,
+        global.verbose > 0,
     )?;
     heading(err_palette, "Package changes");
     show::diff(
@@ -121,6 +122,7 @@ pub fn build(global: &Global, options: &LocalBuild) -> Result<i32> {
         &options.nix_args,
         &run_dir,
         global.color,
+        global.verbose > 0,
     )?;
     heading(err_palette, "Package changes");
     show::diff(
@@ -251,7 +253,11 @@ pub fn rollback(
     before(global, || {
         source.map_or(Ok(None), folder).or_else(|error| {
             interrupt::check()?;
-            errln!("belay: warning: {error}; `belay.switch.before` runs in this folder instead");
+            notice!(
+                Warning,
+                None,
+                "warning: {error}; `belay.switch.before` runs in this folder instead"
+            );
             Ok(None)
         })
     })?;

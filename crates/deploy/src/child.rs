@@ -17,7 +17,7 @@ use nix::unistd::Pid;
 
 use crate::error::{Error, Result};
 use crate::interrupt;
-use crate::ui::{self, errln};
+use crate::ui::{self, errln, notice};
 
 /// How often a program that is waited for is looked at.
 const LOOK: Duration = Duration::from_millis(50);
@@ -331,7 +331,11 @@ pub fn feed<'scope, 'env>(
             if let Err(error) = pipe.write_all(bytes)
                 && error.kind() != ErrorKind::BrokenPipe
             {
-                errln!("belay: writing to `{label}`'s stdin failed: {error}");
+                notice!(
+                    Warning,
+                    None,
+                    "writing to `{label}`'s stdin failed: {error}"
+                );
             }
         });
     }

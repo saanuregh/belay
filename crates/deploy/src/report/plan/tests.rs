@@ -102,7 +102,7 @@ fn a_host_changes_unless_the_system_runs_and_boots_next() {
 #[test]
 fn a_log_gets_every_column_and_the_reason_where_belay_chose() {
     assert_eq!(
-        render(&rows(), false, Palette::plain()),
+        render(&rows(), 0, false, Palette::plain()),
         "\
 wave  host   change   address              build        restart  boot protection
 0     web-1  unknown  web-1                here         ask      not on belay yet
@@ -115,10 +115,17 @@ gw: this machine cannot build aarch64-linux
 
 #[test]
 fn a_terminal_also_gets_the_counts() {
-    let text = render(&rows(), false, Palette::styled());
+    let text = render(&rows(), 0, false, Palette::styled());
     let text = console::strip_ansi_codes(&text);
     assert!(
         text.ends_with("\n\n2 hosts in 2 waves: 1 unchanged, 1 unknown\n"),
+        "{text}"
+    );
+    // A host that cannot be reached counts too.
+    let text = render(&rows(), 1, false, Palette::styled());
+    let text = console::strip_ansi_codes(&text);
+    assert!(
+        text.ends_with("\n\n3 hosts: 1 unchanged, 1 unknown in 2 waves, 1 not in this plan\n"),
         "{text}"
     );
 }

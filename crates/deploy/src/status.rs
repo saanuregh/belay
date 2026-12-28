@@ -14,7 +14,7 @@ use crate::report::next::Typed;
 use crate::report::status::{self, Found, Status};
 use crate::ssh::Connection;
 use crate::ui::screen::Screen;
-use crate::ui::{self, Palette, errln};
+use crate::ui::{self, Palette, notice};
 use crate::{interrupt, local, parallel, reach};
 
 /// Refresh interval for `belay status --watch`.
@@ -36,7 +36,7 @@ pub fn show(
             Ok(inventory) => pick(&inventory, selection, here)?,
             Err(error) if asks_for(selection, here) => {
                 interrupt::check()?;
-                errln!("belay: showing only this machine: {error}");
+                notice!(Warning, None, "showing only this machine: {error}");
                 eval_failed = true;
                 (true, Vec::new())
             }

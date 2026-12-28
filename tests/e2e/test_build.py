@@ -202,6 +202,46 @@ class Build(unittest.TestCase):
             if call["program"] == "nix" and "copy" in call["argv"]:
                 self.assertIn("ServerAliveCountMax=3", call["env"]["NIX_SSHOPTS"])
 
+    def test_a_local_build_shows_what_runs_and_with_v_all_of_it(self):
+        drv, runs = (
+            f"/nix/store/{letter * 32}-{name}.drv"
+            for letter, name in (("a", "etc-1.2"), ("b", "kernel"))
+        )
+        events = [
+            *(
+                {
+                    "action": "start",
+                    "id": id,
+                    "level": 3,
+                    "parent": 0,
+                    "type": 105,
+                    "text": f"building '{path}'",
+                    "fields": [path, "", 1, 1],
+                }
+                for id, path in ((1, drv), (2, runs))
+            ),
+            {"action": "result", "id": 1, "type": 101, "fields": ["compiling a.c"]},
+            {"action": "msg", "level": 1, "msg": "warning: the cache is slow"},
+            {
+                "action": "msg",
+                "level": 0,
+                "msg": f"error: Cannot build '\x1b[35;1m{drv}\x1b[0m'.\nReason: builder failed with exit code 1.",
+            },
+        ]
+        log = "\n".join(f"@nix {json.dumps(event)}" for event in events)
+        build = ("build", "canary", "web-1")
+        run = on_terminal(*build, env={"STUB_NIX_BUILD_LOG": log})
+        self.assertIn("1 building", run.out)
+        self.assertRegex(run.out, r"⏵\s+kernel")
+        self.assertNotIn("etc-1.2> compiling a.c", run.out)
+        # Nix leaves out the builder's lines when root builds without a daemon.
+        self.assertRegex(run.out, r"failed with exit code 1\.\s+Last 1 log lines:")
+        self.assertEqual(run.out.count("> compiling a.c"), 1)
+        self.assertIn("warning: the cache is slow", run.out)
+        self.assertRegex(run.out, r"canary +here +✓")
+        run = on_terminal(*build, "-v", env={"STUB_NIX_BUILD_LOG": log})
+        self.assertIn("etc-1.2> compiling a.c", run.out)
+
     def test_builds_on_a_host_are_one_row_on_a_terminal(self):
         log = (
             "building '/nix/store/hash-etc.drv'...\n"

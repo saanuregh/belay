@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::child::{Output, Stderr};
 use crate::error::Result;
 use crate::ssh::{self, Connection, Target};
-use crate::ui::{self, errln};
+use crate::ui::{self, errln, notice};
 
 /// A login that goes on for this long after a message may wait for somebody, who then has to see it. One
 /// that ends sooner says so itself.
@@ -53,8 +53,10 @@ pub fn unattended(host: &str, target: &Target, script: &[String]) -> Result<Outp
                 let first = said.shown == 0;
                 said.show(prefix);
                 if first {
-                    errln!(
-                        "belay: {host} has not answered yet. If it asks for something above, belay \
+                    notice!(
+                        Info,
+                        Some(host),
+                        "{host} has not answered yet. If it asks for something above, belay \
                          waits up to {} minutes for it.",
                         ssh::LOGIN_WAIT.as_secs() / 60
                     );

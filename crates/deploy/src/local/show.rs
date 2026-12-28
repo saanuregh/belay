@@ -62,6 +62,7 @@ pub fn build(
     nix_args: &[String],
     run_dir: &RunDir,
     color: ColorMode,
+    everything: bool,
 ) -> Result<String> {
     let link = run_dir.own().join("system");
     let link_text = link.to_string_lossy();
@@ -71,7 +72,7 @@ pub fn build(
     let mut nix = Command::new(&argv[0]);
     nix.args(&argv[1..]);
     if live {
-        let output = nix_ui::run_monitored_nix(nix, color)?;
+        let output = nix_ui::run_monitored_nix(nix, color, everything)?;
         if !output.success() {
             return Err(Error::failed(format!(
                 "building {host}'s system failed ({}); nothing changed",
