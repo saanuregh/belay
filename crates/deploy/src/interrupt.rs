@@ -118,17 +118,42 @@ pub fn restore_ctrl_c() {
     let _ = unsafe { sigaction(Signal::SIGINT, &action) };
 }
 
-/// Gives SIGTERM and SIGHUP their defaults back, for a switch of this machine: they end belay, and the
-/// trial goes on. Only Ctrl-C undoes it.
+/// The terminal's cursor, which live rows hide.
+const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
+
+/// Ends belay as the signal does by default, with the cursor back.
+extern "C" fn on_end(signal: libc::c_int) {
+    let drawing = crate::ui::progress::is_active();
+    // SAFETY: `write`, `signal` and `raise` are async-signal-safe. The signal is held back until this
+    // returns, and has its default action by then.
+    unsafe {
+        if drawing {
+            libc::write(
+                libc::STDERR_FILENO,
+                SHOW_CURSOR.as_ptr().cast(),
+                SHOW_CURSOR.len(),
+            );
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
+/// Lets SIGTERM and SIGHUP end belay at once, for a switch of this machine, whose trial goes on. Only
+/// Ctrl-C undoes it.
 pub fn only_ctrl_c() -> Result<()> {
-    let default = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
+    let end = SigAction::new(
+        SigHandler::Handler(on_end),
+        SaFlags::empty(),
+        SigSet::empty(),
+    );
     for signal in [Signal::SIGTERM, Signal::SIGHUP] {
         let failed = |source: nix::Error| {
             Error::failed(format!("cannot reset the handler of {signal}"))
                 .with_source(std::io::Error::from(source))
         };
-        // SAFETY: neither the default handler nor an ignored signal has preconditions.
-        let before = unsafe { sigaction(signal, &default) }.map_err(failed)?;
+        // SAFETY: `on_end` does only what is async-signal-safe, and an ignored signal has no preconditions.
+        let before = unsafe { sigaction(signal, &end) }.map_err(failed)?;
         if matches!(before.handler(), SigHandler::SigIgn) {
             unsafe { sigaction(signal, &before) }.map_err(failed)?;
         }

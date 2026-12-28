@@ -78,7 +78,8 @@ pub fn marks() -> Palette {
     }
 }
 
-fn is_active() -> bool {
+/// Whether live rows are drawn now, with the cursor hidden.
+pub fn is_active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
@@ -105,6 +106,10 @@ fn close(keep: bool) {
         progress::stop();
     } else {
         progress::stop_clear();
+        if interrupt::interrupted() {
+            // The terminal wrote `^C` where the cursor was, on the line below the rows.
+            let _ = calm_io::stderr!("\n\x1b[2K\x1b[1A");
+        }
     }
     progress::clear_jobs();
 }
@@ -173,9 +178,17 @@ pub struct Step {
 impl Step {
     pub fn start(text: impl Into<String>) -> Step {
         let text = Arc::new(Mutex::new(text.into()));
+        let shown = Arc::clone(&text);
+        let mut step =
+            Step::drawing(move |seconds| format!("{} · {}", lock(&shown), format_seconds(seconds)));
+        step.text = text;
+        step
+    }
+
+    /// A step whose whole row is `row`, given the seconds it has taken. What does not fit is cut.
+    pub fn drawing(row: impl Fn(u64) -> String + Send + 'static) -> Step {
         let drawer = allowed().then(|| {
             let (done, ended) = channel::<()>();
-            let text = Arc::clone(&text);
             let started = Instant::now();
             let thread = std::thread::spawn(move || {
                 let over = |wait| ended.recv_timeout(wait) != Err(RecvTimeoutError::Timeout);
@@ -183,10 +196,7 @@ impl Step {
                     return;
                 }
                 let shown = Instant::now();
-                let row = || {
-                    let seconds = format_seconds(started.elapsed().as_secs());
-                    format!("{} · {seconds}", lock(&text))
-                };
+                let row = || row(started.elapsed().as_secs());
                 let job = ProgressJobBuilder::new()
                     .body("{{ spinner() }} {{ text | flex }}")
                     .prop("text", &row())
@@ -199,7 +209,10 @@ impl Step {
             });
             (done, thread)
         });
-        Step { text, drawer }
+        Step {
+            text: Arc::default(),
+            drawer,
+        }
     }
 
     pub fn say(&self, text: impl Into<String>) {

@@ -14,12 +14,12 @@ fn color_resolution_honors_mode_no_color_force_and_dumb_term() {
 #[test]
 fn plain_palette_adds_no_escape_codes_and_styled_wraps_cleanly() {
     let plain = Palette::plain();
-    assert_eq!(plain.ok("kept"), "kept");
+    assert_eq!(plain.ok_bold("kept"), "kept");
     assert_eq!(plain.bold("gw"), "gw");
-    assert_eq!(visible_len(&plain.ok("kept")), 4);
+    assert_eq!(visible_len(&plain.ok_bold("kept")), 4);
 
     let styled = Palette::styled();
-    let ok = styled.ok("kept");
+    let ok = styled.ok_bold("kept");
     assert!(ok.contains('\x1b'));
     assert_eq!(visible_len(&ok), 4);
     assert_eq!(visible_len(&styled.bold("日本語")), 6);
@@ -50,8 +50,8 @@ web-1  needed  kernel changed
         p,
         &["host", "state"],
         &[
-            vec![p.bold("gw"), p.ok("ok")],
-            vec![p.bold("web-1"), p.warn("needed")],
+            vec![p.bold("gw"), p.ok_bold("ok")],
+            vec![p.bold("web-1"), p.warn_bold("needed")],
         ],
         &[],
     );

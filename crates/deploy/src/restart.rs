@@ -113,6 +113,17 @@ pub fn protection_words(boot: Option<&BootReport>) -> String {
     }
 }
 
+/// The command that restarts the machine belay runs on into the system that `boot` is about.
+pub fn command_here(boot: Option<&BootReport>) -> &'static str {
+    match boot {
+        // Only the engine can load it; a plain reboot starts the old system.
+        Some(boot) if boot.protection == Protection::Kexec && boot.staged.is_some() => {
+            "sudo belay-host restart"
+        }
+        _ => "systemctl reboot",
+    }
+}
+
 /// Whether the boot loader still has the old system to go back to: only while the new one is staged.
 fn falls_back(boot: Option<&BootReport>) -> bool {
     boot.is_some_and(|boot| boot.staged.is_some() && boot.protection != Protection::None)
@@ -197,7 +208,7 @@ fn goes_back(boot: Option<&BootReport>) -> bool {
 }
 
 /// The question may come minutes after the operator last looked.
-const BELL: char = '\x07';
+pub const BELL: char = '\x07';
 
 /// What the operator says to a restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

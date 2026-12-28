@@ -13,6 +13,9 @@ pub struct Typed {
     deploy: Vec<String>,
     /// Each `HOST=ADDR` of `--address`.
     addresses: Vec<String>,
+    /// The configuration that a switch of this machine names, and what it hands to Nix.
+    configuration: Vec<String>,
+    nix: Vec<String>,
 }
 
 impl Typed {
@@ -42,10 +45,20 @@ impl Typed {
                     typed.deploy.extend(take());
                 }
                 "--address" => typed.addresses.extend(take()),
+                "--host" => {
+                    typed.configuration.push(name.to_string());
+                    typed.configuration.extend(take());
+                }
                 "--keep-going" | "--non-interactive" => typed.deploy.push(name.to_string()),
                 _ => {}
             }
         }
+        typed.nix = arguments
+            .iter()
+            .skip_while(|word| *word != "--")
+            .skip(1)
+            .cloned()
+            .collect();
         typed
     }
 
@@ -81,6 +94,13 @@ impl Typed {
         self.belay("confirm", &[host], &[], &[])
     }
 
+    /// Of the machine belay runs on, to the generation `to` or to the one before.
+    pub fn rollback_here(&self, to: Option<u64>) -> String {
+        let to = to.map(|number| number.to_string());
+        let options: Vec<&str> = to.iter().flat_map(|to| ["--to", to]).collect();
+        self.belay("rollback", &[], &options, &[])
+    }
+
     /// Without `hosts` for the machine belay runs on.
     pub fn rollback(&self, hosts: &[&str]) -> String {
         self.belay("rollback", hosts, &[], &[])
@@ -90,9 +110,20 @@ impl Typed {
         self.belay("doctor", hosts, &[], &[])
     }
 
-    /// Of the machine belay runs on.
+    /// Of the machine belay runs on, suggested by another command.
     pub fn switch(&self) -> String {
         self.belay("switch", &[], &[], &[])
+    }
+
+    /// The same `belay switch` once more, with `options` too.
+    pub fn switch_again(&self, options: &[&str]) -> String {
+        let options: Vec<&str> = options
+            .iter()
+            .copied()
+            .chain(self.configuration.iter().map(String::as_str))
+            .collect();
+        let nix: Vec<&str> = self.nix.iter().map(String::as_str).collect();
+        self.belay("switch", &[], &options, &nix)
     }
 
     pub fn deploy(&self, hosts: &[&str]) -> String {
@@ -132,6 +163,21 @@ mod tests {
             "belay restart gw --flake '.#x'",
             "a deploy's options are not a restart's"
         );
+    }
+
+    #[test]
+    fn a_switch_once_more_keeps_what_was_typed() {
+        let typed = typed("switch --ask --host desk --flake /f -v -- --impure --show-trace");
+        assert_eq!(
+            typed.switch_again(&["--goal", "boot"]),
+            "belay switch --goal boot --host desk --flake /f -- --impure --show-trace"
+        );
+        assert_eq!(typed.switch(), "belay switch --flake /f");
+        assert_eq!(
+            typed.rollback_here(Some(350)),
+            "belay rollback --to 350 --flake /f"
+        );
+        assert_eq!(Typed::default().switch_again(&[]), "belay switch");
     }
 
     #[test]
