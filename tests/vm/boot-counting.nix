@@ -17,7 +17,15 @@ vm.mkTest {
       serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
     };
   };
-  candidates = vm.bootCandidates;
+  candidates =
+    vm.bootCandidates
+    // pkgs.lib.genAttrs [ "cut" "cut-again" "waiting" ] (name: {
+      # They fail the boot check as `bad` does.
+      boot.kernelParams = [
+        "belay-test-bad"
+        "belay-test-${name}"
+      ];
+    });
   values.loader = "systemd-boot";
   script = [
     ./boot-common.py
