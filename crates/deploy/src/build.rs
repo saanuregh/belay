@@ -418,7 +418,12 @@ impl Lane<'_> {
                 command
                     .args(&argv[1..])
                     .env("NIX_SSHOPTS", self.nix_sshopts);
-                nix_ui::run_monitored_nix(command, self.color, self.all_lines)
+                let view = if self.all_lines {
+                    nix_ui::View::Everything
+                } else {
+                    nix_ui::View::Running
+                };
+                nix_ui::run_monitored_nix(command, self.color, view).map(|(output, _)| output)
             } else {
                 self.build(None, Stderr::Inherit, |stderr| self.nix(&argv, stderr))
             }

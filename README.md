@@ -91,13 +91,34 @@ is involved, uncommitted changes are fine, and `belaySettings` are not read.
 }
 ```
 
+```text
+$ belay switch
+✓ built desk · 48s · 31 built, 212 downloaded
+
+CHANGED (1)
+[U.] firefox  146.0 -> 147.0, +1.2 MiB
+
+  1 upgraded; 27.2 GiB (+1.21 MiB)
+[sudo] password for me:
+✓ switched to generation 362 (NixOS 27.05) · 6s
+    services   restarted home-manager-me, panel (user); started fwupd
+    restart    still needed, nothing new: kernel, 11 services changed
+    go back    belay rollback (to generation 361)
+```
+
+- **While it switches**, one line says what it does and what Ctrl-C does at that moment. **`-v`** shows the
+  journal of the trial instead, and so does a run without a terminal. `services` leaves out what only reloads.
+- **After a build of more than a minute** the terminal's bell rings before the password, or before the question of
+  `--ask`.
+- **When it goes back**, belay says why, with the last words of the service that failed and the command for the
+  whole log.
 - **Ctrl-C** goes back to the old system. With `--goal boot` it may come too late, which belay then says.
   A second Ctrl-C does not wait for the rollback, which goes on by itself.
   A closed terminal does not go back: the switch finishes or rolls itself back, and `belay status` says
   which. So a switch may restart your desktop.
 - **`--ask`** asks after the package diff. **`--goal boot`** uses the new system from the next boot on.
-- **`belay rollback`** shows both systems and asks, then goes back to the one before. Run it again to
-  return. While a switch runs, it undoes that switch. Inspect available generations with
+- **`belay rollback`** shows both systems and asks, then goes back to the one before, as a new generation. Run
+  it again to return. While a switch runs, it undoes that switch. Inspect available generations with
   **`belay generations`**, pick one interactively with **`belay rollback --pick`** (`-p`), or jump
   directly with **`belay rollback --to GENERATION`**.
 - **A service that cannot start rolls back the whole switch.** To run the new system anyway, use the
@@ -309,7 +330,7 @@ belay --version                                print version and protocol number
 - **Built-in Nix build graphs & package diffs**: `rom` (live build dependency graphs) and `dix`
   (package version diffs and closure size deltas) are compiled directly into `belay`. Local
   switches, local builds, and local-lane fleet builds show the running builds and downloads on a TTY,
-  and with `-v` the whole dependency graph and the build logs; `switch`,
+  and with `-v` the whole dependency graph, the list of what Nix will build and the build logs; `switch`,
   `build`, `rollback`, `plan --diff`, and `deploy --ask` render structured package diffs (pass `-v`
   for full minor size/count diffs).
 - **Interactive prompts & fuzzy pickers**: **`belay deploy --ask`** previews the rollout plan (plus

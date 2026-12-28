@@ -203,8 +203,11 @@ fn next_steps(machines: &[Status], details: bool, typed: &Typed) -> Vec<(&'stati
     if !others.is_empty() {
         steps.push(("when ready", typed.restart(&names(&others))));
     }
-    if !here.is_empty() {
-        steps.push(("when ready", "systemctl reboot".to_string()));
+    for machine in here {
+        if let Found::Report(report) = &machine.found {
+            let command = restart::command_here(report.boot.as_ref());
+            steps.push(("when ready", command.to_string()));
+        }
     }
     steps
 }

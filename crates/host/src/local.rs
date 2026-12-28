@@ -7,6 +7,10 @@
 //! settles. Ctrl-C is the one signal that undoes it, and a second one ends the waiting for that. A closed
 //! terminal and `kill` only end the
 //! waiting: a switch may restart the desktop, and with it the terminal belay runs in.
+//!
+//! With `--entries` its words go to stdout too, because belay draws on stderr: an empty line says that
+//! sudo let this run, then come the journal's entries and this process' own lines as JSON objects with
+//! a `MESSAGE`, a report as soon as only the next boot can start the new system, and last the report.
 
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -17,10 +21,12 @@ use std::time::{Duration, Instant};
 
 use belay_host::Error;
 use belay_protocol::{DecisionLink, Report, ResultKind, exit};
+use serde_json::json;
 
+use crate::journal::{self, Relay};
 use crate::systemd::{self, Ran};
 use crate::trial::TrialDir;
-use crate::{Failure, Options, journal, shim};
+use crate::{Failure, Options, shim};
 
 /// Where the helper finds `journalctl`; the engines bring their own programs.
 const PATH: &str = "/run/current-system/sw/bin";
@@ -30,6 +36,8 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static AGAIN: AtomicBool = AtomicBool::new(false);
 static UNDOING: AtomicBool = AtomicBool::new(false);
 static ENDED: AtomicBool = AtomicBool::new(false);
+/// `--entries`.
+static ENTRIES: AtomicBool = AtomicBool::new(false);
 
 /// A Ctrl-C this soon after the undoing began is the one that began it: a double press.
 const SAME_PRESS: Duration = Duration::from_secs(1);
@@ -65,9 +73,40 @@ fn hold_signals() -> Result<(), Error> {
     Ok(())
 }
 
+/// Prints a line for belay on stdout. journalctl, which writes there too, may have stopped in the middle of
+/// one of its own.
+fn print(line: &str) {
+    let begin = if ENTRIES.load(Ordering::SeqCst) {
+        "\n"
+    } else {
+        ""
+    };
+    let _ = write!(std::io::stdout(), "{begin}{line}");
+}
+
 /// Prints a line for the user. The terminal may be gone, which must not end this process.
 fn say(text: &str) {
-    let _ = writeln!(std::io::stderr(), "{text}");
+    if ENTRIES.load(Ordering::SeqCst) {
+        print(&format!("{}\n", json!({"MESSAGE": text})));
+    } else {
+        let _ = writeln!(std::io::stderr(), "{text}");
+    }
+}
+
+/// Whether belay ended and left this process behind. A closed terminal ends belay, and sudo does not always
+/// pass its hangup on.
+fn nobody_reads() -> bool {
+    if !ENTRIES.load(Ordering::SeqCst) {
+        return false;
+    }
+    let mut stdout = libc::pollfd {
+        fd: libc::STDOUT_FILENO,
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: `stdout` is one valid pollfd, and a timeout of 0 returns at once.
+    let ready = unsafe { libc::poll(&raw mut stdout, 1, 0) };
+    ready == 1 && stdout.revents & libc::POLLERR != 0
 }
 
 /// `belay-host local …`; returns the exit status.
@@ -89,6 +128,10 @@ fn local(args: &[String]) -> Result<i32, Failure> {
         return Err(Failure::Usage("local needs switch or undo".into()));
     };
     let mut options = Options::parse(rest)?;
+    if options.flag("--entries") {
+        ENTRIES.store(true, Ordering::SeqCst);
+        let _ = writeln!(std::io::stdout());
+    }
     if !systemd::is_root() {
         return Err(Failure::Refused("switching this machine needs root".into()));
     }
@@ -179,7 +222,7 @@ fn relay_messages(ran: &Ran) {
 /// Passes an answer on: its messages to the user, its report to belay.
 fn pass_on(ran: &Ran) {
     relay_messages(ran);
-    let _ = std::io::stdout().write_all(ran.stdout.as_bytes());
+    print(&ran.stdout);
 }
 
 /// Runs a trial of the engine's system and waits until it settled. Prints the engine's last
@@ -198,6 +241,10 @@ fn switch(engine: &Engine, goal: &str) -> Result<i32, Failure> {
         // Nothing was changed yet.
         Some(ResultKind::NeedsReboot) if interrupted() => return Ok(exit::INTERRUPTED),
         Some(ResultKind::NeedsReboot) => {
+            if ENTRIES.load(Ordering::SeqCst) {
+                // Belay shows then that nothing is on trial any more.
+                print(&started.stdout);
+            }
             // Nothing can activate it now, so it is kept for the next boot, as a deploy does.
             let kept = engine.call(&["start", "--confirm", "self", "--goal", "boot"])?;
             pass_on(&kept);
@@ -217,7 +264,12 @@ fn switch(engine: &Engine, goal: &str) -> Result<i32, Failure> {
         });
     };
     relay_messages(&started);
-    let relay = journal::follow(&trial.id, true);
+    let relay = if ENTRIES.load(Ordering::SeqCst) {
+        Relay::Entries
+    } else {
+        Relay::Text
+    };
+    let relay = journal::follow(&trial.id, true, relay);
     // A system that ran before the trial leaves nothing to go back to: undoing would activate the
     // boot default, which may never have run.
     let undoes = result == Some(ResultKind::Started);
@@ -289,7 +341,7 @@ fn wait(engine: &Engine, undoes: bool) -> Result<Option<Ran>, Error> {
                 guard.0 = None;
                 break status;
             }
-            if ENDED.load(Ordering::SeqCst) {
+            if ENDED.load(Ordering::SeqCst) || nobody_reads() {
                 return Ok(None);
             }
             if undoes && undoing.is_none() && INTERRUPTED.load(Ordering::SeqCst) {

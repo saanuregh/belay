@@ -40,7 +40,13 @@ First version.
   restarts the later hosts of the run, except those that need a look first. On a terminal, builds on hosts
   are one live row, and each failing check has a line of its own. The terminal's bell rings with the question.
 - A local build shows only the builds and downloads that run now, and Nix's errors and warnings. `-v` shows
-  the whole dependency graph and what the builders print.
+  the whole dependency graph, the list of what Nix will build and what the builders print. A package diff ends with
+  what it amounts to, in words.
+- On a terminal a local switch is one live line and then what it did: the services it restarted, whether a restart is
+  needed that was not before, and how to go back. A rollback names its cause and what the failed service said. `-v`
+  shows the journal of the trial, now with that of the confirm and the rollback, which the shim shows too. The
+  terminal's bell rings before the password when the build took more than a minute.
+- `belay status` names the restart that starts the new system also under `boot.protection = "kexec"`.
 - Local switch: `belay switch`, and `build` and `rollback` without a host or with its own name, act on the
   machine belay runs on, without SSH or `belaySettings`. Ctrl-C undoes the trial; a closed terminal does not.
   `belay.switch.before` commands run on the caller's terminal first, and `belay.deploy.enable = false`

@@ -3,15 +3,16 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
-use crate::cli::DeployGoal;
+use crate::cli::{DeployGoal, Global, LocalBuild};
 use crate::error::{Error, Result};
 use crate::hooks::RunDir;
 use crate::interrupt;
 use crate::inventory::{Source, nix_string};
-use crate::nix_ui;
+use crate::nix_ui::{self, View, Work};
 use crate::ssh;
-use crate::ui::{ColorMode, Palette};
+use crate::ui::{self, Palette, errln};
 
 /// The `nix build` of `host`'s system. `link` keeps the result until the trial has a root of its
 /// own; `for_viewer` logs what the viewer reads.
@@ -55,50 +56,71 @@ pub fn build_command(
     argv
 }
 
-/// Builds `host`'s system and returns its store path.
-pub fn build(
-    source: &Source,
-    host: &str,
-    nix_args: &[String],
-    run_dir: &RunDir,
-    color: ColorMode,
-    everything: bool,
-) -> Result<String> {
+/// A system that was built, and how long that took.
+pub struct Built {
+    pub system: String,
+    pub took: Duration,
+}
+
+/// Builds `host`'s system and says that it did.
+pub fn build(global: &Global, host: &str, options: &LocalBuild, run_dir: &RunDir) -> Result<Built> {
+    let started = Instant::now();
+    let palette = Palette::stderr(global.color);
     let link = run_dir.own().join("system");
     let link_text = link.to_string_lossy();
     // Without a live terminal, Nix's own lines are the better log.
-    let live = nix_ui::use_live_monitor(color);
-    let argv = build_command(source, host, &link_text, nix_args, live);
+    let live = nix_ui::use_live_monitor(global.color);
+    let everything = global.verbose > 0;
+    if palette.styled && (everything || !live) {
+        errln!("{}", palette.step_heading(&format!("Building {host}")));
+    }
+    let argv = build_command(&global.source, host, &link_text, &options.nix_args, live);
     let mut nix = Command::new(&argv[0]);
     nix.args(&argv[1..]);
-    if live {
-        let output = nix_ui::run_monitored_nix(nix, color, everything)?;
-        if !output.success() {
-            return Err(Error::failed(format!(
-                "building {host}'s system failed ({}); nothing changed",
-                output.status()
-            )));
-        }
+    let (status, work) = if live {
+        let view = if everything {
+            View::Everything
+        } else {
+            View::System(host)
+        };
+        let (output, work) = nix_ui::run_monitored_nix(nix, global.color, view)?;
+        ((!output.success()).then(|| output.status()), work)
     } else {
         let status = nix
             .status()
             .map_err(|source| Error::failed("cannot run `nix build`").with_source(source))?;
         interrupt::check()?;
-        if !status.success() {
-            return Err(Error::failed(format!(
-                "building {host}'s system failed ({status}); nothing changed"
-            )));
-        }
+        let failed = (!status.success()).then(|| status.to_string());
+        (failed, Work::default())
+    };
+    if let Some(status) = status {
+        return Err(Error::failed(format!(
+            "building {host}'s system failed ({status}); nothing changed"
+        )));
     }
     let system = std::fs::canonicalize(&link).map_err(|source| {
         Error::failed("`nix build` made no link to the system").with_source(source)
     })?;
-    Ok(system.to_string_lossy().into_owned())
+    let took = started.elapsed();
+    if palette.styled {
+        let seconds = ui::format_seconds(took.as_secs());
+        errln!(
+            "{} {}{}",
+            palette.check_mark(),
+            palette.bold(&format!("built {host}")),
+            palette.dim(&format!(" · {seconds}{}", work.words()))
+        );
+    }
+    Ok(Built {
+        system: system.to_string_lossy().into_owned(),
+        took,
+    })
 }
 
-/// Prints which packages differ. A diff that fails never stops a switch.
-pub fn diff(old: &Path, new: &str, full: bool, palette: Palette) {
-    nix_ui::print_local_diff(old, new, full, palette);
+/// Prints which packages `new` changes. A diff that fails never stops a switch.
+pub fn changes(global: &Global, new: &str) {
+    let palette = Palette::stdout(global.color);
+    nix_ui::print_local_diff(Path::new(super::CURRENT), new, global.verbose > 0, palette);
 }
 
 /// The command that makes the same switch without belay.

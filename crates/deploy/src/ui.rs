@@ -8,10 +8,12 @@
 //! detection. When styling is off (piped output, scripts, tests, `--color=never`), every function
 //! emits plain text with zero escape sequences.
 
+pub mod block;
 pub mod notice;
 pub mod progress;
 pub mod screen;
 
+pub use block::{Value, block, facts};
 pub(crate) use notice::notice;
 
 use std::io::IsTerminal;
@@ -86,24 +88,12 @@ impl Palette {
         self.apply(Style::new().dim(), text)
     }
 
-    pub fn ok(self, text: &str) -> String {
-        self.apply(Style::new().green(), text)
-    }
-
     pub fn ok_bold(self, text: &str) -> String {
         self.apply(Style::new().green().bold(), text)
     }
 
-    pub fn warn(self, text: &str) -> String {
-        self.apply(Style::new().yellow(), text)
-    }
-
     pub fn warn_bold(self, text: &str) -> String {
         self.apply(Style::new().yellow().bold(), text)
-    }
-
-    pub fn err(self, text: &str) -> String {
-        self.apply(Style::new().red(), text)
     }
 
     pub fn err_bold(self, text: &str) -> String {
@@ -202,27 +192,6 @@ pub fn plain_text(text: &str) -> String {
 /// What a command did on one host: the mark and the bold name on a terminal, else only the name.
 pub fn host_line(palette: Palette, mark: &str, host: &str, text: &str) -> String {
     palette.marked(mark, &format!("{}: {text}", palette.bold(host)))
-}
-
-/// What is up with one host: a head line, then a row for each fact, with the labels in one column and the
-/// texts wrapped beside them.
-pub fn block(
-    palette: Palette,
-    mark: &str,
-    host: &str,
-    text: &str,
-    rows: &[(String, String)],
-) -> String {
-    let labels = rows.iter().map(|(label, _)| visible_len(label));
-    let column = labels.max().unwrap_or(0).max(8);
-    let width = terminal_width();
-    let mut out = palette.marked(mark, &format!("{} {text}", palette.bold(host)));
-    for (label, text) in rows {
-        let pad = " ".repeat(column - visible_len(label));
-        let text = wrap_indent(text, column + 7, width);
-        out.push_str(&format!("\n    {label}{pad}   {text}"));
-    }
-    out
 }
 
 /// `1 host`, `3 hosts`.

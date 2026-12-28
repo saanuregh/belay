@@ -6,6 +6,8 @@
 /// changes.
 pub const ROLLBACK_PREFIX: &str = "belay-rollback-";
 
+const CONFIRM_PREFIX: &str = "belay-confirm-";
+
 /// Armed first; fires when the `beforeTrial` hooks, or then the activation, take too long.
 pub fn rollback_activation_timer(id: &str) -> String {
     format!("{ROLLBACK_PREFIX}{id}-activation.timer")
@@ -28,7 +30,17 @@ pub fn trial_service(id: &str) -> String {
 
 /// The unit that confirms a trial.
 pub fn confirm_service(id: &str) -> String {
-    format!("belay-confirm-{id}.service")
+    format!("{CONFIRM_PREFIX}{id}.service")
+}
+
+/// Whether `unit` confirms a trial.
+pub fn is_confirm(unit: &str) -> bool {
+    unit.starts_with(CONFIRM_PREFIX)
+}
+
+/// Whether `unit` rolls a trial back, or is a timer that does.
+pub fn is_rollback(unit: &str) -> bool {
+    unit.starts_with(ROLLBACK_PREFIX)
 }
 
 /// A trial or run ID: the UTC time `unix_seconds` as `YYYYMMDDTHHMMSSZ`.

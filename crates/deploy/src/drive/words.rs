@@ -7,9 +7,18 @@ use belay_protocol::{
 use crate::report::word;
 use crate::ui::format_seconds;
 
-/// What the trial does now, without its checks' messages.
+/// What the trial does now, without its checks' messages, and when it rolls back.
 pub fn phase(trial: &TrialReport) -> String {
-    let word = match trial.phase {
+    let word = step(trial);
+    match (trial.phase, trial.seconds_left) {
+        (Phase::Confirmed | Phase::RolledBack | Phase::RollingBack, _) | (_, None) => word,
+        (_, Some(left)) => format!("{word} · {}", rolls_back_in(left)),
+    }
+}
+
+/// What the trial does now, such as `checking 1/2`.
+pub fn step(trial: &TrialReport) -> String {
+    match trial.phase {
         Phase::Activating => "activating".to_string(),
         Phase::Checking if trial.checks.is_empty() => "checking".to_string(),
         Phase::Checking => {
@@ -22,10 +31,6 @@ pub fn phase(trial: &TrialReport) -> String {
         Phase::RollingBack => "rolling back".to_string(),
         Phase::RolledBack => "rolled back".to_string(),
         Phase::Unknown => "in a phase this belay does not know".to_string(),
-    };
-    match (trial.phase, trial.seconds_left) {
-        (Phase::Confirmed | Phase::RolledBack | Phase::RollingBack, _) | (_, None) => word,
-        (_, Some(left)) => format!("{word} · {}", rolls_back_in(left)),
     }
 }
 

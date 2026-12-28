@@ -276,7 +276,7 @@ fn shim(args: &[String]) -> Result<i32, Failure> {
         crate::name(&started.confirm)
     );
     let dir = TrialDir::new(&started.id);
-    let relay = journal::follow(&started.id, false);
+    let relay = journal::follow(&started.id, false, journal::Relay::Text);
     let settled = dir.wait();
     journal::stop(relay);
     let (state, files) = settled?;

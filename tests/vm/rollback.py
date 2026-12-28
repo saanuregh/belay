@@ -39,6 +39,9 @@ with subtest("rollback asks, goes back to the previous system, and returns"):
     machine.succeed("rm -f /tmp/before-steps")
     status, output = terminal(["rollback"], {"wait": GO_BACK, "send": "y\n"}, PASSWORD)
     assert status == 0, (status, output)
+    assert f"went back to generation {before - 1}" in output, output
+    assert f"now also generation {generation()}" in output, output
+    assert "/nix/store/" not in output, output
     expect_state(two, two)
     machine.succeed("test -e /tmp/before-steps")
     status, output = terminal(["rollback"], {"wait": GO_BACK, "send": "y\n"}, PASSWORD)

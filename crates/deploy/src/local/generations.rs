@@ -24,6 +24,17 @@ pub struct Generation {
 }
 
 impl Generation {
+    /// `generation 361 · NixOS 26.11 · 2h ago`.
+    pub fn brief(&self) -> String {
+        let version = self
+            .nixos_version
+            .as_deref()
+            .map(|version| format!(" · NixOS {version}"))
+            .unwrap_or_default();
+        let age = ui::relative_age(self.made, SystemTime::now());
+        format!("generation {}{version} · {age}", self.number)
+    }
+
     pub fn describe(&self) -> String {
         let age = ui::relative_age(self.made, SystemTime::now());
         let version = self
@@ -64,16 +75,36 @@ impl Profile {
         }
     }
 
-    /// `generation 349 (NixOS 26.11)`, the newest one that holds `system`.
+    /// The newest generation that holds `system`.
+    fn of(&self, system: &str) -> Option<&Generation> {
+        self.all
+            .iter()
+            .rev()
+            .find(|generation| generation.system == system)
+    }
+
+    pub fn number(&self, system: &str) -> Option<u64> {
+        self.of(system).map(|generation| generation.number)
+    }
+
+    /// `generation 349 (NixOS 26.11)`.
     pub fn name(&self, system: &str) -> String {
-        let holds = |generation: &&Generation| generation.system == system;
-        match self.all.iter().rev().find(holds) {
-            Some(generation) => match &generation.nixos_version {
-                Some(version) => format!("generation {} (NixOS {version})", generation.number),
-                None => format!("generation {}", generation.number),
-            },
-            None => system.to_string(),
-        }
+        format!("{}{}", self.short(system), self.version(system))
+    }
+
+    /// `generation 349`, or the system's path when no generation holds it.
+    pub fn short(&self, system: &str) -> String {
+        self.number(system).map_or_else(
+            || system.to_string(),
+            |number| format!("generation {number}"),
+        )
+    }
+
+    /// ` (NixOS 26.11)`, to stand after [`Profile::short`]; empty when it is not known.
+    pub fn version(&self, system: &str) -> String {
+        self.of(system)
+            .and_then(|generation| generation.nixos_version.as_ref())
+            .map_or_else(String::new, |version| format!(" (NixOS {version})"))
     }
 
     /// The generation `belay rollback` would go to from `running`.
