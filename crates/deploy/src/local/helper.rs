@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::ui::progress::{self, Step};
 use crate::{child, interrupt, ui};
 
-use super::activation::{Activation, Entry};
+use super::activation::{Activation, Entry, From};
 use super::live::{Live, Wait};
 
 /// How often the trial's state is read for the live row.
@@ -132,7 +132,10 @@ fn watch(
                     }
                 }
                 if let Some(entry) = Entry::parse(line) {
-                    locked(live).activation.take(&entry);
+                    let activation = &mut locked(live).activation;
+                    activation.back_first |=
+                        entry.from == From::Rollback && !interrupt::interrupted();
+                    activation.take(&entry);
                 } else if let Some(now) = Report::last_in(line).map(harmless) {
                     if now.result == ResultKind::NeedsReboot {
                         // Not the last one: the helper keeps the system for the next boot now.
@@ -254,6 +257,17 @@ mod tests {
         assert_eq!(ran.code, 1);
         assert!(ran.report.is_some());
         assert!(ran.took.is_some(), "sudo let it run");
+    }
+
+    #[test]
+    fn a_way_back_that_nobody_here_asked_for_is_known() {
+        let line = |unit| format!(r#"{{"MESSAGE":"a","_PID":"9","_SYSTEMD_UNIT":"{unit}"}}"#);
+        let back_first = |unit| {
+            let (ran, _) = watched(&format!("echo '{}'; exit 1", line(unit)));
+            ran.activation.unwrap().back_first
+        };
+        assert!(back_first("belay-rollback-T.service"));
+        assert!(!back_first("belay-trial-T.service"));
     }
 
     #[test]
