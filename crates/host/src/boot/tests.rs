@@ -232,9 +232,23 @@ fn a_booted_system_without_the_engine_is_not_protected_yet() {
         let resolved = resolve_protection(wanted, &first);
         assert_eq!(resolved.protection, P::None, "{wanted:?}");
         assert!(!resolved.defers, "{wanted:?}");
-        assert_eq!(resolved.warnings, [NOT_PROTECTED_YET], "{wanted:?}");
+        let warning = format!("{NOT_PROTECTED_YET}{NO_ENGINE}");
+        assert_eq!(resolved.warnings, [warning], "{wanted:?}");
     }
     assert!(resolve_protection(P::None, &first).warnings.is_empty());
+}
+
+#[test]
+fn a_system_that_belay_did_not_stage_is_not_protected_yet() {
+    let unstaged = |wanted| resolve_protection(wanted, &counting()).unstaged("/other");
+    let resolved = unstaged(P::Auto);
+    assert_eq!(resolved.protection, P::None);
+    let [warning] = &resolved.warnings[..] else {
+        panic!("{:?}", resolved.warnings);
+    };
+    assert!(warning.starts_with(NOT_PROTECTED_YET), "{warning}");
+    assert!(warning.contains("/other"), "{warning}");
+    assert!(unstaged(P::None).warnings.is_empty());
 }
 
 #[test]

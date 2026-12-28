@@ -7,8 +7,8 @@
 use std::time::{Duration, Instant};
 
 use belay_protocol::{
-    BootCheckReport, BootCheckState, BootReport, CheckReport, CheckStatus, Protection, Reason,
-    Report, RestartReport, exit,
+    BootCheckReport, BootCheckState, BootReport, CheckReport, CheckStatus, NOT_PROTECTED_YET,
+    Protection, Reason, Report, RestartReport, exit,
 };
 
 use crate::drive::POLL;
@@ -88,6 +88,14 @@ pub fn unprotected(boot: Option<&BootReport>) -> Option<String> {
             None
         }
         Protection::None if boot.resolved_from.is_none() => None,
+        Protection::None
+            if let Some(why) = boot
+                .warnings
+                .iter()
+                .find(|w| w.starts_with(NOT_PROTECTED_YET)) =>
+        {
+            Some(why.clone())
+        }
         Protection::None => Some(format!(
             "the restart is not protected (boot protection {} resolved to none); set \
              `belay.boot.protection = \"none\"` to accept that",

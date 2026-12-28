@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use belay_host::Error;
+use belay_host::boot::boot_inputs_changed;
 use belay_host::checks::{CheckKind, CheckState};
 use belay_host::config::BelayConfig;
 use belay_host::decide::stable_for;
@@ -31,12 +32,9 @@ pub fn host(result: ResultKind) -> Result<Report, Error> {
         .map(|staged| staged.system)
         .or_else(|| boot_default.clone())
         .unwrap_or_else(|| running.clone());
-    let reasons = owed(
-        restart_reasons(Path::new(&booted), Path::new(&target), &systemd::liveness)?,
-        &target,
-        &running,
-        &booted,
-    );
+    let changed = restart_reasons(Path::new(&booted), Path::new(&target), &systemd::liveness)?;
+    let boot_change = boot_inputs_changed(&changed);
+    let reasons = owed(changed, &target, &running, &booted);
     Ok(Report {
         protocol: PROTOCOL,
         engine: env!("CARGO_PKG_VERSION").to_string(),
@@ -50,7 +48,7 @@ pub fn host(result: ResultKind) -> Result<Report, Error> {
         booted,
         boot_default,
         trial: None,
-        boot: loader::boot_report(),
+        boot: loader::boot_report(&target, boot_change),
         boot_check: Some(boot_check::report()),
         checks: None,
         failed_units: systemd::failed_units()?,
@@ -74,6 +72,8 @@ pub fn trial(dir: &TrialDir, state: &TrialState, files: &TrialFiles) -> Result<R
     let phase = outcome::phase(state, files);
     if !matches!(phase, Phase::Confirmed | Phase::RolledBack) {
         report.restart = Some(restart(&report.booted, &state.new)?);
+        // Its confirm stages it, whatever another tool made the boot default before.
+        report.boot = loader::boot_report(&state.new, false);
     }
     let id = &state.id;
     let timer = if phase == Phase::Activating {

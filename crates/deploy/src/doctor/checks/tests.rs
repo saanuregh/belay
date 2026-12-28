@@ -190,7 +190,7 @@ fn a_failed_boot_goes_back_or_says_why_not() {
                 protected yet: the booted system has no belay engine; the next one will be"]}"#,
             Level::Warning,
             format!(
-                "a failed boot would stay down: the booted system has no belay engine; the next one will be{CONSOLE}"
+                "a failed boot may stay down: the booted system has no belay engine; the next one will be{CONSOLE}"
             ),
         ),
     ] {

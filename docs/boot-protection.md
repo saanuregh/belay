@@ -44,7 +44,9 @@ kernel keeps the host down, and evaluation warns about it.
 A method the host cannot use resolves to `none` with a warning that says why. On extlinux (U-Boot
 boards) there is no one-time entry, so `auto` gives `none`. The first deploy that adds belay is
 never protected, because the booted system has no boot check to come back to; it says "this
-restart is not protected yet", or why the host cannot be protected at all.
+restart is not protected yet", or why the host cannot be protected at all. The same goes for a new kernel that
+another tool installed without the shim, such as `nixos-rebuild`: belay did not stage it, so a failed boot check
+does not go back.
 
 `belay status` notes a missing protection only while a restart is needed; `-v` always says why.
 

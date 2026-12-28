@@ -206,6 +206,38 @@ with subtest("the shim's boot stages a kernel change as a confirm does"):
     wait_for_boot_check()
     assert boot_default() == shimmed and staged() is None
 
+with subtest("a kernel that another tool installed is not protected"):
+
+    def install_without_belay(system):
+        """What `nixos-rebuild switch` does without the shim."""
+        machine.succeed(f"nix-env -p {PROFILE} --set {system}")
+        machine.succeed(f"{system}/bin/switch-to-configuration-direct switch")
+        assert running() == system and boot_default() == system
+
+    other = candidates["hang"]
+    install_without_belay(other)
+    code, report = call(other, "start", "--confirm", "remote")
+    assert code == 0 and report["result"] == "unchanged", (code, report)
+    assert report["restart"]["needed"], report
+    assert report["boot"]["protection"] == "none", report
+    assert report["boot"]["resolved_from"] == "auto", report
+    [warning] = report["boot"]["warnings"]
+    assert "not protected yet" in warning and other in warning, warning
+    # Nor is that said of a trial, whose confirm stages the system.
+    code, report = call(rolled, "start", "--confirm", "remote")
+    assert code == 0, (code, report)
+    code, report = call(rolled, "status", "--wait")
+    assert report["trial"]["phase"] == "awaiting-confirm", report
+    assert report["boot"]["protection"] == values["protection"], report
+    code, report = call(rolled, "rollback")
+    assert code == 1 and running() == other, (code, report)
+    # The kernel that booted needs no protection.
+    for system in (candidates["shimmed-config"], shimmed):
+        install_without_belay(system)
+        report = status()
+        assert report["boot"]["protection"] == values["protection"], report
+        assert report["boot"]["warnings"] == [], report
+
 with subtest(
     "an arming failure stages without the one-time entry, and restart refuses it"
 ):

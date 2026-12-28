@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
-use belay_protocol::{BootCheckState, BootReport, Protection, Reason};
+use belay_protocol::{BootCheckState, BootReport, NOT_PROTECTED_YET, Protection, Reason};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -80,20 +80,39 @@ pub fn rollback_leaves_loader(
     }
 }
 
-/// The warning on the first deploy that adds belay, where a later restart can be protected.
-pub const NOT_PROTECTED_YET: &str = "this restart is not protected yet: the booted system has no belay engine; the next one will be";
+/// Why the first deploy that adds belay is not protected yet, though a later restart can be.
+const NO_ENGINE: &str = "the booted system has no belay engine; the next one will be";
 
 /// Resolves the configured protection against the host. A method the host cannot use resolves to
 /// `none` with a warning saying why, and so does one that must wait for the engine to have booted.
 pub fn resolve_protection(wanted: Protection, facts: &LoaderFacts) -> Resolved {
     let usable = usable_protection(wanted, facts);
-    if facts.booted_engine || usable.protection == Protection::None {
+    if facts.booted_engine {
         return usable;
     }
-    Resolved {
-        protection: Protection::None,
-        defers: false,
-        warnings: vec![NOT_PROTECTED_YET.into()],
+    usable.not_yet(NO_ENGINE)
+}
+
+impl Resolved {
+    /// For a restart into `system`, which another tool made the boot default with other boot inputs. Its boot
+    /// check does not go back.
+    pub fn unstaged(self, system: &str) -> Resolved {
+        self.not_yet(&format!(
+            "belay did not stage {system}, whose kernel, initrd or other boot inputs differ from the booted \
+             system's"
+        ))
+    }
+
+    /// No protection for this restart, where the host has one for later ones.
+    fn not_yet(self, why: &str) -> Resolved {
+        if self.protection == Protection::None {
+            return self;
+        }
+        Resolved {
+            protection: Protection::None,
+            defers: false,
+            warnings: vec![format!("{NOT_PROTECTED_YET}{why}")],
+        }
     }
 }
 

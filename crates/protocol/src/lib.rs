@@ -20,6 +20,10 @@ pub use report::{
 /// The protocol version this build speaks. Fields are only added within a version.
 pub const PROTOCOL: u32 = 1;
 
+/// How a boot warning begins that only this restart has no protection, where later ones will have. The deploy
+/// command then does not advise to give the protection up.
+pub const NOT_PROTECTED_YET: &str = "this restart is not protected yet: ";
+
 /// Exit codes shared by both binaries.
 pub mod exit {
     pub const OK: i32 = 0;

@@ -37,6 +37,16 @@ fn auto_refuses_an_unprotected_restart_unless_none_was_chosen() {
         panic!("an unprotected restart was planned");
     };
     assert!(why.contains("not protected"), "{why}");
+    // A reason that ends with this restart is no reason to give up the protection.
+    let yet = "this restart is not protected yet: belay did not stage /s";
+    let unstaged = report(
+        OWED,
+        &format!(
+            r#","boot":{{"protection":"none","resolved_from":"auto","armed":false,"warnings":["{yet}"]}}"#
+        ),
+    );
+    let refused = format!("not restarting automatically: {yet}");
+    assert_eq!(plan(RestartWhen::Auto, &unstaged), Plan::Owed(refused));
     let chosen = report(OWED, r#","boot":{"protection":"none","armed":false}"#);
     assert_eq!(plan(RestartWhen::Auto, &chosen), Plan::Restart);
     // An engine that reports no boot protection protects nothing.
