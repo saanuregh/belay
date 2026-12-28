@@ -39,6 +39,8 @@ with subtest("none commits the new system as the default at once"):
     assert report["boot"]["protection"] == "none", report
     assert report["boot"].get("staged") is None, report
     assert report["boot"]["warnings"] == [], report
-    restart()
+    # Nobody takes the report that it prints first.
+    start_restart(LOST)
+    await_reboot()
     assert booted() == plain
     wait_for_boot_check()

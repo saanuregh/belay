@@ -47,6 +47,7 @@ LOST = "/dev/full"
 def stuck():
     """A stderr that takes no word and refuses none, as a terminal after Ctrl-S: a full pipe."""
     machine.succeed(
+        "rm -f /tmp/stuck",
         "mkfifo /tmp/stuck",
         "systemd-run --quiet --setenv=PATH=/run/current-system/sw/bin "
         "sh -c 'exec sleep infinity <>/tmp/stuck'",
@@ -102,11 +103,11 @@ def await_reboot():
     machine.connect()
 
 
-def start_restart():
+def start_restart(output=RESTART_OUTPUT):
     """Starts `belay-host restart` detached, so the reboot it starts cannot cut off the shell."""
     machine.succeed(
         f"rm -f {RESTART_OUTPUT}; systemd-run --no-block --collect --unit=belay-test-restart "
-        f"sh -c '/run/current-system/bin/belay-host restart --json >{RESTART_OUTPUT} 2>&1'"
+        f"sh -c '/run/current-system/bin/belay-host restart --json >{output} 2>&1'"
     )
 
 
