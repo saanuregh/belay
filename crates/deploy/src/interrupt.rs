@@ -61,7 +61,7 @@ extern "C" fn on_signal(signal: libc::c_int) {
 
 /// Runs `leave`, which is to end belay, at the first Ctrl-C that comes a moment after another signal. It
 /// has a thread of its own, because every other may be waiting for a host. Where another program answers
-/// that Ctrl-C, belay ends with it, or runs `give_up` once its terminal takes no output.
+/// that Ctrl-C, belay ends with it, or runs `give_up` once nothing takes its output.
 pub fn on_second(
     leave: impl FnOnce() + Send + 'static,
     give_up: impl FnOnce() + Send + 'static,
@@ -78,7 +78,8 @@ pub fn on_second(
             if !ELSEWHERE.load(Ordering::SeqCst) {
                 return leave();
             }
-            while terminal_takes_output(PATIENCE) {
+            let outputs = [libc::STDOUT_FILENO, libc::STDERR_FILENO];
+            while outputs.iter().all(|&fd| takes_output(fd, PATIENCE)) {
                 std::thread::sleep(PATIENCE);
             }
             give_up();
@@ -133,17 +134,17 @@ pub fn restore_ctrl_c() {
 /// The terminal's cursor, which live rows hide.
 const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
 
-/// Whether stderr takes output, now or `within` that time. Safe in a signal handler.
-fn terminal_takes_output(within: Duration) -> bool {
-    let mut terminal = libc::pollfd {
-        fd: libc::STDERR_FILENO,
+/// Whether `fd` takes output, now or `within` that time. Safe in a signal handler.
+fn takes_output(fd: libc::c_int, within: Duration) -> bool {
+    let mut output = libc::pollfd {
+        fd,
         events: libc::POLLOUT,
         revents: 0,
     };
     let within = libc::c_int::try_from(within.as_millis()).unwrap_or(libc::c_int::MAX);
-    // SAFETY: `terminal` is one valid pollfd.
-    let ready = unsafe { libc::poll(&raw mut terminal, 1, within) };
-    ready == 1 && terminal.revents & libc::POLLOUT != 0
+    // SAFETY: `output` is one valid pollfd.
+    let ready = unsafe { libc::poll(&raw mut output, 1, within) };
+    ready == 1 && output.revents & libc::POLLOUT != 0
 }
 
 /// Ends belay as the signal does by default, with the cursor back when the terminal takes it at once. One
@@ -155,7 +156,7 @@ extern "C" fn on_end(signal: libc::c_int) {
     unsafe {
         // First, so that another signal ends belay should the write wait after all.
         libc::signal(signal, libc::SIG_DFL);
-        if drawing && terminal_takes_output(Duration::ZERO) {
+        if drawing && takes_output(libc::STDERR_FILENO, Duration::ZERO) {
             libc::write(
                 libc::STDERR_FILENO,
                 SHOW_CURSOR.as_ptr().cast(),
