@@ -116,6 +116,17 @@ class Doctor(unittest.TestCase):
         self.assertIn("https://login.example.net", run.err)
         self.assertEqual(run.out.splitlines()[0], "web-2: ready")
 
+    def test_a_missed_approval_is_named_also_when_another_address_refuses_the_key(self):
+        fixture = fleet()
+        fixture["slow"] = {**fixture["web-2"], "holds": 600}
+        fixture["deny"] = {"denies": True}
+        two = inventory(web_2={"addresses": ["slow", "deny"]})
+        run = belay(
+            "doctor", "web-2", "--json", inventory=two, fixture=fixture, env=NEWEST
+        )
+        self.assertEqual(run.code, 1, run.err)
+        self.assertIn("nobody did what it asked above", found(run, "web-2")[2])
+
     def test_a_host_that_asks_at_every_login_is_not_ready(self):
         fixture = fleet(web_2={"forgets": True}, canary={"forgets": True})
         run = belay("doctor", "web-2", "canary", "--json", fixture=fixture, env=NEWEST)

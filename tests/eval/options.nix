@@ -225,6 +225,21 @@ let
       ]
       # One that was not selected is not evaluated.
       && (askedOn "broken" (hosts // { broken = throw "evaluated"; }) hosts).here == "unread";
+    # The probe of a host follows the installed command's link to the engine.
+    "doctor compares the engine that comes with a command of its own" =
+      let
+        engine = enabled.belay.package.overrideAttrs { pname = "other-engine"; };
+        own = {
+          inherit pkgs;
+          config = eval [
+            {
+              belay.enable = true;
+              belay.command.package = pkgs.belay.override { belay-host = engine; };
+            }
+          ];
+        };
+      in
+      (askedOn null { box = own; } { box = own; }).engines.box == "${engine}";
     "doctor's inventory is the one of every command" =
       diagnosed.hosts.box.enable && !diagnosed.hosts.plain.enable;
     "deploy facts do not change the toplevel" =
