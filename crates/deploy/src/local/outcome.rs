@@ -387,7 +387,10 @@ fn rolled_back(
     let checks = not_passing(&trial.checks);
     // The report does not say who asked for the rollback. With a message the trial most likely decided it by
     // itself, before the Ctrl-C, and with checks that did not pass the time may have been up.
-    let stopped = code == exit::INTERRUPTED && trial.message.is_none() && checks.is_empty();
+    let stopped = code == exit::INTERRUPTED
+        && trial.message.is_none()
+        && checks.is_empty()
+        && !activation.is_some_and(|activation| activation.back_first);
     let mut told = if clean {
         let how = if stopped { "stopped" } else { "rolled back" };
         Told::new(code, format!("rolled back: {old} runs again"))

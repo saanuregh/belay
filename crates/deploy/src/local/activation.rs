@@ -100,6 +100,8 @@ struct Run {
 pub struct Activation {
     new: Run,
     back: Run,
+    /// The way back began before any Ctrl-C.
+    pub back_first: bool,
     /// What the helper said: why there was no trial, or how the boot loader was installed.
     pub helper: Vec<String>,
     /// The warnings of the engine that it called.

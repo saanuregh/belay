@@ -170,6 +170,15 @@ fn a_rollback_on_a_terminal_starts_with_the_cause() {
         on_a_terminal(130, &report, &lines, &attempt(DeployGoal::Switch)),
         "* stopped: generation 1 runs again"
     );
+    // The activation took too long, so the way back had begun before the Ctrl-C.
+    let mut late = Activation::default();
+    late.back_first = true;
+    let trial = report.trial.as_ref().unwrap();
+    assert_eq!(
+        shown(&rolled_back(130, trial, Some(&late), &profile())),
+        "* rolled back: generation 1 runs again\n    \
+             full log   sudo journalctl -u belay-trial-T -u belay-rollback-T"
+    );
 }
 
 #[test]
