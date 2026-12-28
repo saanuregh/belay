@@ -302,9 +302,23 @@ pub fn nix_string(text: &str) -> String {
     quoted
 }
 
-/// Runs the evaluation; nix's own messages go to the terminal.
+/// Evaluates the hosts; nix's own messages go to the terminal.
 pub fn evaluate(source: &Source, names: Option<&[String]>) -> Result<Inventory> {
-    let argv = eval_command(source, names);
+    let json = run_evaluation(source, eval_command(source, names))?;
+    read(&json, source, names)
+}
+
+/// The inventory in what an evaluation of `names` printed, kept for completions when it is all of them.
+pub fn read(json: &str, source: &Source, names: Option<&[String]>) -> Result<Inventory> {
+    let inventory = parse(json, source)?;
+    if names.is_none() {
+        crate::cli::complete::cache_inventory(&inventory);
+    }
+    Ok(inventory)
+}
+
+/// Runs an evaluation of the hosts and returns what it prints.
+pub fn run_evaluation(source: &Source, argv: Vec<String>) -> Result<String> {
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
     let step = (!source.may_ask()).then(|| Step::start("evaluating the hosts"));
@@ -316,11 +330,7 @@ pub fn evaluate(source: &Source, names: Option<&[String]>) -> Result<Inventory> 
             output.status()
         )));
     }
-    let inventory = parse(&output.stdout, source)?;
-    if names.is_none() {
-        crate::cli::complete::cache_inventory(&inventory);
-    }
-    Ok(inventory)
+    Ok(output.stdout)
 }
 
 /// Evaluates every deployable host in `source` (for interactive `--pick`), returning them in wave

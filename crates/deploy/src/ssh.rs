@@ -64,9 +64,32 @@ pub fn no_connection(stderr: &str) -> bool {
     ]
     .iter()
     .any(|reason| stderr.contains(reason))
-        || stderr
-            .lines()
-            .any(|line| login_ran_out(line) || line.contains("Timeout, server "))
+        || ran_out(stderr).is_some()
+}
+
+/// A login that a server held open until the time was up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RanOut {
+    /// Whether the server had written something first, such as a link to open.
+    pub asked: bool,
+}
+
+/// Whether the login ran out of time, from ssh's messages.
+pub fn ran_out(stderr: &str) -> Option<RanOut> {
+    let is_end = |line: &&str| login_ran_out(line) || line.contains("Timeout, server ");
+    stderr.lines().find(is_end)?;
+    let asked = stderr.lines().any(|line| {
+        let said = match line {
+            line if login_ran_out(line) => line
+                .rsplit_once("Connection to ")
+                .map_or("", |(said, _)| said),
+            line if line.contains("Timeout, server ") => "",
+            line => line,
+        };
+        // ssh's own warnings ask for nothing.
+        !said.trim().is_empty() && !said.starts_with("Warning: ") && !said.starts_with("** ")
+    });
+    Some(RanOut { asked })
 }
 
 /// OpenSSH's words for a server that answered, and then did not finish the login. What the server itself

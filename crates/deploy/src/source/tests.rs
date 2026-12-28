@@ -97,3 +97,24 @@ fn lfs_is_read_from_the_locked_url() {
     assert!(with("git+file:///r?lfs=1&rev=a").fetches_lfs());
     assert!(!with("git+file:///r?rev=a").fetches_lfs());
 }
+
+#[test]
+fn the_locked_belay_is_the_input_of_that_name() {
+    let read = |inputs: &str| {
+        let locks = format!(
+            r#"{{"root":"root","nodes":{{"root":{{"inputs":{inputs}}},"belay_2":{{
+                "locked":{{"lastModified":1798280220,"rev":"a"}},
+                "original":{{"type":"github","owner":"o","repo":"belay"}}}}}}}}"#
+        );
+        locked_input(&serde_json::from_str(&locks).unwrap(), "belay")
+    };
+    let belay = read(r#"{"belay":"belay_2"}"#).unwrap();
+    assert_eq!(belay.made, 1_798_280_220);
+    assert_eq!(belay.original["repo"], "belay");
+    assert_eq!(read(r#"{"deploy":"belay_2"}"#), None);
+    assert_eq!(
+        read(r#"{"belay":["infra","belay"]}"#),
+        None,
+        "a followed one"
+    );
+}

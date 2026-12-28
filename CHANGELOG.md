@@ -31,6 +31,8 @@ First version.
 - `belay.lib.fakeHosts` tests hooks with the real belay against fake hosts.
 - `belay status` shows every machine in one table, the one belay runs on included; `belay plan` says which
   hosts a deploy would change.
+- `belay doctor` says before a deploy whether each machine is ready for one, and what to do where it is not: logins,
+  trials that are not decided, builds from here, what a failed boot does, and whether belay itself is old.
 - The question before a restart says in short what changed and what a failed boot does. Its answer `a` also
   restarts the later hosts of the run, except those that need a look first. On a terminal, builds on hosts
   are one live row, and each failing check has a line of its own. The terminal's bell rings with the question.

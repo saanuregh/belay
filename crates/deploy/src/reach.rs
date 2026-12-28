@@ -12,7 +12,7 @@ mod login;
 use std::collections::BTreeMap;
 use std::process::Command;
 
-use belay_protocol::{Protection, Report, exit};
+use belay_protocol::{Protection, Report, TrialReport, exit};
 use serde::Deserialize;
 
 use crate::child::{self, Stderr};
@@ -28,15 +28,20 @@ use crate::ssh::{self, Target};
 use crate::sudo::Login;
 use crate::ui::progress::Step;
 
-pub use contact::{Contact, Contacts, contact_all, contacting, try_contact};
+pub use contact::{
+    Contact, Contacts, contact_all, contact_each, contacting, try_contact, written_at,
+};
 
 /// The engine every belay host carries in its running system.
 pub const ENGINE: &str = "/run/current-system/bin/belay-host";
+/// A link to the engine's program itself, where [`ENGINE`] is a script.
+pub const LINKED_ENGINE: &str = "/run/current-system/sw/bin/belay-host";
 
-/// Prints the login's uid, the live trusted-public-keys (or, when `nix config show` fails, its
-/// messages on one line), and the engine's `status --json` after its exit status, or
-/// `engine=absent`.
+/// Prints the login's uid, where the engine's program is, the live trusted-public-keys (or, when `nix
+/// config show` fails, its messages on one line), and the engine's `status --json` after its exit
+/// status, or `engine=absent`.
 const PROBE: &str = r#"printf 'uid=%s\n' "$(id -u)"
+printf 'engine-path=%s\n' "$(readlink -e "$2" 2>/dev/null)"
 show() { nix --extra-experimental-features nix-command config show trusted-public-keys; }
 if keys=$(show 2>/dev/null); then
   printf 'trusted-public-keys=%s\n' "$keys"
@@ -54,6 +59,8 @@ fi"#;
 #[derive(Debug)]
 pub struct Probe {
     pub uid: u32,
+    /// Where the engine's program is in the store.
+    pub engine_path: Option<String>,
     /// The live trusted-public-keys, or why `nix config show` did not tell them.
     pub trusted_keys: Result<Vec<String>, String>,
     /// The engine's exit status and report; `None` on a host not yet on belay.
@@ -251,12 +258,7 @@ fn reach(
         return Err(refusal);
     }
     let root = probe.uid == 0;
-    let trust = if needs_trust(wanted, &host.system, &operator.systems) {
-        Some(probe_trust(&target, root, &probe.trusted_keys, operator)?)
-    } else {
-        None
-    };
-    let build = decide(wanted, &host.system, &operator.systems, trust.as_ref());
+    let (build, _) = plan_build(host, &target, root, &probe.trusted_keys, wanted, operator)?;
     Ok(Reached {
         host: host.clone(),
         target,
@@ -264,6 +266,22 @@ fn reach(
         engine,
         build,
     })
+}
+
+/// Where the host's system is built, and whether the host accepts it from here when that matters.
+pub fn plan_build(
+    host: &Host,
+    target: &Target,
+    root: bool,
+    keys: &Result<Vec<String>, String>,
+    wanted: BuildOn,
+    operator: &Operator,
+) -> Result<(BuildPlan, Option<Trust>)> {
+    let trust = needs_trust(wanted, &host.system, &operator.systems)
+        .then(|| probe_trust(target, root, keys, operator))
+        .transpose()?;
+    let build = decide(wanted, &host.system, &operator.systems, trust.as_ref());
+    Ok((build, trust))
 }
 
 fn probe_trust(
@@ -334,6 +352,7 @@ fn probe_trust(
 /// Reads the probe script's output.
 pub fn parse_probe(text: &str) -> Result<Probe> {
     let mut uid = None;
+    let mut engine_path = None;
     let mut trusted_keys = Err("the probe printed no trusted-public-keys".to_string());
     let mut rest = text;
     loop {
@@ -345,6 +364,8 @@ pub fn parse_probe(text: &str) -> Result<Probe> {
             uid = Some(value.trim().parse::<u32>().map_err(|source| {
                 Error::failed(format!("the probe printed the uid `{value}`")).with_source(source)
             })?);
+        } else if let Some(value) = line.strip_prefix("engine-path=") {
+            engine_path = (!value.is_empty()).then(|| value.to_string());
         } else if let Some(value) = line.strip_prefix("trusted-public-keys=") {
             trusted_keys = Ok(value.split_whitespace().map(str::to_string).collect());
         } else if let Some(value) = line.strip_prefix("trusted-public-keys-error=") {
@@ -368,10 +389,27 @@ pub fn parse_probe(text: &str) -> Result<Probe> {
             };
             return Ok(Probe {
                 uid,
+                engine_path,
                 trusted_keys,
                 engine,
             });
         }
+    }
+}
+
+/// What keeps an engine from starting a trial.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Busy<'a> {
+    Trial(&'a TrialReport),
+    /// It says only that something goes on.
+    Working,
+}
+
+/// Whether the engine is busy, from its exit status and report.
+pub fn busy(code: Option<i32>, report: &Report) -> Option<Busy<'_>> {
+    match engine::open_trial(report) {
+        Some(trial) => Some(Busy::Trial(trial)),
+        None => (code == Some(exit::PENDING)).then_some(Busy::Working),
     }
 }
 
@@ -383,17 +421,16 @@ pub fn pending_trial(host: &str, code: Option<i32>, report: &Report) -> Option<E
         typed.confirm(host),
         typed.rollback(&[host])
     );
-    match engine::open_trial(report) {
-        Some(trial) => Some(Error::refused(format!(
+    Some(match busy(code, report)? {
+        Busy::Trial(trial) => Error::refused(format!(
             "{host} has a trial in progress (id {}, phase {}); {settle}",
             trial.id,
             word(&trial.phase)
-        ))),
-        None if code == Some(exit::PENDING) => Some(Error::refused(format!(
+        )),
+        Busy::Working => Error::refused(format!(
             "{host}'s engine reports work in progress; {settle}"
-        ))),
-        None => None,
-    }
+        )),
+    })
 }
 
 /// The systems in `nix config show` output: `system`, then `extra-platforms`.

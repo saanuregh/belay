@@ -4,6 +4,8 @@
 - `eval` of the hosts prints STUB_NIX_OUTPUT (exit STUB_NIX_EXIT); `eval` of `belaySettings` prints
   STUB_SETTINGS; `eval` of toplevels prints STUB_TOPLEVELS, or with $BELAY_FAKES the source tree it
   was asked to evaluate (fleet.py).
+- `eval` for `belay doctor` prints the same hosts, with the engine paths in STUB_ENGINES; its look-up of the newest
+  belay prints STUB_NEWEST after STUB_NEWEST_DELAY seconds, or fails as it does offline.
 - `flake metadata` and `flake prefetch` are real, on a store of their own, unless STUB_METADATA
   holds the answer for a flake that is not on this machine.
 - `config show` prints `system` (STUB_NIX_SYSTEM) and `extra-platforms`
@@ -57,6 +59,14 @@ if "flake" in argv:
     real = os.environ["REAL_NIX"]
     os.execve(real, [real, "--store", store, "--offline", *argv], environment)
 
+if "eval" in argv and any("fetchTree" in word for word in argv):
+    if "STUB_NEWEST" not in os.environ:
+        print("error:\n       error: Could not resolve hostname", file=sys.stderr)
+        sys.exit(1)
+    time.sleep(float(os.environ.get("STUB_NEWEST_DELAY", "0")))
+    print(os.environ["STUB_NEWEST"])
+    sys.exit(0)
+
 if "eval" in argv:
     apply = argv[argv.index("--apply") + 1]
     if "belaySettings" in apply:
@@ -70,8 +80,12 @@ if "eval" in argv:
         print(json.dumps(load("STUB_TOPLEVELS")))
         sys.exit(0)
     if "STUB_NIX_OUTPUT" in os.environ:
-        with open(os.environ["STUB_NIX_OUTPUT"]) as fixture:
-            sys.stdout.write(fixture.read())
+        if "engines = " in apply:
+            engines = json.loads(os.environ.get("STUB_ENGINES", "{}"))
+            print(json.dumps({"hosts": load("STUB_NIX_OUTPUT"), "here": "unread", "command": None, "engines": engines}))
+        else:
+            with open(os.environ["STUB_NIX_OUTPUT"]) as fixture:
+                sys.stdout.write(fixture.read())
     exit_code = int(os.environ.get("STUB_NIX_EXIT", "0"))
     if exit_code:
         print("error: stub evaluation failed", file=sys.stderr)

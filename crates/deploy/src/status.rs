@@ -123,7 +123,7 @@ pub fn only_here(selection: &Selection, here: Option<&str>) -> bool {
 }
 
 /// Whether to show this machine, and the other selected hosts in wave order.
-fn pick(
+pub fn pick(
     inventory: &Inventory,
     selection: &Selection,
     here: Option<&str>,

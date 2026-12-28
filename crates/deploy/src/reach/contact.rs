@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use super::{ENGINE, PROBE, Probe, login, parse_probe};
+use super::{ENGINE, LINKED_ENGINE, PROBE, Probe, login, parse_probe};
 use crate::child::Stderr;
 use crate::error::{Error, Result};
 use crate::inventory::Host;
-use crate::ssh::{self, Connection, Target};
+use crate::ssh::{self, Connection, RanOut, Target};
 use crate::ui::progress::HostsStep;
 use crate::ui::{self, errln};
 use crate::{interrupt, parallel};
@@ -20,17 +20,49 @@ pub struct Contacts {
     pub at_once: usize,
 }
 
-/// [`contact`]s every host, several at once. Those that SSH could not log in to without asking are
-/// tried again one by one, so that it can ask for a passphrase or a new host key. A server that wants
-/// something else first, such as an approval in a browser, is waited for.
+/// [`contact_each`], where a host that did not answer is a refusal.
 pub fn contact_all(hosts: &[Host], addresses: &BTreeMap<String, String>) -> Contacts {
-    let addresses = |host: &Host| match addresses.get(&host.name) {
+    let (found, at_once) = contact_each(hosts, addresses);
+    let found = hosts
+        .iter()
+        .zip(found)
+        .map(|(host, contact)| match contact? {
+            Contact::Answered(target, probe) => Ok((target, *probe)),
+            Contact::Silent { why, told, .. } => {
+                let why = if told {
+                    "; ssh's messages are above".to_string()
+                } else {
+                    format!(": {why}")
+                };
+                Err(unreachable(host, &addresses_of(host, addresses), &why))
+            }
+        })
+        .collect();
+    Contacts { found, at_once }
+}
+
+fn addresses_of(host: &Host, addresses: &BTreeMap<String, String>) -> Vec<String> {
+    match addresses.get(&host.name) {
         Some(address) => vec![address.clone()],
         None => host.deploy.addresses.clone(),
-    };
+    }
+}
+
+/// Contacts every host, several at once, and says how many may be talked to at once after that
+/// ([`Contacts::at_once`]). Those that SSH could not log in to without asking are
+/// tried again one by one, so that it can ask for a passphrase or a new host key. A server that wants
+/// something else first, such as an approval in a browser, is waited for.
+pub fn contact_each(
+    hosts: &[Host],
+    addresses: &BTreeMap<String, String>,
+) -> (Vec<Result<Contact>>, usize) {
     let contacting = contacting(hosts);
     let unattended = parallel::map(hosts.iter().collect(), parallel::HOSTS, |host| {
-        let contacted = try_contact(host, &addresses(host), Connection::UnattendedLogin);
+        let contacted = try_contact(
+            host,
+            &addresses_of(host, addresses),
+            Connection::UnattendedLogin,
+        );
         contacting.done(&host.name);
         contacted
     });
@@ -40,23 +72,14 @@ pub fn contact_all(hosts: &[Host], addresses: &BTreeMap<String, String>) -> Cont
         .iter()
         .zip(unattended)
         .map(|(host, contacted)| match contacted? {
-            Contact::Answered(target, probe) => Ok((target, *probe)),
-            Contact::Silent { why, may_ask } if may_ask.is_empty() => {
-                Err(unreachable(host, &addresses(host), &format!(": {why}")))
-            }
-            Contact::Silent { may_ask, .. } => {
+            Contact::Silent { may_ask, .. } if !may_ask.is_empty() => {
                 at_once = 1;
-                match try_contact(host, &may_ask, Connection::Login)? {
-                    Contact::Answered(target, probe) => Ok((target, *probe)),
-                    Contact::Silent { .. } => {
-                        let above = "; ssh's messages are above";
-                        Err(unreachable(host, &addresses(host), above))
-                    }
-                }
+                try_contact(host, &may_ask, Connection::Login)
             }
+            settled => Ok(settled),
         })
         .collect();
-    Contacts { found, at_once }
+    (found, at_once)
 }
 
 /// The live row while several hosts are contacted.
@@ -76,6 +99,10 @@ pub enum Contact {
         may_ask: Vec<String>,
         /// What ssh said.
         why: String,
+        /// Where a login ran out of time, and how.
+        ran_out: Option<(String, RanOut)>,
+        /// Whether ssh's messages were shown as they came.
+        told: bool,
     },
 }
 
@@ -85,11 +112,17 @@ pub enum Contact {
 pub fn try_contact(host: &Host, addresses: &[String], connection: Connection) -> Result<Contact> {
     let mut may_ask = Vec::new();
     let mut reasons: Vec<String> = Vec::new();
+    let mut held: Option<(String, RanOut)> = None;
     for address in addresses {
         interrupt::check()?;
         match contact_at(host, address, connection)? {
             At::Answered(target, probe) => return Ok(Contact::Answered(target, probe)),
-            At::Silent { asks, why } => {
+            At::Silent { asks, why, ran_out } => {
+                if let Some(ran_out) = ran_out
+                    && !held.as_ref().is_some_and(|(_, held)| held.asked)
+                {
+                    held = Some((address.clone(), ran_out));
+                }
                 if asks {
                     may_ask.push(address.clone());
                 }
@@ -102,24 +135,35 @@ pub fn try_contact(host: &Host, addresses: &[String], connection: Connection) ->
     Ok(Contact::Silent {
         may_ask,
         why: reasons.join("; "),
+        ran_out: held,
+        told: connection == Connection::Login,
     })
 }
 
 /// The refusal of a host that SSH cannot connect to; `why` ends the sentence.
 fn unreachable(host: &Host, addresses: &[String], why: &str) -> Error {
     let name = &host.name;
-    let at = if addresses == std::slice::from_ref(name) {
+    let at = written_at(name, addresses);
+    Error::refused(format!("cannot reach {name}{at} over SSH{why}"))
+}
+
+/// ` at A or B`, or nothing when that is the host's name.
+pub fn written_at(name: &str, addresses: &[String]) -> String {
+    if addresses == [name] {
         String::new()
     } else {
         format!(" at {}", addresses.join(" or "))
-    };
-    Error::refused(format!("cannot reach {name}{at} over SSH{why}"))
+    }
 }
 
 /// Whether one address answered.
 enum At {
     Answered(Target, Box<Probe>),
-    Silent { asks: bool, why: String },
+    Silent {
+        asks: bool,
+        why: String,
+        ran_out: Option<RanOut>,
+    },
 }
 
 /// The probe at one address.
@@ -129,7 +173,7 @@ fn contact_at(host: &Host, address: &str, connection: Connection) -> Result<At> 
         address: address.to_string(),
         user: host.deploy.user.clone(),
     };
-    let script = ["sh", "-c", PROBE, "sh", ENGINE].map(str::to_string);
+    let script = ["sh", "-c", PROBE, "sh", ENGINE, LINKED_ENGINE].map(str::to_string);
     let output = match connection {
         Connection::Login => login::attended(&target, &script)?,
         Connection::UnattendedLogin => login::unattended(name, &target, &script)?,
@@ -146,6 +190,7 @@ fn contact_at(host: &Host, address: &str, connection: Connection) -> Result<At> 
         return Ok(At::Silent {
             asks: !ssh::no_connection(&output.stderr),
             why: ssh::reason(&output.stderr),
+            ran_out: ssh::ran_out(&output.stderr),
         });
     }
     if connection == Connection::Unattended {

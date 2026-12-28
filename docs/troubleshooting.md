@@ -1,6 +1,8 @@
 # Troubleshooting
 
-Start with `belay status -v HOST`: it shows what the host runs and boots next, and how the last switch ended
+Before a deploy, `belay doctor` says which machines are ready for one, and how to fix the others.
+
+After one, start with `belay status -v HOST`: it shows what the host runs and boots next, and how the last switch ended
 and why. On the host itself, `belay-host status` says the same.
 
 ## A host needs you (exit 4)
@@ -57,8 +59,8 @@ tried again alone. A host whose address does not answer costs ten seconds per ad
 A server can also hold a login open until you approve it elsewhere, as Tailscale SSH does in check mode. belay
 then shows the server's message, with its link, and waits up to two minutes. `belay status` for several hosts
 does not wait: it calls such a host unreachable, because the login was not finished in time. Run
-`belay status HOST` to see the message. A policy that asks for every connection does not work with belay,
-which opens several in one deploy.
+`belay status HOST` to see the message, or `belay doctor`, which waits for every host. A policy that asks for every
+connection does not work with belay, which opens several in one deploy; `belay doctor` says when a host has one.
 
 ## Removing belay
 

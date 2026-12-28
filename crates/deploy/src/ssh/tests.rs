@@ -170,3 +170,36 @@ fn the_reason_is_what_ssh_said_last_without_the_address() {
         "{banner}gw: Permission denied (publickey).\n"
     )));
 }
+
+#[test]
+fn a_login_that_ran_out_of_time_may_have_asked_for_something() {
+    let end = "Connection to 192.0.2.7 port 22 timed out";
+    let link = "# To authenticate, visit: https://x";
+    for (stderr, expected) in [
+        (format!("{link}\n{end}\n"), Some(true)),
+        (format!("{link}{end}\n"), Some(true)),
+        (
+            format!("{link}\nTimeout, server gw not responding.\n"),
+            Some(true),
+        ),
+        (format!("{end}\n"), Some(false)),
+        (
+            format!("Warning: Permanently added 'gw'.\n{end}\n"),
+            Some(false),
+        ),
+        (
+            "ssh: connect to host gw port 22: Connection timed out\n".to_string(),
+            None,
+        ),
+        (
+            "root@gw: Permission denied (publickey).\n".to_string(),
+            None,
+        ),
+    ] {
+        assert_eq!(
+            ran_out(&stderr).map(|held| held.asked),
+            expected,
+            "{stderr}"
+        );
+    }
+}

@@ -2,7 +2,7 @@
 //!
 //! - `belay rollback --to <TAB>`: reads local NixOS generations directly from
 //!   `/nix/var/nix/profiles` (< 1 ms, no Nix evaluation).
-//! - `belay deploy|plan|status|check|build|restart|exec <TAB>` and `confirm|rollback <TAB>`:
+//! - `belay deploy|plan|status|doctor|check|build|restart|exec <TAB>` and `confirm|rollback <TAB>`:
 //!   reads a best-effort local host/tag cache refreshed whenever `belay` evaluates an inventory.
 
 use std::collections::BTreeMap;

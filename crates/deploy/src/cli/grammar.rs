@@ -200,7 +200,7 @@ pub(super) enum RawCommand {
     /// Build this machine's system, or build and copy closures to other hosts
     #[usage(
         help_heading = "This machine, or the hosts you name",
-        display_order = 4,
+        display_order = 5,
         example(
             "belay build",
             header = "Build this machine's system and show what changes"
@@ -214,7 +214,7 @@ pub(super) enum RawCommand {
     /// Undo a running trial, go back a generation here, or roll back a host
     #[usage(
         help_heading = "This machine, or the hosts you name",
-        display_order = 6,
+        display_order = 7,
         example(
             "belay rollback",
             header = "Undo the switch that runs here, or go back a generation"
@@ -240,14 +240,22 @@ pub(super) enum RawCommand {
     /// Run declared health checks on this machine or remote hosts
     #[usage(
         help_heading = "This machine, or the hosts you name",
-        display_order = 5,
+        display_order = 6,
         example("belay check @web", header = "Run the checks of the hosts tagged web")
     )]
     Check(RawSelectAll),
+    /// Say whether each machine is ready for a deploy, and how to fix what is not
+    #[usage(
+        help_heading = "This machine, or the hosts you name",
+        display_order = 4,
+        example("belay doctor", header = "Every machine"),
+        example("belay doctor web-1 -v", header = "Every check of one host")
+    )]
+    Doctor(RawDoctor),
     /// Preview waves, changes, build side, and boot protection
     #[usage(
         help_heading = "The fleet",
-        display_order = 7,
+        display_order = 8,
         example("belay plan --all", header = "What a deploy would change"),
         example("belay plan web-1 --diff", header = "With the packages that change")
     )]
@@ -255,7 +263,7 @@ pub(super) enum RawCommand {
     /// Build, copy, try, confirm or roll back wave by wave
     #[usage(
         help_heading = "The fleet",
-        display_order = 8,
+        display_order = 9,
         example("belay deploy --all --ask", header = "Show the plan and ask first"),
         example(
             "belay deploy @web --parallel 2",
@@ -270,7 +278,7 @@ pub(super) enum RawCommand {
     /// Perform a protected restart on selected hosts
     #[usage(
         help_heading = "The fleet",
-        display_order = 9,
+        display_order = 10,
         example(
             "belay restart web-1",
             header = "Restart one host and wait until it is back"
@@ -284,14 +292,14 @@ pub(super) enum RawCommand {
     /// Confirm a trial awaiting confirmation over a fresh login
     #[usage(
         help_heading = "The fleet",
-        display_order = 10,
+        display_order = 11,
         example("belay confirm web-1", header = "Keep the system that is on trial")
     )]
     Confirm(RawConfirm),
     /// Run a command on hosts (uses BELAY_SESSION inside hooks)
     #[usage(
         help_heading = "The fleet",
-        display_order = 11,
+        display_order = 12,
         example("belay exec web-1 -- uptime"),
         example(
             "belay exec @web --sudo -- systemctl restart nginx",
@@ -302,7 +310,7 @@ pub(super) enum RawCommand {
     /// Print or install dynamic shell completions
     #[usage(
         help_heading = "Other",
-        display_order = 12,
+        display_order = 13,
         visible_alias = "completion"
     )]
     Completions(Completion),
@@ -365,6 +373,13 @@ pub(super) struct RawStatus {
     #[usage(short = 'w', long)]
     pub(super) watch: bool,
     /// Host selectors (omit to show every machine)
+    #[usage(arg, value_name = "SEL", complete = super::complete::complete_selectors)]
+    pub(super) selectors: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct RawDoctor {
+    /// Host selectors (omit to check every machine)
     #[usage(arg, value_name = "SEL", complete = super::complete::complete_selectors)]
     pub(super) selectors: Vec<String>,
 }

@@ -86,6 +86,15 @@ impl Typed {
         self.belay("rollback", hosts, &[], &[])
     }
 
+    pub fn doctor(&self, hosts: &[&str]) -> String {
+        self.belay("doctor", hosts, &[], &[])
+    }
+
+    /// Of the machine belay runs on.
+    pub fn switch(&self) -> String {
+        self.belay("switch", &[], &[], &[])
+    }
+
     pub fn deploy(&self, hosts: &[&str]) -> String {
         let mut options: Vec<&str> = self.deploy.iter().map(String::as_str).collect();
         for address in &self.addresses {

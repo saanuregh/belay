@@ -207,6 +207,26 @@ let
         builtins.elem without.belay.package without.environment.systemPackages
         && !(builtins.elem without.belay.command.package without.environment.systemPackages)
       );
+    "doctor finds the source that the flake's command carries" =
+      diagnosed.command == enabled.belay.command.package.BELAY_SOURCE;
+    "doctor finds the engine of each host on belay" =
+      diagnosed.engines == { box = "${enabled.belay.package}"; };
+    "doctor knows whether belay can switch this machine to the flake" =
+      map (here: (askedOn here hosts hosts).here) [
+        null
+        "box"
+        "plain"
+        "elsewhere"
+      ] == [
+        "unread"
+        "with-command"
+        "without-belay"
+        "missing"
+      ]
+      # One that was not selected is not evaluated.
+      && (askedOn "broken" (hosts // { broken = throw "evaluated"; }) hosts).here == "unread";
+    "doctor's inventory is the one of every command" =
+      diagnosed.hosts.box.enable && !diagnosed.hosts.plain.enable;
     "deploy facts do not change the toplevel" =
       enabled.system.build.toplevel.drvPath == withDeploy.system.build.toplevel.drvPath;
     "deploy facts evaluate" =
@@ -394,6 +414,26 @@ let
         builtins.unsafeDiscardStringContext withKexec.system.systemBuilderCommands
       );
   };
+
+  askedOn =
+    here:
+    import ../../crates/deploy/src/doctor.nix {
+      inventory = import ../../crates/deploy/src/inventory.nix;
+      sourceId = import ../../crates/deploy/src/source-id.nix;
+      inherit here;
+      engines = true;
+    };
+  hosts = {
+    box = {
+      config = enabled;
+      inherit pkgs;
+    };
+    plain = {
+      config = defaults;
+      inherit pkgs;
+    };
+  };
+  diagnosed = askedOn null hosts hosts;
 
   failures = lib.attrNames (lib.filterAttrs (_: ok: !ok) expectations);
   configFile = enabled.system.build.belayConfig;

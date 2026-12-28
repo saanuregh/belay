@@ -40,6 +40,9 @@ belay tries a new system before keeping it:
 - **Every selected host reachable:** `deploy` refuses the whole run, before any change, when one is not.
   `belay plan` shows which.
 
+Before a deploy, `belay doctor` checks the logins and where each host can be built, and says how to fix what is
+wrong.
+
 The first deploy of a host has no boot protection yet, so start with one you can reach by console.
 
 ## Smallest setup
@@ -233,6 +236,7 @@ For every machine:
 ```text
 belay status  [SEL…] [-v] [-w|--watch]  what runs and boots next, and what needs attention
 belay check   [SEL…|--all] [--json]     run declared health checks on this machine or remote hosts
+belay doctor  [SEL…] [-v] [--json]      is each machine ready for a deploy, and how to fix what is not
 ```
 
 ```text
@@ -253,6 +257,35 @@ web-1        -         -          -        unreachable: Connection timed out
   into an agent, or name one host.
 - Without a flake it shows only the machine you are on, and so with one that does not evaluate, but then it
   exits 1, as it does when a machine cannot be read. Naming only this machine reads no flake.
+
+`belay doctor` changes nothing. Machines that stand the same way share a line, the worst last:
+
+```text
+▲ this belay  is from 26 Dec, the one your flake locks; the newest is from 28 Dec
+    fix: nix flake update belay --flake /home/me/infra
+    then: belay switch
+✓ ready       web-1, web-2
+✗ not ready   gw
+    cannot be reached over SSH: Connection refused
+    fix: check that it is on and that `belay.deploy.addresses` is right
+    look: ssh -v deploy@gw
+3 machines: 2 ready, 1 not ready · 4.1s
+to go on without them: belay deploy web-1 web-2
+```
+
+- `✗` means that a deploy would be refused or fail now: the host cannot be reached, asks for something at every
+  login, has a trial that is not decided, has no sudo for a login that needs it, or must take builds from here and does not. Then the exit code is 1.
+- `▲` is worth knowing and changes no exit code: a newer belay than the one your flake locks, another belay installed here
+  than that one, a warning about the boot, a host on which a failed boot would not go back to
+  the old system, or this machine when `belay switch` could not switch it to your flake. `–` is what could not be checked.
+- It waits for a login that has to be approved elsewhere as long as a deploy does, so you can approve it beforehand.
+- It never asks for a sudo password, so it cannot tell whether the login may use sudo at all. `-v` says which hosts
+  need a password, and shows every other check too;
+  `belay exec HOST --sudo -- true` tries the password.
+- It finds the newest belay through your flake's input named `belay`, at the source that input names. Without a connection,
+  or when the input is pinned to one commit, it says so and checks the rest.
+- `--json` prints a `belay` line, then a `doctor` line for each machine with `ready` and its `findings`.
+- It needs your flake. One that does not evaluate, or that this belay cannot read, ends the run as it ends a deploy.
 
 For other hosts:
 
