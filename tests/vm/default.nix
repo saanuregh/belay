@@ -1,4 +1,4 @@
-# NixOS VM tests: every `<area>.nix` here except this file and lib.nix is the check `vm-<area>`.
+# NixOS VM tests: every `<area>.nix` here except this file, lib.nix and trial-machine.nix is the check `vm-<area>`.
 {
   nixpkgs,
   self,
@@ -15,6 +15,7 @@ let
       && !(builtins.elem file [
         "default.nix"
         "lib.nix"
+        "trial-machine.nix"
       ])
     ) (builtins.readDir ./.)
   );

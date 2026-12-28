@@ -17,11 +17,29 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import time
 from collections import namedtuple
 from pathlib import Path
+
+
+def hide_this_machine():
+    """Outside the Nix sandbox belay finds the engine of the machine that runs the tests, and counts that
+    machine as one more host. Starts the tests again where the folder of the engine is empty; only they
+    see that."""
+    engine = Path("/run/current-system/bin")
+    if not (engine / "belay-host").exists():
+        return
+    hidden = 'mount -t tmpfs none "$0" && exec setpriv --inh-caps=-all --ambient-caps=-all "$@"'
+    namespace = ["unshare", "--user", "--map-current-user", "--keep-caps", "--mount"]
+    os.execvp(
+        namespace[0], [*namespace, "sh", "-c", hidden, str(engine), *sys.orig_argv]
+    )
+
+
+hide_this_machine()
 
 BELAY = os.environ["BELAY"]
 STUBS = os.environ["STUBS"]

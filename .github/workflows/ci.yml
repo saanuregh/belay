@@ -22,8 +22,9 @@ jobs:
       fail-fast: false
       matrix:
         nixpkgs: [unstable, "26.11"]
-        # `quick` is every check without a VM; the VM tests are dealt out to the others.
-        shard: [quick, vm-1, vm-2, vm-3]
+        # `quick` is every check without a VM; the VM tests are dealt out to the others, VM_SHARDS of them.
+        # GitHub runs 20 jobs at once.
+        shard: [quick, vm-1, vm-2, vm-3, vm-4, vm-5, vm-6, vm-7]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Enable KVM for the VM tests
@@ -55,6 +56,7 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           NIXPKGS: ${{ matrix.nixpkgs }}
+          VM_SHARDS: 7
         run: |
           # Prints free disk and memory every 30 s, so a runner that is cancelled shows why.
           while sleep 30; do
@@ -70,7 +72,7 @@ jobs:
           vm=0
           for name in $names; do
             if [[ $name == vm-* ]]; then
-              shard=vm-$((vm % 3 + 1))
+              shard=vm-$((vm % VM_SHARDS + 1))
               vm=$((vm + 1))
             else
               shard=quick

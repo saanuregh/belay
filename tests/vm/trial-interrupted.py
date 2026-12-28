@@ -1,5 +1,7 @@
-# Continues trial-checks.py: refused hooks, races, reboots and restarts around a trial.
+# Refused hooks, races, reboots and restarts around a trial. trial-common.py runs first.
 # ruff: noqa: F821
+keep_good()
+
 with subtest("a beforeTrial hook that fails refuses the trial"):
     machine.sleep(1)
     machine.succeed("touch /run/belay-test/fail-hook")
